@@ -84,7 +84,7 @@ impl State {
         if checked == Err(Reply::Stale) {
             return Reply::Stale;
         }
-        self.verdicts.insert(&verdicts, now);
+        self.cache_verdicts(&verdicts, now);
         if checked == Err(Reply::ExternalAclError) {
             return Reply::ExternalAclError;
         }

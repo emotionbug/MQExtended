@@ -10,7 +10,6 @@ bytes.workspace = true
 futures-util = "0.3"
 getrandom = "0.4"
 hashlink.workspace = true
-indexmap = { version = "2", features = ["serde"] }
 mqx-auth.workspace = true
 mqx-cluster = { path = "../mqx-cluster" }
 mqx-codec = { workspace = true, features = ["serde"] }
@@ -27,6 +26,7 @@ tracing.workspace = true
 nix = { version = "0.31.3", features = ["time"] }
 
 [dev-dependencies]
+indexmap = { version = "2", features = ["serde"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

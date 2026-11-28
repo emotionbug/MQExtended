@@ -1,9 +1,12 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use mqx_auth::external::{Authorization, BoxFuture};
 
 use super::*;
 
 struct Plugin {
     shared_identity: bool,
+    identity_calls: Option<Arc<AtomicUsize>>,
 }
 
 impl ExternalSecurity for Plugin {
@@ -21,6 +24,9 @@ impl ExternalSecurity for Plugin {
     }
 
     fn acl_identity(&self, subject: Subject<'_>) -> Option<AclIdentity> {
+        if let Some(calls) = &self.identity_calls {
+            calls.fetch_add(1, Ordering::Relaxed);
+        }
         Some(AclIdentity {
             client_id: (!self.shared_identity && !subject.binding.synthetic)
                 .then(|| subject.client_id.into()),
@@ -47,6 +53,7 @@ fn state(config: BrokerConfig) -> State {
         PLUGIN,
         Arc::new(Plugin {
             shared_identity: false,
+            identity_calls: None,
         }),
     );
     state
@@ -249,6 +256,7 @@ fn single_use_reads_consume_one_pin_on_the_requesting_owner() {
         PLUGIN,
         Arc::new(Plugin {
             shared_identity: true,
+            identity_calls: None,
         }),
     );
     let other = Owner {
@@ -304,7 +312,192 @@ fn single_use_reads_consume_one_pin_on_the_requesting_owner() {
 }
 
 #[test]
-fn single_use_subscribe_pins_follow_filter_order_in_preflight_and_apply() {
+fn completion_and_dirty_retry_do_not_recheck_unrelated_parked_sessions() {
+    let mut state = state(BrokerConfig::default());
+    let identity_calls = Arc::new(AtomicUsize::new(0));
+    state.external_plugins().insert(
+        PLUGIN,
+        Arc::new(Plugin {
+            shared_identity: false,
+            identity_calls: Some(identity_calls.clone()),
+        }),
+    );
+    let source = connect(&mut state, claim("source", true, false));
+    for i in 0..32 {
+        let id = format!("subscriber-{i}");
+        let sink = connect(&mut state, claim(&id, true, true));
+        state.apply(authorized(
+            &sink,
+            subscribe(&["topic"]),
+            vec![check(
+                &id,
+                "topic",
+                AclAccess::Subscribe,
+                Verdict::Allow,
+                Duration::ZERO,
+            )],
+        ));
+    }
+    state.apply(Command::Act(source, receive("topic", false)));
+
+    let target = VerdictTarget::Session(Some(Owner::LOCAL));
+    let read = check(
+        "subscriber-31",
+        "topic",
+        AclAccess::Read,
+        Verdict::Allow,
+        Duration::ZERO,
+    );
+    identity_calls.store(0, Ordering::Relaxed);
+    assert!(!state.has_pending_request(
+        NOW,
+        VerdictTarget::Session(None),
+        std::slice::from_ref(&read.key),
+    ));
+    assert!(state.has_pending_request(NOW, target, std::slice::from_ref(&read.key)));
+    assert_eq!(identity_calls.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        &resolve(&mut state, vec![read.clone()]).effects[..],
+        [Effect::Deliver { owner, .. }] if *owner == state.sessions["subscriber-31"].epoch
+    ));
+    assert!(!state.has_pending_request(NOW, target, &[read.key]));
+    assert_eq!(identity_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(state.pending_verdicts(NOW).len(), 31);
+}
+
+#[test]
+fn unrelated_completion_drains_expired_and_newly_cached_parked_heads() {
+    let mut state = state(BrokerConfig::default());
+    let source = connect(&mut state, claim("source", true, false));
+    for (id, filter) in [("cached", "one"), ("expiring", "two/#")] {
+        let sink = connect(&mut state, claim(id, true, true));
+        state.apply(authorized(
+            &sink,
+            subscribe(&[filter]),
+            vec![check(
+                id,
+                filter,
+                AclAccess::Subscribe,
+                Verdict::Allow,
+                Duration::ZERO,
+            )],
+        ));
+    }
+    state.apply(Command::Act(source.clone(), receive("one", false)));
+    let Operation::Receive(mut short_lived) = receive("two/first", false) else {
+        unreachable!();
+    };
+    short_lived.expires = Some(NOW);
+    state.apply(Command::Act(
+        source.clone(),
+        Operation::Receive(short_lived),
+    ));
+    state.apply(Command::Act(source.clone(), receive("two/second", false)));
+
+    let later = NOW + Duration::from_secs(1);
+    let permits = [("cached", "one"), ("expiring", "two/second")]
+        .into_iter()
+        .map(|(id, topic)| check(id, topic, AclAccess::Read, Verdict::Allow, later))
+        .collect();
+    assert!(
+        state
+            .apply(authorized(&source, subscribe(&["unused"]), permits))
+            .effects
+            .is_empty()
+    );
+    let target = VerdictTarget::Session(Some(Owner::LOCAL));
+    assert!(state.has_pending_request(later, target, &[]));
+    let outcome = state.apply(Command::ResolveVerdicts {
+        now: later,
+        target: VerdictTarget::Will,
+        verdicts: Vec::new(),
+    });
+    assert!(matches!(&outcome.effects[..],
+        [Effect::Deliver { packet: a, .. }, Effect::Deliver { packet: b, .. }]
+            if a.message.topic.as_ref() == "one" && b.message.topic.as_ref() == "two/second"
+    ));
+    assert!(!state.has_pending_request(later, target, &[]));
+}
+
+#[test]
+fn parked_head_with_a_resident_cache_entry_can_resolve_at_an_older_time() {
+    let mut state = state(BrokerConfig::default());
+    let source = connect(&mut state, claim("source", true, false));
+    let sink = connect(&mut state, claim("sink", true, true));
+    state.apply(authorized(
+        &sink,
+        subscribe(&["topic"]),
+        vec![
+            check("sink", "topic", AclAccess::Subscribe, Verdict::Allow, NOW),
+            check("sink", "topic", AclAccess::Read, Verdict::Allow, NOW),
+        ],
+    ));
+    let Operation::Receive(mut publication) = receive("topic", false) else {
+        unreachable!();
+    };
+    publication.now += Duration::from_nanos(1);
+    assert!(matches!(
+        &state
+            .apply(Command::Act(source, Operation::Receive(publication)))
+            .effects[..],
+        [Effect::NeedVerdicts { .. }]
+    ));
+    assert!(matches!(
+        &resolve(&mut state, Vec::new()).effects[..],
+        [Effect::Deliver { owner, .. }] if *owner == sink.epoch
+    ));
+}
+
+#[test]
+fn parked_head_observed_during_plugin_replacement_is_rechecked_after_swap_back() {
+    let mut state = state(BrokerConfig::default());
+    let original = state.external_plugins().get(PLUGIN).unwrap();
+    let source = connect(&mut state, claim("source", true, false));
+    let install = |state: &mut State, id, topic, shared_identity| {
+        let sink = connect(state, claim(id, true, true));
+        let mut permit = check(
+            id,
+            topic,
+            AclAccess::Subscribe,
+            Verdict::Allow,
+            Duration::ZERO,
+        );
+        if shared_identity {
+            permit.key.identity.client_id = None;
+        }
+        state.apply(authorized(&sink, subscribe(&[topic]), vec![permit]));
+        state.apply(Command::Act(source.clone(), receive(topic, false)));
+        sink
+    };
+    install(&mut state, "first", "one", false);
+    state.external_plugins().insert(
+        PLUGIN,
+        Arc::new(Plugin {
+            shared_identity: true,
+            identity_calls: None,
+        }),
+    );
+    let second = install(&mut state, "second", "two", true);
+    state.external_plugins().insert(PLUGIN, original);
+
+    let grant = check(
+        "second",
+        "two",
+        AclAccess::Read,
+        Verdict::Allow,
+        Duration::ZERO,
+    );
+    let target = VerdictTarget::Session(Some(Owner::LOCAL));
+    assert!(state.has_pending_request(NOW, target, std::slice::from_ref(&grant.key)));
+    assert!(matches!(
+        &resolve(&mut state, vec![grant]).effects[..],
+        [Effect::Deliver { owner, .. }] if *owner == second.epoch
+    ));
+    assert_eq!(state.pending_verdicts(NOW).len(), 1);
+}
+
+#[test]
+fn single_use_subscribe_pins_are_applied_in_filter_order() {
     let mut state = state(BrokerConfig::default());
     let sink = connect(&mut state, claim("sink", true, true));
     let op = subscribe(&["topic", "topic"]);
@@ -319,16 +512,7 @@ fn single_use_subscribe_pins_follow_filter_order_in_preflight_and_apply() {
         verdict: Verdict::Deny,
         ..grant.clone()
     };
-    assert!(matches!(
-        &state.operation_verdicts_with(&sink, &op, NOW, std::slice::from_ref(&grant))[..],
-        [VerdictRequest::Missing(key)] if key == &grant.key
-    ));
     let pins = vec![grant, deny];
-    assert!(
-        state
-            .operation_verdicts_with(&sink, &op, NOW, &pins)
-            .is_empty()
-    );
     assert_eq!(
         state.apply(authorized(&sink, op, pins)).reply,
         Reply::Batched(vec![vec![Reply::Subscribed(vec![
@@ -473,22 +657,11 @@ fn retained_acl_error_keeps_the_filter_and_stops_replay_and_later_filters() {
         Verdict::Error,
         Duration::ZERO,
     );
-    assert!(
-        matches!(&state.operation_verdicts(&subscriber, &operation, NOW)[..],
-        [VerdictRequest::Missing(key)] if key == &allow.key)
-    );
-    assert!(
-        matches!(&state.operation_verdicts_with(&subscriber, &operation, NOW, std::slice::from_ref(&allow))[..],
-        [VerdictRequest::Missing(key)] if key == &first.key)
-    );
-    let mut verdicts = vec![allow, first, error];
-    ResolvedVerdict::sort(&mut verdicts);
-    assert!(
-        state
-            .operation_verdicts_with(&subscriber, &operation, NOW, &verdicts)
-            .is_empty()
-    );
-    let result = state.apply(authorized(&subscriber, operation, verdicts));
+    let result = state.apply(authorized(
+        &subscriber,
+        operation,
+        vec![allow, first, error],
+    ));
     assert_eq!(
         result.reply,
         Reply::Batched(vec![vec![Reply::RetainedAclError]])

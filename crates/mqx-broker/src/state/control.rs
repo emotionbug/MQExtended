@@ -81,7 +81,7 @@ impl State {
         if checked == Err(Reply::Stale) {
             return Reply::Stale;
         }
-        self.verdicts.insert(&verdicts, now);
+        self.cache_verdicts(&verdicts, now);
         if checked == Err(Reply::ExternalAclError) {
             return Reply::ExternalAclError;
         }
@@ -143,6 +143,8 @@ impl State {
                         config: &self.config,
                         queue_expiry: &mut self.queue_expiry,
                         pending_sessions: &mut self.pending_sessions,
+                        verdicts: &self.verdicts,
+                        external_plugins: &self.external_plugins,
                         effects,
                         counters: &mut self.sys_counters,
                         persistence_changes: &mut self.persistence_changes,

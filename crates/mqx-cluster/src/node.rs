@@ -2090,15 +2090,23 @@ impl<S: StateMachine> Core<S> {
                     committed.filter(|id| Some(*id) > self.store.last_applied())
                 {
                     let mut start = self.store.last_applied().map_or(0, |id| id.index + 1);
-                    while start <= committed.index {
-                        let end = committed.index.min(start.saturating_add(127));
-                        let entries = wal.try_get_log_entries(start..=end).await?;
-                        if entries.len() as u64 != end - start + 1
+                    let end = committed
+                        .index
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_data("Raft index overflow"))?;
+                    // Bound the decoded batch by bytes too: a single valid
+                    // application entry can be much larger than a lease record.
+                    while start < end {
+                        let entries = wal
+                            .limited_get_log_entries(start, end.min(start.saturating_add(128)))
+                            .await?;
+                        let next = start + entries.len() as u64;
+                        if entries.is_empty()
                             || entries
                                 .iter()
-                                .zip(start..=end)
+                                .zip(start..next)
                                 .any(|(entry, index)| entry.log_id.index != index)
-                            || (end == committed.index
+                            || (next == end
                                 && entries.last().map(|entry| entry.log_id) != Some(committed))
                         {
                             return Err(invalid_data(
@@ -2107,10 +2115,7 @@ impl<S: StateMachine> Core<S> {
                             .into());
                         }
                         self.store.replay_for_fork(entries)?;
-                        if end == committed.index {
-                            break;
-                        }
-                        start = end + 1;
+                        start = next;
                     }
                 }
                 if self.store.status.borrow().retired.contains(&node) {

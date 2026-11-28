@@ -48,6 +48,7 @@ struct Inner {
     log: raft_log::RaftLog<WalTypes>,
     pending_commit: Option<LogId>,
     appended_entries: u64,
+    truncations: u64,
 }
 
 impl Inner {
@@ -59,12 +60,30 @@ impl Inner {
     }
 }
 
-#[derive(Clone)]
+struct Lookahead {
+    index: u64,
+    body: EntryBytes,
+    truncations: u64,
+}
+
+impl Clone for Wal {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            append_budget: self.append_budget,
+            format: self.format,
+            term_floor: self.term_floor,
+            lookahead: None,
+        }
+    }
+}
+
 pub(crate) struct Wal {
     inner: Arc<RwLock<Option<Inner>>>,
     append_budget: usize,
     format: u16,
     term_floor: Option<u64>,
+    lookahead: Option<Lookahead>,
 }
 
 impl Wal {
@@ -84,16 +103,26 @@ impl Wal {
         // IOFlushed callback only once the group is durable.
         config.wal.flush_batch_wait = Some(Duration::from_micros(200));
         config.wal.flush_batch_max_items = Some(64);
+        Self::open_config(config, max_append_size, format)
+    }
+
+    fn open_config(
+        config: raft_log::Config,
+        max_append_size: usize,
+        format: u16,
+    ) -> io::Result<Self> {
         let log = raft_log::RaftLog::open(Arc::new(config))?;
         Ok(Self {
             inner: Arc::new(RwLock::new(Some(Inner {
                 log,
                 pending_commit: None,
                 appended_entries: 0,
+                truncations: 0,
             }))),
             append_budget: max_append_size - crate::transport::MAX_CONTROL_FRAME,
             format,
             term_floor: None,
+            lookahead: None,
         })
     }
 
@@ -112,6 +141,8 @@ impl Wal {
 
     pub(crate) async fn metrics(&self) -> io::Result<WalMetrics> {
         let inner = self.read().await?;
+        // raft-log exposes the worker's counters only through its full stats.
+        // Counting flush callbacks does not account for syncs during rotation.
         let flush = inner.log.stat().flush_metrics;
         Ok(WalMetrics {
             appended_entries: inner.appended_entries,
@@ -166,8 +197,11 @@ impl RaftLogReader<Types> for Wal {
             Bound::Excluded(&n) => n,
             Bound::Unbounded => u64::MAX,
         };
-        self.read()
-            .await?
+        let inner = self.read().await?;
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        inner
             .log
             .read(start, end)
             .map(|item| item?.1.entry())
@@ -175,18 +209,56 @@ impl RaftLogReader<Types> for Wal {
     }
 
     async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
-        let log = self.read().await?;
-        let mut remaining = self.append_budget;
-        let mut entries = Vec::new();
-        for item in log.log.read(start, end) {
-            let (_, body) = item?;
-            let len = body.0.len();
-            if !entries.is_empty() && len > remaining {
-                break;
+        let previous = self.lookahead.take();
+        let (entries, lookahead) = {
+            let inner = self.read().await?;
+            if start >= end {
+                return Ok(Vec::new());
             }
-            entries.push(body.entry()?);
-            remaining = remaining.saturating_sub(len);
-        }
+            // The previous RPC may have stopped just before this entry. A
+            // suffix truncation can replace it; a purge makes it unreadable.
+            let cached = previous.filter(|item| {
+                item.index == start
+                    && item.truncations == inner.truncations
+                    && inner
+                        .log
+                        .log_state()
+                        .purged()
+                        .is_none_or(|id| id.0.index < start)
+            });
+            let read_start = start + u64::from(cached.is_some());
+            let cached = cached.map(|item| Ok::<_, io::Error>((start, item.body)));
+            let mut remaining = self.append_budget;
+            let mut entries = Vec::new();
+            let mut lookahead = None;
+            let records = inner.log.read(read_start, end).map(|item| {
+                let (id, body) = item?;
+                Ok((id.0.index, body))
+            });
+            for item in cached.into_iter().chain(records) {
+                let (index, body) = item?;
+                let len = body.0.len();
+                if !entries.is_empty() && len > remaining {
+                    // Keep at most one frame's worth per reader. In particular,
+                    // don't retain oversized entries from an older configuration.
+                    if len <= self.append_budget {
+                        lookahead = Some(Lookahead {
+                            index,
+                            body,
+                            truncations: inner.truncations,
+                        });
+                    }
+                    break;
+                }
+                entries.push(body.entry()?);
+                remaining = remaining.saturating_sub(len);
+                if remaining == 0 {
+                    break;
+                }
+            }
+            (entries, lookahead)
+        };
+        self.lookahead = lookahead;
         Ok(entries)
     }
 
@@ -274,6 +346,7 @@ impl RaftLogStorage<Types> for Wal {
             }
             log.record_commit()?;
             log.log.truncate(first_removed)?;
+            log.truncations += 1;
             // OpenRaft can publish a snapshot after truncating a conflicting
             // suffix, without an intervening append. Persist the truncation
             // before that snapshot can become the recovery point.
@@ -550,6 +623,104 @@ mod tests {
         assert_eq!(reopened.read_committed().await.unwrap(), Some(kept));
         assert!(reopened.try_get_log_entries(1..).await.unwrap().is_empty());
         reopened.close().await.unwrap();
+        wal.close().await.unwrap();
+    }
+
+    fn app_entry(term: u64, index: u64) -> Entry {
+        Entry {
+            log_id: LogId::new(Leadership { term, node_id: 1 }, index),
+            payload: openraft::alias::EntryPayloadOf::<Types>::Normal(crate::node::Command::App(
+                vec![term as u8; 128].into(),
+            )),
+        }
+    }
+
+    async fn append_flushed<const N: usize>(wal: &mut Wal, entries: [Entry; N]) {
+        let (tx, rx) = Types::oneshot();
+        wal.append(entries, IOFlushed::signal(tx)).await.unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    async fn cold_wal(path: &Path, budget_padding: usize) -> Wal {
+        let mut config = raft_log::Config::new(path.to_str().unwrap());
+        // One append per chunk. Force the records out of the upstream cache so
+        // its miss counter measures positional reads instead of cache lookups.
+        config.wal.chunk_max_records = Some(2);
+        let budget = version::encode(&app_entry(1, 0), 2, true).unwrap().len() + budget_padding;
+        let mut wal =
+            Wal::open_config(config, budget + crate::transport::MAX_CONTROL_FRAME, 2).unwrap();
+        append_flushed(&mut wal, [0, 1, 2].map(|index| app_entry(1, index))).await;
+        {
+            let inner = wal.read().await.unwrap();
+            inner.log.wait_worker_idle().unwrap();
+            inner.log.drain_cache_evictable();
+        }
+        wal
+    }
+
+    async fn cache_misses(wal: &Wal) -> u64 {
+        wal.read().await.unwrap().log.stat().payload_cache_miss
+    }
+
+    #[tokio::test]
+    async fn byte_limited_reads_reuse_the_cold_boundary_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = cold_wal(dir.path(), 1).await;
+        let mut reader = wal.get_log_reader().await;
+        for (start, misses) in [(0, 2), (1, 3), (2, 3)] {
+            let entries = reader.limited_get_log_entries(start, 3).await.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].log_id, app_entry(1, start).log_id);
+            assert_eq!(cache_misses(&wal).await, misses);
+        }
+        wal.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_exact_byte_budget_does_not_fetch_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = cold_wal(dir.path(), 0).await;
+        let entries = wal.limited_get_log_entries(0, 3).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(cache_misses(&wal).await, 1);
+        wal.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_saved_boundary_does_not_hide_truncation_or_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = cold_wal(dir.path(), 1).await;
+        let mut reader = wal.get_log_reader().await;
+        let old = app_entry(1, 0).log_id;
+        let replacement = app_entry(2, 1).log_id;
+        reader.limited_get_log_entries(0, 3).await.unwrap();
+
+        wal.truncate_after(Some(old)).await.unwrap();
+        append_flushed(&mut wal, [app_entry(2, 1), app_entry(2, 2)]).await;
+        let entries = reader.limited_get_log_entries(1, 3).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].log_id, replacement);
+
+        wal.purge(app_entry(2, 2).log_id).await.unwrap();
+        assert!(
+            reader
+                .limited_get_log_entries(2, 3)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        wal.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_first_entry_larger_than_the_current_budget_still_makes_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = cold_wal(dir.path(), 0).await;
+        wal.append_budget -= 1;
+        let entries = wal.limited_get_log_entries(0, 3).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].log_id, app_entry(1, 0).log_id);
+        assert_eq!(cache_misses(&wal).await, 1);
         wal.close().await.unwrap();
     }
 

@@ -10,10 +10,12 @@ pub(crate) use control::{BrokerControl, ControlResponse};
 pub(crate) use dynamic_security::DynamicControl;
 use dynamic_security::DynamicPolicy;
 use external::{
-    AclDecision, PendingCheck, PendingDelivery, PinnedVerdicts, VerdictCache, VerdictContext,
+    AclDecision, PendingCheck, PendingDelivery, PendingSessions, PinnedVerdicts, VerdictCache,
+    VerdictContext,
 };
 pub(crate) use external::{
-    ExternalPlugins, ResolvedVerdict, VerdictKey, VerdictRequest, VerdictTarget,
+    CheckStep, ExternalPlugins, ResolvedVerdict, SubscribeCheck, VerdictKey, VerdictRequest,
+    VerdictTarget,
 };
 pub(crate) use telemetry::Store;
 
@@ -452,6 +454,7 @@ pub(crate) struct State {
     nodes: BTreeMap<u64, NodeIdentity>,
     last_epoch: Epoch,
     last_message: u64,
+    #[serde(deserialize_with = "State::restore_sessions")]
     sessions: BTreeMap<Arc<str>, Session>,
     #[serde(skip)]
     bridges: BTreeMap<Arc<str>, Arc<str>>,
@@ -490,7 +493,7 @@ pub(crate) struct State {
     #[serde(skip)]
     pending_will_expiry: Option<Duration>,
     #[serde(skip)]
-    pending_sessions: BTreeSet<Arc<str>>,
+    pending_sessions: PendingSessions,
     #[serde(skip)]
     external_plugins: ExternalPlugins,
     #[serde(default)]
@@ -1068,6 +1071,38 @@ impl State {
         rmp_serde::to_vec(self).expect("broker state is serializable")
     }
 
+    fn restore_sessions<'de, D: serde::Deserializer<'de>>(
+        input: D,
+    ) -> Result<BTreeMap<Arc<str>, Session>, D::Error> {
+        use serde::de::{MapAccess, Visitor};
+
+        struct Sessions;
+        impl<'de> Visitor<'de> for Sessions {
+            type Value = BTreeMap<Arc<str>, Session>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the session map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+                let mut sessions = BTreeMap::new();
+                let mut payloads = crate::inbox::SnapshotPayloads::default();
+                while let Some((id, mut session)) = input.next_entry::<Arc<str>, Session>()? {
+                    // Release this recipient's duplicate bytes before decoding the next.
+                    if let Some(inbox) = &mut session.inbox {
+                        inbox.share_snapshot_payloads(&mut payloads);
+                    }
+                    if sessions.insert(id, session).is_some() {
+                        // A noncanonical map replaced a session. Don't pin its old bytes.
+                        payloads = Default::default();
+                    }
+                }
+                Ok(sessions)
+            }
+        }
+        input.deserialize_map(Sessions)
+    }
+
     pub(crate) fn restore(&mut self, bytes: &[u8]) -> Result<Self, mqx_cluster::ClusterError> {
         fn invalid(error: impl std::fmt::Display) -> mqx_cluster::ClusterError {
             mqx_cluster::ClusterError::Restore(error.to_string())
@@ -1081,12 +1116,11 @@ impl State {
             .iter()
             .map(PendingWill::deadline)
             .min();
-        restored.pending_sessions = restored
-            .sessions
-            .iter()
-            .filter(|(_, session)| !session.pending.is_empty())
-            .map(|(id, _)| id.clone())
-            .collect();
+        for (id, session) in &restored.sessions {
+            if !session.pending.is_empty() {
+                restored.pending_sessions.invalidate(id);
+            }
+        }
         restored.rebuild_queue_expiry();
         if let Some(limits) = &restored.limits {
             restored.config = Arc::new(restored.startup_config.with_reloadable_limits(limits));
@@ -1269,7 +1303,7 @@ impl State {
                                     .peek()
                                     .and_then(Operation::verdict_time)
                                     .unwrap_or_default();
-                                self.verdicts.insert(&pinned, now);
+                                self.cache_verdicts(&pinned, now);
                             }
                             let pins = (!pinned.is_empty()).then(|| PinnedVerdicts::new(&pinned));
                             let mut replies = Vec::with_capacity(operations.len());
@@ -1396,23 +1430,35 @@ impl State {
     }
 
     fn rebuild_queue_expiry(&mut self) {
+        // The saved tick can still name a drained payload. Keep it for
+        // deterministic replay; only legacy snapshots need a new minimum.
         let saved_deadline = self.queue_expiry.at;
-        self.queue_expiry = QueueExpiry::default();
+        let mut expiry = QueueExpiry {
+            at: saved_deadline,
+            ..QueueExpiry::default()
+        };
         for session in self.sessions.values_mut() {
-            if let Some(inbox) = &mut session.inbox {
+            let inbox_at = session.inbox.as_mut().and_then(|inbox| {
                 inbox.restore_expiry();
+                inbox.next_expiry()
+            });
+            if inbox_at.is_none() && session.pending.is_empty() {
+                continue;
             }
-            self.queue_expiry.update(session);
-            for pending in &session.pending {
-                self.queue_expiry
-                    .track_pending(session, &pending.packet.message);
+            expiry.sessions.insert(session.publisher.id.clone());
+            if saved_deadline.is_none() {
+                if let Some(at) = inbox_at {
+                    expiry.at = Some(expiry.at.map_or(at, |old| old.min(at)));
+                }
+                for pending in &session.pending {
+                    schedule_queue_expiry(&mut expiry.at, &pending.packet.message);
+                }
             }
         }
-        if !self.queue_expiry.sessions.is_empty() {
-            // A cached deadline can still name an already-drained payload.
-            // Keep that tick across Raft restore so application is identical.
-            self.queue_expiry.at = saved_deadline.or(self.queue_expiry.at);
+        if expiry.sessions.is_empty() {
+            expiry.at = None;
         }
+        self.queue_expiry = expiry;
     }
 
     fn expire_queues(&mut self, now: Duration, effects: &mut Vec<Effect>) {
@@ -1442,6 +1488,10 @@ impl State {
                     queue_expiry.at = Some(queue_expiry.at.map_or(at, |previous| previous.min(at)));
                 }
             }
+            let needs_age = session
+                .pending
+                .front()
+                .is_some_and(|pending| pending.packet.message.broker_expires.is_none());
             let mut first = true;
             let mut first_expired = false;
             session.pending.retain_mut(|pending| {
@@ -1471,6 +1521,8 @@ impl State {
             }
             if session.pending.is_empty() {
                 self.pending_sessions.remove(id);
+            } else if first_expired || needs_age {
+                self.pending_sessions.invalidate(id);
             }
             !session.pending.is_empty()
                 || session
@@ -1540,6 +1592,9 @@ impl State {
         }
         let session = self.sessions.get_mut(&id).unwrap();
         session.owner = None;
+        if !session.pending.is_empty() {
+            self.pending_sessions.invalidate(&id);
+        }
         session.inbox.as_mut().unwrap().reset_outbound();
         if let Some(bridge) = &mut session.internal_bridge {
             bridge.online = false;
@@ -1658,7 +1713,7 @@ impl State {
             }
         }
         ResolvedVerdict::sort(&mut claim.verdicts);
-        self.verdicts.insert(&claim.verdicts, claim.now);
+        self.cache_verdicts(&claim.verdicts, claim.now);
         // handle_connect.c: connect__on_authorised counts non-clean CONNECTs.
         self.persistence_changes += u64::from(!claim.clean_start);
         self.last_epoch += 1;
@@ -1743,6 +1798,7 @@ impl State {
             });
         }
         if present && !self.sessions[&lease.id].pending.is_empty() {
+            self.pending_sessions.invalidate(&lease.id);
             self.request_pending(&lease.id, claim.now, effects);
         }
         Reply::Claimed { lease, present }
@@ -2185,6 +2241,8 @@ impl State {
             config: &self.config,
             queue_expiry: &mut self.queue_expiry,
             pending_sessions: &mut self.pending_sessions,
+            verdicts: &self.verdicts,
+            external_plugins: &self.external_plugins,
             effects,
             counters: &mut self.sys_counters,
             persistence_changes: &mut self.persistence_changes,
@@ -2376,6 +2434,8 @@ impl State {
                 config: &self.config,
                 queue_expiry: &mut self.queue_expiry,
                 pending_sessions: &mut self.pending_sessions,
+                verdicts: &self.verdicts,
+                external_plugins: &self.external_plugins,
                 effects,
                 counters: &mut self.sys_counters,
                 persistence_changes: &mut self.persistence_changes,
@@ -2514,7 +2574,9 @@ impl Router<'_> {
 struct DeliverySink<'a> {
     config: &'a BrokerConfig,
     queue_expiry: &'a mut QueueExpiry,
-    pending_sessions: &'a mut BTreeSet<Arc<str>>,
+    pending_sessions: &'a mut PendingSessions,
+    verdicts: &'a VerdictCache,
+    external_plugins: &'a ExternalPlugins,
     effects: &'a mut Vec<Effect>,
     counters: &'a mut Values,
     persistence_changes: &'a mut u64,
@@ -2544,7 +2606,13 @@ impl DeliverySink<'_> {
             }
             AclDecision::Missing(key) => {
                 if session.pending.is_empty() {
-                    self.pending_sessions.insert(session.publisher.id.clone());
+                    self.pending_sessions.park(
+                        session,
+                        &packet.message,
+                        key.clone(),
+                        self.verdicts,
+                        self.external_plugins,
+                    );
                     self.effects.push(Effect::NeedVerdicts {
                         target: VerdictTarget::Session(session.owner),
                         keys: vec![key],
@@ -2932,6 +3000,138 @@ mod tests {
         );
         state.apply(Command::Expire(cutoff + one_hour));
         assert_eq!(state.next_expiry(), None);
+    }
+
+    #[test]
+    fn raft_restore_rebuilds_queue_expiry_without_replacing_the_saved_tick() {
+        let config = Arc::new(BrokerConfig::default());
+        let mut state = State::new(config.clone());
+        for id in ["idle", "inbox", "pending"] {
+            assert!(matches!(
+                state.apply(claim(id.into(), false)).reply,
+                Reply::Claimed { .. }
+            ));
+        }
+        let hours = |n: u64| Duration::from_secs(n * 3600);
+        let delivery = |at| Delivery {
+            message: Arc::new(Message {
+                broker_expires: Some(at),
+                ..retained_test_message("queue", None)
+            }),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            dedup_id: None,
+            subscription_identifier: 0,
+        };
+        state.sessions.get_mut("pending").unwrap().pending.extend([
+            PendingDelivery {
+                packet: delivery(hours(3)),
+                check: PendingCheck::Allowed,
+            },
+            PendingDelivery {
+                packet: delivery(hours(2)),
+                check: PendingCheck::Allowed,
+            },
+        ]);
+        let inbox = state
+            .sessions
+            .get_mut("inbox")
+            .unwrap()
+            .inbox
+            .as_mut()
+            .unwrap();
+        assert_eq!(
+            inbox.offer(delivery(hours(4)), false, QoS::ExactlyOnce, &config),
+            Offer::Queued
+        );
+
+        for (saved, expected) in [(Some(hours(1)), hours(1)), (None, hours(2))] {
+            state.queue_expiry.at = saved;
+            let bytes = state.snapshot();
+            let mut restored = State::new(config.clone());
+            restored.restore(&bytes).unwrap();
+            assert_eq!(restored.queue_expiry.at, Some(expected));
+            assert_eq!(
+                restored.queue_expiry.sessions,
+                BTreeSet::from([Arc::<str>::from("inbox"), Arc::<str>::from("pending")])
+            );
+            if saved.is_some() {
+                assert_eq!(restored.snapshot(), bytes);
+                restored.apply(Command::Expire(hours(1)));
+                assert_eq!(restored.queue_expiry.at, Some(hours(2)));
+            }
+            restored.apply(Command::Expire(hours(2)));
+            assert_eq!(restored.sessions["pending"].pending.len(), 1);
+            assert_eq!(restored.queue_expiry.at, Some(hours(3)));
+        }
+    }
+
+    #[test]
+    fn raft_restore_shares_large_outbound_fanout_without_changing_snapshot_bytes() {
+        const FANOUT: usize = 16;
+        const PAYLOAD: usize = 16 * 1024;
+        let config = Arc::new(BrokerConfig::default());
+        let mut state = State::new(config.clone());
+        let mut different = vec![42; PAYLOAD];
+        different[PAYLOAD / 4] = 99; // Same cached fingerprint, different message.
+        let message = Arc::new(Message {
+            payload: Bytes::from(vec![42; PAYLOAD]),
+            broker_expires: Some(Duration::from_secs(3600)),
+            ..retained_test_message("queue", None)
+        });
+        let collision = Arc::new(Message {
+            payload: Bytes::from(different),
+            ..(*message).clone()
+        });
+        for n in 0..=FANOUT {
+            let id: Arc<str> = format!("subscriber-{n:02}").into();
+            assert!(matches!(
+                state.apply(claim(id.clone(), false)).reply,
+                Reply::Claimed { .. }
+            ));
+            let inbox = state.sessions.get_mut(&id).unwrap().inbox.as_mut().unwrap();
+            let packet = if n == FANOUT { &collision } else { &message };
+            let online = n % 2 == 0;
+            let offer = inbox.offer(
+                Delivery {
+                    message: packet.clone(),
+                    qos: QoS::AtLeastOnce,
+                    retain: false,
+                    dedup_id: None,
+                    subscription_identifier: n as u32,
+                },
+                online,
+                QoS::ExactlyOnce,
+                &config,
+            );
+            let expected = if online { Offer::Ready } else { Offer::Queued };
+            assert_eq!(offer, expected);
+        }
+        state.rebuild_queue_expiry();
+
+        let bytes = state.snapshot();
+        assert!(bytes.len() > (FANOUT + 1) * PAYLOAD);
+        let mut restored = State::new(config);
+        restored.restore(&bytes).unwrap();
+        let mut messages = Vec::new();
+        for session in restored.sessions.values() {
+            session
+                .inbox
+                .as_ref()
+                .unwrap()
+                .visit_messages(|message| messages.push(message.clone()));
+        }
+        assert_eq!(messages.len(), FANOUT + 1);
+        for same in &messages[1..FANOUT] {
+            assert_eq!(same.payload.as_ptr(), messages[0].payload.as_ptr());
+            assert!(!Arc::ptr_eq(same, &messages[0]));
+        }
+        assert_ne!(
+            messages[FANOUT].payload.as_ptr(),
+            messages[0].payload.as_ptr()
+        );
+        assert_eq!(messages[FANOUT], collision);
+        assert_eq!(restored.snapshot(), bytes);
     }
 
     #[test]

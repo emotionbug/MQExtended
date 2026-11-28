@@ -55,6 +55,12 @@ In each of these cases the outcome depends on callback order across plugin kinds
 - A standalone broker with `persistence true` doesn't save deliveries that are waiting for a verdict, or cached verdicts.
 - The C plugin's memory errors and the Go plugin's panics are not reproduced. Input that would overflow or crash the original gets a defined result instead.
 
+### SQL query plans
+
+The SQL is yours: the broker doesn't own the schema, rewrite queries, or create indexes on startup. Check the actual login, superuser and ACL queries with representative bind values, including a miss. For example, `SELECT topic FROM acl WHERE name = ? AND acc = ?` can use an index on `acl(name, acc)`; `SELECT hash FROM users WHERE name = ?` can use one on `users(name)`. On SQLite, inspect `EXPLAIN QUERY PLAN` for `SEARCH ... USING INDEX` rather than `SCAN`; on PostgreSQL or MySQL use `EXPLAIN`. Keep the original row order and multiplicity. In particular, don't add `LIMIT 1` to a go-auth ACL query: a later invalid row must invalidate an earlier grant.
+
+An index avoids reading other users' rows; it doesn't avoid the checks for the current user. With caching off, a retained wildcard can require a read check per matching topic and a write check for each original publisher. Network round trips and that user's ACL result size still count.
+
 ## mosquitto-auth-plug
 
 - All back-ends are available: `files`, `cdb`, `sqlite`, `redis`, `memcached`, `postgres`, `mysql`, `ldap`, `http`, `jwt` and `mongo`. The `psk` back-end fails to load, as in the plugin's stock build, which leaves it out.

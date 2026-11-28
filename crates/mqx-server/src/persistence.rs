@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -266,22 +267,19 @@ fn snapshot_path(config: &PersistenceConfig) -> PathBuf {
 async fn read_mosquitto(config: &ServerConfig, auto_recover: bool) -> Result<Load, ServerError> {
     let path = config.persistence.mosquitto_path();
     let listeners = config.per_listener_settings.then(|| {
-        config
-            .listeners
-            .iter()
-            .enumerate()
-            .filter(|(_, listener)| {
-                listener.protocol != ListenerProtocol::HttpApi && listener.port != 0
-            })
-            .map(|(index, listener)| (listener.port, index as u64 + 1))
-            .collect::<Vec<_>>()
+        // A database import resolves a port on every client/message record.
+        // As with listener lookup at runtime, the first matching port wins.
+        let mut ports = HashMap::new();
+        for (index, listener) in config.listeners.iter().enumerate() {
+            if listener.protocol != ListenerProtocol::HttpApi && listener.port != 0 {
+                ports.entry(listener.port).or_insert(index as u64 + 1);
+            }
+        }
+        ports
     });
     load_database(IMPORT_FAILED, path, auto_recover, move |path| {
         PersistentState::read_mosquitto(path, |port| match &listeners {
-            Some(listeners) => listeners
-                .iter()
-                .find(|(candidate, _)| *candidate == port)
-                .map_or(0, |(_, id)| *id),
+            Some(ports) => ports.get(&port).copied().unwrap_or(0),
             None => 1,
         })
     })

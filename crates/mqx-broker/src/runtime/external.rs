@@ -4,9 +4,68 @@ use mqx_auth::external::Verdict;
 use tokio::task::JoinSet;
 
 use super::*;
-use crate::state::{ExternalPlugins, VerdictRequest};
+use crate::state::{CheckStep, ExternalPlugins, SubscribeCheck, VerdictRequest};
 
 type Request = (VerdictTarget, Arc<[VerdictKey]>);
+
+struct SubscribePreflight<'a> {
+    broker: &'a Broker,
+    lease: &'a Lease,
+    plugins: ExternalPlugins,
+    now: Duration,
+    verdicts: Vec<ResolvedVerdict>,
+    reusable: BTreeMap<VerdictKey, usize>,
+}
+
+impl SubscribePreflight<'_> {
+    async fn allowed(&mut self, gate: SubscribeCheck<'_>) -> Result<bool, ()> {
+        let mut pin = None;
+        loop {
+            let step = self.broker.read_state(|state| {
+                state.subscribe_check(
+                    self.lease,
+                    gate,
+                    self.now,
+                    pin.map(|i: usize| &self.verdicts[i]),
+                )
+            });
+            let decision = match step {
+                CheckStep::Done(v) => v,
+                CheckStep::Query(request) => {
+                    let key = match &request {
+                        VerdictRequest::Missing(key) => key,
+                        VerdictRequest::Cached(value) => &value.key,
+                    };
+                    let index = if let Some(&index) = self.reusable.get(key) {
+                        index
+                    } else {
+                        let value = match request {
+                            VerdictRequest::Missing(key) => {
+                                check(&self.plugins, &key, self.broker.now()).await
+                            }
+                            VerdictRequest::Cached(value) => value,
+                        };
+                        let i = self.verdicts.len();
+                        if value.verdict != Verdict::Error && !value.expires.is_zero() {
+                            self.reusable.insert(value.key.clone(), i);
+                        }
+                        self.verdicts.push(value);
+                        i
+                    };
+                    // Only Defer needs another local decision (file/dynamic ACL).
+                    pin = Some(index);
+                    self.verdicts[index].verdict
+                }
+            };
+            match decision {
+                Verdict::Allow => return Ok(true),
+                Verdict::Deny => return Ok(false),
+                Verdict::Error => return Err(()),
+                Verdict::Defer => {}
+            }
+        }
+    }
+}
 
 pub(super) struct Resolver {
     send: mpsc::UnboundedSender<Request>,
@@ -77,40 +136,52 @@ impl Broker {
         lease: &Lease,
         operation: &Operation,
     ) -> Vec<ResolvedVerdict> {
-        if !matches!(
-            operation,
-            Operation::Receive(_)
-                | Operation::ReceiveAdmitted(_)
-                | Operation::ReceiveBirth { .. }
-                | Operation::Subscribe(..)
-                | Operation::SubscribeDollarRoot(..)
-        ) {
+        if !self.0.external_enabled.load(Ordering::Acquire) {
             return Vec::new();
         }
-        let now = self.now();
-        let mut verdicts = self
-            .resolve_requests(|state, _| state.operation_verdicts(lease, operation, now))
-            .await;
-        if matches!(
-            operation,
-            Operation::Subscribe(..) | Operation::SubscribeDollarRoot(..)
-        ) && !verdicts.is_empty()
-        {
-            loop {
-                // Preserve the order of separate checks with the same key.
-                verdicts.sort_by(|a, b| a.key.cmp(&b.key));
-                let additional = self
-                    .resolve_requests(|state, _| {
-                        state.operation_verdicts_with(lease, operation, now, &verdicts)
-                    })
-                    .await;
-                if additional.is_empty() {
-                    break;
+        let (filters, subscribed_at) = match operation {
+            Operation::Receive(p)
+            | Operation::ReceiveAdmitted(p)
+            | Operation::ReceiveBirth { publication: p, .. } => {
+                return self.resolve_write(lease, p).await;
+            }
+            Operation::Subscribe(filters, at) | Operation::SubscribeDollarRoot(filters, at) => {
+                (filters, *at)
+            }
+            _ => return Vec::new(),
+        };
+        let mut plan = SubscribePreflight {
+            broker: self,
+            lease,
+            plugins: self.read_state(|state| state.external_plugins().clone()),
+            now: self.now(),
+            verdicts: Vec::new(),
+            reusable: BTreeMap::new(),
+        };
+        let dollar_root = matches!(operation, Operation::SubscribeDollarRoot(..));
+        let mut granted = BTreeSet::new();
+        'filters: for filter in filters {
+            match plan.allowed(SubscribeCheck::Filter(&filter.filter)).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(()) => break,
+            }
+            let previous = filters.len() > 1 && !granted.insert(filter.filter.as_str());
+            let topics = self.read_state(|state| {
+                state.retained_check_topics(lease, filter, previous, subscribed_at, dollar_root)
+            });
+            for topic in topics {
+                match plan.allowed(SubscribeCheck::Read(&topic)).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(()) => break 'filters,
                 }
-                verdicts.extend(additional);
+                if plan.allowed(SubscribeCheck::Source(&topic)).await.is_err() {
+                    break 'filters;
+                }
             }
         }
-        verdicts
+        plan.verdicts
     }
 
     pub(super) async fn resolve_claim(&self, claim: &Claim) -> Vec<ResolvedVerdict> {
@@ -202,12 +273,7 @@ impl Broker {
         if !dirty || !responsible(&self.0, target) {
             return;
         }
-        let retry = |state: &State| {
-            state
-                .pending_verdicts(self.now())
-                .into_iter()
-                .any(|(destination, keys)| destination == target && keys == finished)
-        };
+        let retry = |state: &State| state.has_pending_request(self.now(), target, finished);
         match &self.0.log {
             Log::Local { .. } => {
                 let mut runtime = self.0.runtime.lock().unwrap();
@@ -359,6 +425,8 @@ mod tests {
         reading: Arc<Notify>,
         reads: AtomicUsize,
         reuse_for: Duration,
+        stop_on: Option<&'static str>,
+        calls: Option<Mutex<Vec<(String, AclAccess)>>>,
     }
 
     impl ExternalSecurity for Acl {
@@ -385,10 +453,13 @@ mod tests {
         fn authorize<'a>(
             &'a self,
             _: &'a AclIdentity,
-            _: &'a str,
+            topic: &'a str,
             access: AclAccess,
         ) -> BoxFuture<'a, Authorization> {
             Box::pin(async move {
+                if let Some(calls) = &self.calls {
+                    calls.lock().unwrap().push((topic.to_owned(), access));
+                }
                 if access == AclAccess::Read {
                     self.reads.fetch_add(1, Ordering::Relaxed);
                 }
@@ -397,7 +468,11 @@ mod tests {
                     std::future::pending().await
                 } else {
                     Authorization {
-                        verdict: Verdict::Allow,
+                        verdict: if self.stop_on == Some(topic) {
+                            Verdict::Error
+                        } else {
+                            Verdict::Allow
+                        },
                         reuse_for: self.reuse_for,
                     }
                 }
@@ -424,6 +499,63 @@ mod tests {
             dynamic_security_revision: None,
             verdicts: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn retained_sql_checks_stop_at_first_error_before_later_rows_or_filters() {
+        let broker = Broker::new(BrokerConfig::default());
+        let plugin = Arc::new(Acl {
+            stop_on: Some("db/error"),
+            calls: Some(Mutex::new(Vec::new())),
+            ..Acl::default()
+        });
+        let handle = SecurityHandle::default().with_external(0, plugin.clone());
+        let ClaimResult::Accepted(reader, _) = broker
+            .claim(&handle, claim("reader", true), None)
+            .await
+            .unwrap()
+        else {
+            panic!("reader claim")
+        };
+        let ClaimResult::Accepted(writer, _) = broker
+            .claim(&SecurityHandle::default(), claim("writer", false), None)
+            .await
+            .unwrap()
+        else {
+            panic!("writer claim")
+        };
+        for topic in ["db/first", "db/error", "db/never"] {
+            let packet = Publish {
+                topic: topic.into(),
+                retain: true,
+                qos: QoS::AtMostOnce,
+                dup: false,
+                packet_id: None,
+                payload: Bytes::from_static(b"present"),
+            };
+            broker
+                .act(
+                    &writer,
+                    Operation::Receive(Publication::legacy(packet, broker.now())),
+                )
+                .await
+                .unwrap();
+        }
+        let filters =
+            ["db/#", "later"].map(|f| SubscriptionRequest::legacy((f.into(), QoS::AtMostOnce)));
+        let reply = broker
+            .act(&reader, Operation::subscribe(filters.into(), broker.now()))
+            .await
+            .unwrap();
+        assert_eq!(reply, Reply::RetainedAclError);
+        assert_eq!(
+            *plugin.calls.as_ref().unwrap().lock().unwrap(),
+            [
+                ("db/#".into(), AclAccess::Subscribe),
+                ("db/first".into(), AclAccess::Read),
+                ("db/error".into(), AclAccess::Read),
+            ]
+        );
     }
 
     #[tokio::test]

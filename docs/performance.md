@@ -46,6 +46,21 @@ As a separate control on the new build, each client subscribed to its own topic.
 
 Dynamic-security administration also used to scan every connection for each listed user and every client for each group. With 4,000 users, groups and connections (one membership per user), the in-process release measurement for policy JSON serialization went from 345 to 17 ms; the verbose client and group query batch went from 477 to 63 ms. Old and new output bytes matched. These times exclude disk, network and policy parsing.
 
+### Database-backed ACLs and Raft recovery
+
+One Linux release process per size and revision, two Tokio workers, MQTT on loopback. Baseline `0ccea9c`; single runs, not production latency bounds.
+
+| Workload | Smaller case, before → after | Larger case, before → after |
+| --- | ---: | ---: |
+| Subscribe to `items/#` with uncached go-auth SQLite ACLs; through SUBACK and receipt of every retained payload | 500 topics: 0.393 → 0.111 s | 2,000 topics: 5.024 → 0.353 s |
+| Restart from the same single-voter WAL after creating and clearing sibling retained topics oldest first; process start to successful MQTT connect | 4,000 topics: 0.213 → 0.145 s | 16,000 topics: 1.340 → 0.202 s |
+
+SQLite had indexes on user name and on `(name, acc)`. The broker now visits the matching retained topics once to plan checks, without rechecking every earlier topic after each database callback. It still calls the backend for each required uncached decision. SQL supplied by the operator still needs an appropriate [query plan](auth-plugins.md).
+
+The recovery comparison used copies of the same pre-change WAL with no snapshot. Replay still reads the committed tail, but deleting a retained leaf no longer shifts all its remaining siblings. Startup CPU time was 0.10 → 0.03 s and 1.23 → 0.09 s respectively. A wildcard subscribe after each restart verified the sole surviving message.
+
+For snapshot restore, 64 offline sessions each held the same eight 64 KiB QoS 1 payloads. Both versions opened copies of the same 34,653,044-byte pre-change snapshot and WAL. At the first successful MQTT connection RSS was 112.9 → 83.3 MiB (process high-water mark 140.5 → 110.8 MiB). Two resumed sessions received all eight original payloads in order. This reduces memory for repeated queue payloads, not the serialized snapshot or all restore workloads.
+
 ### Memory per device, subscription and fan-out burst
 
 Added broker RSS on Linux relative to the same process before each workload. One fresh standalone release process per case and revision; two Tokio workers, loopback MQTT 3.1.1, TCP_NODELAY on, persistence and `$SYS` sampling off.

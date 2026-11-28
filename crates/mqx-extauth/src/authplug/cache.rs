@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -95,19 +95,26 @@ impl Lifetime {
 }
 
 #[derive(Default)]
-pub(super) struct AuthCache(Mutex<HashMap<Key, (Verdict, u64)>>);
+pub(super) struct AuthCache(Mutex<Records>);
+
+#[derive(Default)]
+struct Records {
+    entries: HashMap<Key, (Verdict, u64)>,
+    expiries: BTreeSet<(u64, Key)>,
+}
 
 impl AuthCache {
     pub(super) fn query(&self, key: Key, username: &str, now: u64) -> Option<Verdict> {
-        let mut entries = self
+        let mut records = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let &(verdict, expiry) = entries.get(&key)?;
+        let &(verdict, expiry) = records.entries.get(&key)?;
         // cache.c: auth_cache_q expires after, not on, the expiry second.
         if now > expiry {
             log(format_args!(" Expired [<redacted>] for ({username})"));
-            entries.remove(&key);
+            records.entries.remove(&key);
+            records.expiries.remove(&(expiry, key));
             None
         } else {
             // MOSQ_ERR_UNKNOWN is both stored and the miss sentinel.
@@ -116,33 +123,35 @@ impl AuthCache {
     }
 
     pub(super) fn insert(&self, key: Key, username: &str, verdict: Verdict, now: u64, ttl: u64) {
-        let mut entries = self
+        let mut records = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        use std::collections::hash_map::Entry;
+        let Records { entries, expiries } = &mut *records;
         // cache.c: auth_cache updates an existing decision, not its expiry.
         match entries.entry(key) {
             Entry::Occupied(mut entry) => {
                 if now > entry.get().1 {
                     log(format_args!(" Expired [<redacted>] for ({username})"));
-                    entry.remove();
+                    let (_, expiry) = entry.remove();
+                    expiries.remove(&(expiry, key));
                 } else {
                     entry.get_mut().0 = verdict;
                 }
             }
             Entry::Vacant(entry) => {
-                entry.insert((verdict, now.saturating_add(ttl)));
+                let expiry = now.saturating_add(ttl);
+                entry.insert((verdict, expiry));
+                expiries.insert((expiry, key));
                 log(format_args!(" Cached  [<redacted>] for ({username})"));
             }
         }
-        entries.retain(|_, (_, expiry)| {
-            let live = now <= *expiry;
-            if !live {
-                log(format_args!(" Cleanup [<redacted>]"));
-            }
-            live
-        });
+        // Only visit expired records, even after a burst of distinct logins.
+        while expiries.first().is_some_and(|(expiry, _)| *expiry < now) {
+            let (_, key) = expiries.pop_first().expect("an expired entry");
+            entries.remove(&key);
+            log(format_args!(" Cleanup [<redacted>]"));
+        }
     }
 }
 
@@ -204,5 +213,27 @@ mod tests {
         cache.insert(key, "a", Verdict::Defer, 105, 10);
         assert_eq!(cache.query(key, "a", 110), Some(Verdict::Defer));
         assert_eq!(cache.query(key, "a", 111), None);
+    }
+
+    #[test]
+    fn cache_cleans_expired_records_without_removing_live_ones() {
+        let cache = AuthCache::default();
+        let queried = key([b"queried"]);
+        let swept = key([b"swept"]);
+        let replaced = key([b"replaced"]);
+        let live = key([b"live"]);
+        for key in [queried, swept, replaced] {
+            cache.insert(key, "a", Verdict::Allow, 100, 10);
+        }
+        cache.insert(live, "a", Verdict::Allow, 110, 1);
+        assert_eq!(cache.query(swept, "a", 110), Some(Verdict::Allow));
+        assert_eq!(cache.query(queried, "a", 111), None);
+
+        // A now-expired occupied key is removed, not replaced.
+        cache.insert(replaced, "a", Verdict::Defer, 111, 10);
+        let records = cache.0.lock().unwrap();
+        assert_eq!(records.entries.len(), 1);
+        assert_eq!(records.entries.get(&live), Some(&(Verdict::Allow, 111)));
+        assert_eq!(records.expiries, BTreeSet::from([(111, live)]));
     }
 }

@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, VecDeque},
+    hash::{BuildHasher, RandomState},
     sync::Arc,
     time::Duration,
 };
@@ -152,6 +153,55 @@ pub(crate) struct Delivery {
 pub(crate) enum DedupId {
     Log(u64),
     Peer([u64; 2]),
+}
+
+/// Re-share large payloads after reading the inline snapshot encoding.
+#[derive(Default)]
+pub(crate) struct SnapshotPayloads {
+    hash: RandomState,
+    slots: Vec<Option<(u64, Bytes)>>,
+}
+
+impl SnapshotPayloads {
+    fn share(&mut self, message: &mut Arc<Message>) {
+        const MIN_PAYLOAD: usize = 4 * 1024;
+        const SLOTS: usize = 4096;
+        let len = message.payload.len();
+        if len < MIN_PAYLOAD {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(SLOTS, || None);
+        }
+
+        // Sample a bounded number of bytes even for very large MQTT payloads.
+        // One candidate per slot bounds the cost of collisions as well.
+        let mid = len / 2;
+        let payload = message.payload.as_ref();
+        let key = self.hash.hash_one((
+            message.expires,
+            message.broker_expires,
+            len,
+            &payload[..8],
+            &payload[mid..mid + 8],
+            &payload[len - 8..],
+        ));
+        let slot = &mut self.slots[key as usize % SLOTS];
+        if let Some((known, cached)) = slot.as_ref()
+            && *known == key
+            && cached == &message.payload
+        {
+            // The store gauges count publications by Message identity. Only
+            // replace the backing bytes of a newly decoded, unshared record.
+            if let Some(message) = Arc::get_mut(message) {
+                message.payload = cached.clone();
+            }
+        } else {
+            // A previously visited delivery still owns these bytes, so the
+            // table does not keep any otherwise-unreferenced payload alive.
+            *slot = Some((key, message.payload.clone()));
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +510,14 @@ impl Inbox {
         }
         inbox.rebuild_expiry();
         inbox
+    }
+
+    pub(crate) fn share_snapshot_payloads(&mut self, payloads: &mut SnapshotPayloads) {
+        for entry in self.in_flight.iter_mut().chain(&mut self.queued) {
+            if let Some(delivery) = &mut entry.delivery {
+                payloads.share(&mut delivery.message);
+            }
+        }
     }
 
     pub(crate) fn visit_messages(&self, mut visit: impl FnMut(&Arc<Message>)) {

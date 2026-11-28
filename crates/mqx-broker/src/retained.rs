@@ -1,6 +1,6 @@
-use std::{str::Split, sync::Arc, time::Duration};
+use std::{hash::RandomState, str::Split, sync::Arc, time::Duration};
 
-use indexmap::IndexMap;
+use hashlink::{LinkedHashMap, linked_hash_map::RawEntryMut};
 use serde::{Deserialize, Serialize};
 
 use crate::inbox::{MAX_MESSAGE_AGE, Message};
@@ -36,10 +36,61 @@ impl From<RetainedTree> for Retained {
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Branch {
-    children: IndexMap<Box<str>, Self>,
+    #[serde(with = "children")]
+    children: Option<Box<ChildMap>>,
     message: Option<Arc<Message>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stored_at: Option<Duration>,
+}
+
+// A retained tombstone prunes one child without shifting all later siblings.
+// Leaves do not allocate a map. Snapshots still contain insertion-ordered maps
+// (including an empty map for a leaf), not linked-list or Option metadata.
+type ChildMap = LinkedHashMap<Box<str>, Branch, RandomState>;
+
+mod children {
+    use super::*;
+    use serde::{
+        Deserializer, Serializer,
+        de::{MapAccess, Visitor},
+        ser::SerializeMap,
+    };
+    use std::fmt;
+
+    pub(super) fn serialize<S: Serializer>(
+        children: &Option<Box<ChildMap>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match children {
+            Some(map) => s.collect_map(map.iter()),
+            None => s.serialize_map(Some(0))?.end(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Box<ChildMap>>, D::Error> {
+        struct Children;
+        impl<'de> Visitor<'de> for Children {
+            type Value = Option<Box<ChildMap>>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of retained topic levels")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+                let capacity = input.size_hint().unwrap_or_default().min(1024);
+                let Some((key, value)) = input.next_entry()? else {
+                    return Ok(None);
+                };
+                let mut children = ChildMap::with_capacity_and_hasher(capacity, RandomState::new());
+                children.insert(key, value);
+                while let Some((key, value)) = input.next_entry()? {
+                    children.replace(key, value);
+                }
+                Ok(Some(Box::new(children)))
+            }
+        }
+        d.deserialize_map(Children)
+    }
 }
 
 impl Retained {
@@ -60,7 +111,7 @@ impl Retained {
     pub(crate) fn get(&self, topic: &str) -> Option<&Arc<Message>> {
         let mut branch = self.root(topic);
         for level in topic.split('/') {
-            branch = branch.children.get(level)?;
+            branch = branch.child(level)?;
         }
         branch.message.as_ref()
     }
@@ -138,7 +189,7 @@ impl Retained {
                 &mut self.ordinary
             };
             for level in message.topic.split('/') {
-                root = root.children.get_mut(level).unwrap();
+                root = root.children.as_mut().unwrap().get_mut(level).unwrap();
             }
             root.clear_message(&mut self.count);
         }
@@ -169,8 +220,7 @@ impl Retained {
             // retain.c: retain__search starts a dollar topic at level zero,
             // where `/#` includes the parent only if it has children.
             self.dollar
-                .children
-                .get(levels.next().unwrap())
+                .child(levels.next().unwrap())
                 .is_none_or(|branch| branch.search(levels, false, &mut visit))
         } else {
             self.root(filter).search(levels, true, &mut visit)
@@ -228,17 +278,29 @@ impl Retained {
 }
 
 impl Branch {
+    fn child(&self, level: &str) -> Option<&Self> {
+        self.children.as_ref()?.get(level)
+    }
+
+    fn children(&self) -> impl Iterator<Item = &Self> {
+        self.children.iter().flat_map(|map| map.values())
+    }
+
+    fn children_mut(&mut self) -> impl Iterator<Item = &mut Self> {
+        self.children.iter_mut().flat_map(|map| map.values_mut())
+    }
+
     fn for_each(&self, visit: &mut impl FnMut(&Arc<Message>, Option<Duration>)) {
         if let Some(message) = &self.message {
             visit(message, self.stored_at);
         }
-        for child in self.children.values() {
+        for child in self.children() {
             child.for_each(visit);
         }
     }
 
     fn count(&self) -> i64 {
-        i64::from(self.message.is_some()) + self.children.values().map(Self::count).sum::<i64>()
+        i64::from(self.message.is_some()) + self.children().map(Self::count).sum::<i64>()
     }
 
     fn clear_message(&mut self, count: &mut i64) -> bool {
@@ -258,22 +320,35 @@ impl Branch {
     ) -> bool {
         let Some(level) = levels.next() else {
             if message.payload.is_empty() {
-                return self.clear_message(count) && self.children.is_empty();
+                return self.clear_message(count) && self.children.is_none();
             }
             self.stored_at = stored_at;
             *count += i64::from(self.message.replace(message.clone()).is_none());
             return false;
         };
-        let child = if let Some(index) = self.children.get_index_of(level) {
-            self.children.get_index_mut(index).unwrap().1
-        } else if create_path {
-            self.children.entry(level.into()).or_default()
+        let children = if create_path {
+            self.children.get_or_insert_with(Box::default)
+        } else if let Some(children) = &mut self.children {
+            children
         } else {
             return false;
         };
+        let child = match children.raw_entry_mut().from_key(level) {
+            RawEntryMut::Occupied(entry) => entry.into_key_value().1,
+            RawEntryMut::Vacant(entry) if create_path => {
+                entry.insert(level.into(), Self::default()).1
+            }
+            RawEntryMut::Vacant(_) => return false,
+        };
         if child.store(levels, message, stored_at, create_path, count) {
-            self.children.shift_remove(level);
-            return self.children.is_empty() && self.message.is_none();
+            children.remove(level);
+            if children.is_empty() {
+                self.children = None;
+                return self.message.is_none();
+            }
+            if children.len() < children.capacity() / 4 {
+                children.shrink_to_fit();
+            }
         }
         false
     }
@@ -289,17 +364,15 @@ impl Branch {
         match levels.next() {
             None => self.visit_message(visit),
             Some("#") => {
-                self.children.values().all(|child| child.visit_tree(visit))
-                    && ((!include_leaf_for_hash && self.children.is_empty())
+                self.children().all(|child| child.visit_tree(visit))
+                    && ((!include_leaf_for_hash && self.children.is_none())
                         || self.visit_message(visit))
             }
             Some("+") => self
-                .children
-                .values()
+                .children()
                 .all(|child| child.search(levels.clone(), true, visit)),
             Some(level) => self
-                .children
-                .get(level)
+                .child(level)
                 .is_none_or(|child| child.search(levels, true, visit)),
         }
     }
@@ -314,7 +387,7 @@ impl Branch {
     }
 
     fn visit_tree(&self, visit: &mut impl FnMut(&Arc<Message>, Option<Duration>) -> bool) -> bool {
-        self.visit_message(visit) && self.children.values().all(|child| child.visit_tree(visit))
+        self.visit_message(visit) && self.children().all(|child| child.visit_tree(visit))
     }
 
     fn initialize_age(&mut self, now: Option<Duration>) -> bool {
@@ -329,7 +402,7 @@ impl Branch {
                 undated = true;
             }
         }
-        for child in self.children.values_mut() {
+        for child in self.children_mut() {
             undated |= child.initialize_age(now);
         }
         undated
@@ -343,7 +416,7 @@ impl Branch {
         count: &mut i64,
     ) -> bool {
         let mut pending = false;
-        for child in self.children.values_mut() {
+        for child in self.children_mut() {
             pending |= child.expire(now, max_age, persistence_changes, count);
         }
         let Some(message) = &self.message else {
@@ -365,6 +438,7 @@ impl Branch {
 mod tests {
     use super::*;
     use crate::{BrokerConfig, ReloadableLimits, inbox::Publisher, persistence::PersistentState};
+    use indexmap::IndexMap;
 
     fn message(topic: &str, payload: &'static [u8], expires: Option<Duration>) -> Arc<Message> {
         Arc::new(Message {
@@ -383,6 +457,39 @@ mod tests {
             expires,
             broker_expires: None,
         })
+    }
+
+    #[test]
+    fn sibling_deletes_keep_replay_order_across_snapshot_restore() {
+        let mut tree = Retained::default();
+        for name in ["z", "a", "b", "c", "d", "e"] {
+            tree.store(&message(name, b"initial", None), None);
+        }
+        for name in ["a", "c", "e"] {
+            tree.store(&message(name, b"", None), None);
+        }
+        tree.store(&message("b", b"replaced", None), None);
+        tree.store(&message("a", b"readded", None), None);
+        let bytes = rmp_serde::to_vec(&tree).unwrap();
+        let restored: Retained = rmp_serde::from_slice(&bytes).unwrap();
+        let mut order = Vec::new();
+        restored.inspect("#", Duration::ZERO, false, None, |m| {
+            order.push((m.topic.clone(), m.payload.clone()));
+            true
+        });
+        assert_eq!(
+            order,
+            [
+                ("z", "initial"),
+                ("b", "replaced"),
+                ("d", "initial"),
+                ("a", "readded")
+            ]
+            .map(|(topic, payload)| (
+                Box::from(topic),
+                bytes::Bytes::from_static(payload.as_bytes())
+            ))
+        );
     }
 
     #[test]

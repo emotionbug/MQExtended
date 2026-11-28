@@ -75,6 +75,18 @@ pub(crate) enum VerdictRequest {
     Missing(VerdictKey),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SubscribeCheck<'a> {
+    Filter(&'a str),
+    Read(&'a str),
+    Source(&'a str),
+}
+
+pub(crate) enum CheckStep {
+    Done(Verdict),
+    Query(VerdictRequest),
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct VerdictCache {
     entries: BTreeMap<VerdictKey, (Verdict, Duration)>,
@@ -138,6 +150,9 @@ impl VerdictCache {
 pub(super) struct PinnedVerdicts<'a> {
     values: &'a [ResolvedVerdict],
     used: RefCell<Vec<bool>>,
+    // Duplicate SQL checks share a key, not necessarily a result. Keep the
+    // next single-use result and the last reusable fallback for that run.
+    repeated: RefCell<BTreeMap<usize, (usize, Option<Verdict>)>>,
 }
 
 impl<'a> PinnedVerdicts<'a> {
@@ -145,6 +160,7 @@ impl<'a> PinnedVerdicts<'a> {
         Self {
             values,
             used: RefCell::default(),
+            repeated: RefCell::default(),
         }
     }
 
@@ -154,7 +170,7 @@ impl<'a> PinnedVerdicts<'a> {
         identity: &AclIdentity,
         topic: &str,
         access: AclAccess,
-    ) -> impl Iterator<Item = (usize, &ResolvedVerdict)> {
+    ) -> std::ops::Range<usize> {
         let query = (plugin, identity, topic, access);
         fn key(resolved: &ResolvedVerdict) -> (u32, &AclIdentity, &str, AclAccess) {
             let key = &resolved.key;
@@ -163,14 +179,25 @@ impl<'a> PinnedVerdicts<'a> {
         let start = self
             .values
             .partition_point(|resolved| key(resolved) < query);
-        let end = start + self.values[start..].partition_point(|resolved| key(resolved) == query);
-        (start..end).zip(&self.values[start..end])
+        let end = if self.values.get(start).is_some_and(|v| key(v) == query) {
+            start + 1 + self.values[start + 1..].partition_point(|v| key(v) == query)
+        } else {
+            start
+        };
+        start..end
     }
 
     fn consumed(&self, key: &VerdictKey) -> bool {
-        let used = self.used.borrow();
-        self.matches(key.plugin, &key.identity, &key.topic, key.access)
-            .any(|(index, _)| used.get(index) == Some(&true))
+        let range = self.matches(key.plugin, &key.identity, &key.topic, key.access);
+        match range.len() {
+            0 => false,
+            1 => self.used.borrow().get(range.start) == Some(&true),
+            _ => self
+                .repeated
+                .borrow()
+                .get(&range.start)
+                .is_some_and(|&(next, _)| next != range.start),
+        }
     }
 }
 
@@ -206,26 +233,38 @@ impl<'a> VerdictContext<'a> {
         access: AclAccess,
     ) -> Option<Verdict> {
         let pinned = self.pinned?;
-        let mut reusable = None;
-        for (index, resolved) in pinned.matches(plugin, identity, topic, access) {
-            if resolved.single_use() {
-                // plugin_acl_check.c: plugin__acl_check calls each callback
-                // per ACL check. With auth-plug acl_cacheseconds=0 (cache.c:
-                // acl_cache_q), a result belongs to one check, not one key.
-                if self.single_use && reusable.is_none() {
-                    let mut used = pinned.used.borrow_mut();
-                    if used.is_empty() {
-                        used.resize(pinned.values.len(), false);
-                    }
-                    if !std::mem::replace(&mut used[index], true) {
-                        return Some(resolved.verdict);
-                    }
-                }
-            } else {
-                reusable = Some(resolved.verdict);
+        let range = pinned.matches(plugin, identity, topic, access);
+        let first = pinned.values.get(range.clone())?.first()?;
+        if range.len() == 1 {
+            if !first.single_use() {
+                return Some(first.verdict);
             }
+            if !self.single_use {
+                return None;
+            }
+            let mut used = pinned.used.borrow_mut();
+            if used.is_empty() {
+                used.resize(pinned.values.len(), false);
+            }
+            return (!std::mem::replace(&mut used[range.start], true)).then_some(first.verdict);
         }
-        reusable
+        // plugin_acl_check.c: one uncached callback per check. Only single-use
+        // pins preceding the first reusable pin can be consumed; later checks
+        // see the last reusable verdict even on a non-consuming target.
+        let mut runs = pinned.repeated.borrow_mut();
+        let (next, fallback) = runs.entry(range.start).or_insert_with(|| {
+            let fallback = pinned.values[range.clone()]
+                .iter()
+                .rfind(|v| !v.single_use())
+                .map(|v| v.verdict);
+            (range.start, fallback)
+        });
+        if self.single_use && *next < range.end && pinned.values[*next].single_use() {
+            let verdict = pinned.values[*next].verdict;
+            *next += 1;
+            return Some(verdict);
+        }
+        *fallback
     }
 }
 
@@ -432,6 +471,191 @@ fn needed(decision: AclDecision) -> Vec<VerdictKey> {
     }
 }
 
+/// A known head stopped at an exact external cache miss. Until that gate
+/// changes it cannot reach file/dynamic policy or any later delivery.
+#[derive(Debug)]
+struct PendingGate {
+    key: VerdictKey,
+    target: VerdictTarget,
+    expires: Option<Duration>,
+}
+
+// None in the last slot is a range sentinel, never an entry.
+type PendingWaiter = (VerdictKey, VerdictTarget, Option<Arc<str>>);
+
+#[derive(Debug, Default)]
+pub(super) struct PendingSessions {
+    sessions: BTreeMap<Arc<str>, Option<PendingGate>>,
+    keys: BTreeSet<PendingWaiter>,
+    deadlines: BTreeSet<(Duration, Arc<str>)>,
+    dirty: BTreeSet<Arc<str>>,
+    plugins: BTreeMap<u32, std::sync::Weak<dyn ExternalSecurity>>,
+}
+
+impl PendingSessions {
+    fn plugins_changed(&self, plugins: &BTreeMap<u32, Arc<dyn ExternalSecurity>>) -> bool {
+        self.plugins.len() != plugins.len()
+            || self
+                .plugins
+                .iter()
+                .zip(plugins)
+                .any(|((&id, old), (&live_id, live))| {
+                    id != live_id || !std::ptr::addr_eq(old.as_ptr(), Arc::as_ptr(live))
+                })
+    }
+
+    fn remember_plugins(&mut self, plugins: &BTreeMap<u32, Arc<dyn ExternalSecurity>>) {
+        self.plugins = plugins
+            .iter()
+            .map(|(&id, plugin)| (id, Arc::downgrade(plugin)))
+            .collect();
+    }
+
+    pub(super) fn park(
+        &mut self,
+        session: &Session,
+        message: &Message,
+        key: VerdictKey,
+        cache: &VerdictCache,
+        plugins: &ExternalPlugins,
+    ) {
+        let plugins = plugins.0.read().unwrap();
+        if self.sessions.is_empty() {
+            self.remember_plugins(&plugins);
+        }
+        // A replacement can be installed, park this head, then be swapped
+        // back before a completion observes it. Only index gates observed
+        // under the remembered registration.
+        let same_plugin = self
+            .plugins
+            .get(&key.plugin)
+            .zip(plugins.get(&key.plugin))
+            .is_some_and(|(old, live)| std::ptr::addr_eq(old.as_ptr(), Arc::as_ptr(live)));
+        drop(plugins);
+        // This check may have used a later timestamp than the next log
+        // entry. A resident but unusable cache entry can become usable again.
+        if !same_plugin || cache.entries.contains_key(&key) {
+            self.invalidate(&session.publisher.id);
+        } else {
+            self.index(
+                &session.publisher.id,
+                VerdictTarget::Session(session.owner),
+                message,
+                key,
+            );
+        }
+    }
+
+    fn index(&mut self, id: &Arc<str>, target: VerdictTarget, message: &Message, key: VerdictKey) {
+        // Message::expired includes the MQTT expiry second.
+        let mqtt = message
+            .expires
+            .and_then(|at| Duration::from_secs(at.as_secs()).checked_add(Duration::from_secs(1)));
+        let expires = mqtt.into_iter().chain(message.broker_expires).min();
+        if let Some(Some(gate)) = self.sessions.get(id)
+            && gate.key == key
+            && gate.target == target
+            && gate.expires == expires
+        {
+            return;
+        }
+        self.remove(id);
+        if let Some(at) = expires {
+            self.deadlines.insert((at, id.clone()));
+        }
+        self.keys.insert((key.clone(), target, Some(id.clone())));
+        self.sessions.insert(
+            id.clone(),
+            Some(PendingGate {
+                key,
+                target,
+                expires,
+            }),
+        );
+    }
+
+    pub(super) fn remove(&mut self, id: &str) {
+        self.dirty.remove(id);
+        let Some((id, Some(gate))) = self.sessions.remove_entry(id) else {
+            return;
+        };
+        self.keys.remove(&(gate.key, gate.target, Some(id.clone())));
+        if let Some(at) = gate.expires {
+            self.deadlines.remove(&(at, id));
+        }
+    }
+
+    pub(super) fn invalidate(&mut self, id: &Arc<str>) {
+        self.remove(id);
+        self.sessions.insert(id.clone(), None);
+        self.dirty.insert(id.clone());
+    }
+
+    fn waiting_on<'a>(
+        keys: &'a BTreeSet<PendingWaiter>,
+        key: &'a VerdictKey,
+        target: Option<VerdictTarget>,
+    ) -> impl Iterator<Item = &'a Arc<str>> {
+        let first = target.unwrap_or(VerdictTarget::Session(None));
+        keys.range((key.clone(), first, None)..)
+            .take_while(move |(waiting, destination, _)| {
+                waiting == key && target.is_none_or(|target| target == *destination)
+            })
+            .map(|(_, _, id)| id.as_ref().unwrap())
+    }
+
+    pub(super) fn cache_updated(&mut self, verdicts: &[ResolvedVerdict], now: Duration) {
+        if self.keys.is_empty() {
+            return;
+        }
+        for group in verdicts.chunk_by(|a, b| a.key == b.key) {
+            if group
+                .iter()
+                .any(|verdict| !verdict.single_use() && now <= verdict.expires)
+            {
+                self.dirty
+                    .extend(Self::waiting_on(&self.keys, &group[0].key, None).cloned());
+            }
+        }
+    }
+
+    fn expired(&self, now: Duration) -> impl Iterator<Item = &Arc<str>> {
+        self.deadlines
+            .iter()
+            .take_while(move |(at, _)| *at <= now)
+            .map(|(_, id)| id)
+    }
+
+    fn candidates(
+        &mut self,
+        plugins: &ExternalPlugins,
+        now: Duration,
+        target: VerdictTarget,
+        verdicts: &[ResolvedVerdict],
+    ) -> BTreeSet<Arc<str>> {
+        if self.sessions.is_empty() {
+            return BTreeSet::new();
+        }
+        let plugins = plugins.0.read().unwrap();
+        if self.plugins_changed(&plugins) {
+            self.remember_plugins(&plugins);
+            self.dirty.clear();
+            return self.sessions.keys().cloned().collect();
+        }
+        drop(plugins);
+        let mut ids = std::mem::take(&mut self.dirty);
+        ids.extend(self.expired(now).cloned());
+        for group in verdicts.chunk_by(|a, b| a.key == b.key) {
+            // Reusable pins reach every destination, even after their cache
+            // deadline. Single-use pins and errors stay with the requester.
+            let destination =
+                (!group.iter().any(|verdict| !verdict.single_use())).then_some(target);
+            ids.extend(Self::waiting_on(&self.keys, &group[0].key, destination).cloned());
+        }
+        ids
+    }
+}
+
 impl State {
     pub(crate) fn external_plugins(&self) -> &ExternalPlugins {
         &self.external_plugins
@@ -458,7 +682,10 @@ impl State {
             return Vec::new();
         };
         let mut requests = Vec::new();
-        if !publish_oversize(&self.config, payload_len) && session.internal_bridge.is_none() {
+        if session.publisher.external.is_some()
+            && session.internal_bridge.is_none()
+            && !publish_oversize(&self.config, payload_len)
+        {
             self.acl_at(VerdictContext::new(now)).check(
                 &session.publisher,
                 topic,
@@ -470,117 +697,114 @@ impl State {
         requests
     }
 
-    pub(crate) fn operation_verdicts(
+    pub(crate) fn subscribe_check(
         &self,
         lease: &Lease,
-        operation: &Operation,
+        check: SubscribeCheck<'_>,
         now: Duration,
-    ) -> Vec<VerdictRequest> {
-        self.operation_verdicts_with(lease, operation, now, &[])
-    }
-
-    // Resolve one missing gate at a time so a denied subscription never checks
-    // its retained topics and a backend error never checks later filters.
-    // `pinned` is sorted by key to keep lookups cheap for a retained wildcard.
-    pub(crate) fn operation_verdicts_with(
-        &self,
-        lease: &Lease,
-        operation: &Operation,
-        now: Duration,
-        pinned: &[ResolvedVerdict],
-    ) -> Vec<VerdictRequest> {
+        pin: Option<&ResolvedVerdict>,
+    ) -> CheckStep {
         let Some(session) = self.claimed_session(lease) else {
-            return Vec::new();
+            return CheckStep::Done(Verdict::Error);
         };
-        let pinned = PinnedVerdicts::new(pinned);
-        let acl = self.acl_at(VerdictContext::new(now).with_pins(&pinned, true));
-        let mut requests = Vec::new();
-        let mut record = |check| requests.push(check);
-        match operation {
-            Operation::Receive(publication)
-            | Operation::ReceiveAdmitted(publication)
-            | Operation::ReceiveBirth { publication, .. } => {
-                let packet = &publication.packet;
-                if session.publisher.external.is_some()
-                    && !publish_oversize(&self.config, packet.payload.len())
+        let pins = PinnedVerdicts::new(pin.map_or(&[], std::slice::from_ref));
+        let acl = self.acl_at(VerdictContext::new(now).with_pins(&pins, true));
+        let mut request = None;
+        let mut record = |r| request = Some(r);
+        let decision = match check {
+            SubscribeCheck::Filter(filter) => {
+                if !split_filter(filter)
+                    .is_some_and(|(_, path)| validate_topic_filter(path).is_ok())
                 {
+                    return CheckStep::Done(Verdict::Error);
+                }
+                if session.internal_bridge.is_some() {
+                    AclDecision::Allow
+                } else {
                     acl.check(
                         &session.publisher,
-                        &packet.topic,
-                        Access::Write,
+                        filter,
+                        Access::Subscribe,
                         false,
                         Some(&mut record),
-                    );
+                    )
                 }
             }
-            Operation::Subscribe(filters, subscribed_at)
-            | Operation::SubscribeDollarRoot(filters, subscribed_at) => {
-                if session.publisher.external.is_none() && !self.config.check_retain_source {
-                    return requests;
+            SubscribeCheck::Read(topic) => {
+                if self.retained.get(topic).is_none() {
+                    return CheckStep::Done(Verdict::Deny);
                 }
-                let mut installed = BTreeSet::new();
-                for entry in filters {
-                    let Some((group, path)) = split_filter(&entry.filter)
-                        .filter(|(_, path)| validate_topic_filter(path).is_ok())
-                    else {
-                        break;
-                    };
-                    let decision = if session.internal_bridge.is_some() {
-                        AclDecision::Allow
-                    } else {
-                        acl.check(
-                            &session.publisher,
-                            &entry.filter,
-                            Access::Subscribe,
-                            false,
-                            Some(&mut record),
-                        )
-                    };
-                    match decision {
-                        AclDecision::Allow => {}
-                        AclDecision::Deny => continue,
-                        AclDecision::Error | AclDecision::Missing(_) => break,
-                    }
-                    let previous = session.filters.contains_key(entry.filter.as_str())
-                        || !installed.insert(entry.filter.as_str());
-                    if group.is_some()
-                        || !(entry.retain_handling == 0 || entry.retain_handling == 1 && !previous)
-                    {
-                        continue;
-                    }
-                    let complete = self.retained.inspect(
-                        path,
-                        *subscribed_at,
-                        matches!(operation, Operation::SubscribeDollarRoot(..)),
-                        self.config.retain_max_age,
-                        |message| {
-                            let read = if session.internal_bridge.is_some() {
-                                AclDecision::Allow
-                            } else {
-                                acl.check(
-                                    &session.publisher,
-                                    &message.topic,
-                                    Access::Read,
-                                    false,
-                                    Some(&mut record),
-                                )
-                            };
-                            let decision = if read == AclDecision::Allow {
-                                acl.retained_source(&self.config, message, Some(&mut record))
-                            } else {
-                                read
-                            };
-                            matches!(decision, AclDecision::Allow | AclDecision::Deny)
-                        },
-                    );
-                    if !complete {
-                        break;
-                    }
+                if session.internal_bridge.is_some() {
+                    AclDecision::Allow
+                } else {
+                    acl.check(
+                        &session.publisher,
+                        topic,
+                        Access::Read,
+                        false,
+                        Some(&mut record),
+                    )
                 }
             }
-            _ => {}
+            SubscribeCheck::Source(topic) => {
+                let Some(message) = self.retained.get(topic) else {
+                    return CheckStep::Done(Verdict::Allow);
+                };
+                acl.retained_source(&self.config, message, Some(&mut record))
+            }
+        };
+        if let Some(request) = request {
+            return CheckStep::Query(request);
         }
-        requests
+        CheckStep::Done(match decision {
+            AclDecision::Allow => Verdict::Allow,
+            AclDecision::Deny => Verdict::Deny,
+            AclDecision::Error => Verdict::Error,
+            AclDecision::Missing(_) => unreachable!("missing checks are recorded"),
+        })
+    }
+
+    // Keep only topic names across database awaits, not retained payloads.
+    // Apply still checks the live tree, parking unforeseen deliveries.
+    pub(crate) fn retained_check_topics(
+        &self,
+        lease: &Lease,
+        entry: &SubscriptionRequest,
+        already_granted: bool,
+        now: Duration,
+        dollar_root: bool,
+    ) -> Vec<Box<str>> {
+        let mut topics = Vec::new();
+        let Some(session) = self.claimed_session(lease) else {
+            return topics;
+        };
+        let Some((None, path)) = split_filter(&entry.filter) else {
+            return topics;
+        };
+        if entry.retain_handling != 0
+            && !(entry.retain_handling == 1
+                && !already_granted
+                && !session.filters.contains_key(entry.filter.as_str()))
+        {
+            return topics;
+        }
+        let read = session.publisher.external.is_some() && session.internal_bridge.is_none();
+        let source = self.config.check_retain_source;
+        if read || source {
+            self.retained.inspect(
+                path,
+                now,
+                dollar_root,
+                self.config.retain_max_age,
+                |message| {
+                    if read || source && message.source.external.is_some() {
+                        topics.push(message.topic.clone());
+                    }
+                    true
+                },
+            );
+        }
+        topics
     }
 
     pub(crate) fn claim_verdicts(&self, claim: &Claim, now: Duration) -> Vec<VerdictRequest> {
@@ -635,9 +859,9 @@ impl State {
     pub(crate) fn pending_verdicts(&self, now: Duration) -> Vec<(VerdictTarget, Vec<VerdictKey>)> {
         let acl = self.acl_at(VerdictContext::new(now));
         let mut requests = Vec::with_capacity(
-            self.pending_sessions.len() + usize::from(!self.pending_wills.is_empty()),
+            self.pending_sessions.sessions.len() + usize::from(!self.pending_wills.is_empty()),
         );
-        for id in &self.pending_sessions {
+        for id in self.pending_sessions.sessions.keys() {
             let session = &self.sessions[id];
             let pending = session.pending.front().unwrap();
             requests.push((
@@ -649,6 +873,62 @@ impl State {
             requests.push((VerdictTarget::Will, needed(will.check(acl))));
         }
         requests
+    }
+
+    pub(crate) fn has_pending_request(
+        &self,
+        now: Duration,
+        target: VerdictTarget,
+        keys: &[VerdictKey],
+    ) -> bool {
+        if keys.len() > 1 {
+            return false;
+        }
+        let acl = self.acl_at(VerdictContext::new(now));
+        let VerdictTarget::Session(owner) = target else {
+            return self
+                .pending_wills
+                .front()
+                .is_some_and(|will| needed(will.check(acl)) == keys);
+        };
+        let pending = &self.pending_sessions;
+        let matches = |id: &Arc<str>| {
+            let session = &self.sessions[id];
+            session.owner == owner
+                && session
+                    .pending
+                    .front()
+                    .unwrap()
+                    .needed(acl, session, &self.config)
+                    == keys
+        };
+        if pending.sessions.is_empty() {
+            return false;
+        }
+        let plugins_changed = pending.plugins_changed(&self.external_plugins.0.read().unwrap());
+        if plugins_changed {
+            return pending.sessions.keys().any(matches);
+        }
+        pending.dirty.iter().any(matches)
+            || match keys {
+                [] => pending
+                    .expired(now)
+                    .any(|id| self.sessions[id].owner == owner),
+                [key] => PendingSessions::waiting_on(&pending.keys, key, Some(target)).any(|id| {
+                    !pending.dirty.contains(id)
+                        && pending.sessions[id]
+                            .as_ref()
+                            .unwrap()
+                            .expires
+                            .is_none_or(|at| at > now)
+                }),
+                _ => unreachable!(),
+            }
+    }
+
+    pub(super) fn cache_verdicts(&mut self, verdicts: &[ResolvedVerdict], now: Duration) {
+        self.pending_sessions.cache_updated(verdicts, now);
+        self.verdicts.insert(verdicts, now);
     }
 
     pub(super) fn request_pending(&self, id: &str, now: Duration, effects: &mut Vec<Effect>) {
@@ -672,8 +952,13 @@ impl State {
         self.verdicts.insert(verdicts, now);
         let pinned = PinnedVerdicts::new(verdicts);
         let context = VerdictContext::new(now);
-        self.pending_sessions.retain(|id| {
-            let session = self.sessions.get_mut(id).unwrap();
+        let candidates =
+            self.pending_sessions
+                .candidates(&self.external_plugins, now, target, verdicts);
+        // The candidate union is ordered by client ID, like the old full
+        // walk: shared keys can consume a single-use pin only once.
+        'sessions: for id in candidates {
+            let session = self.sessions.get_mut(&id).unwrap();
             let destination = VerdictTarget::Session(session.owner);
             let acl = Acls::new(
                 &self.acls,
@@ -697,10 +982,23 @@ impl State {
                     {
                         effects.push(Effect::NeedVerdicts {
                             target: destination,
-                            keys: vec![key],
+                            keys: vec![key.clone()],
                         });
                     }
-                    return true;
+                    if session.internal_bridge.is_some()
+                        && matches!(
+                            pending.check,
+                            PendingCheck::Read | PendingCheck::RetainedRead
+                        )
+                    {
+                        // A bridge can inherit an old read gate on takeover.
+                        // Retry planning bypasses its read ACL, but apply does not.
+                        self.pending_sessions.invalidate(&id);
+                    } else {
+                        self.pending_sessions
+                            .index(&id, destination, &pending.packet.message, key);
+                    }
+                    continue 'sessions;
                 }
                 let pending = session.pending.pop_front().unwrap();
                 advanced = true;
@@ -717,8 +1015,8 @@ impl State {
                 }
             }
             self.queue_expiry.update(session);
-            false
-        });
+            self.pending_sessions.remove(&id);
+        }
         let mut advanced = false;
         while let Some(will) = self.pending_wills.front() {
             let decision =
