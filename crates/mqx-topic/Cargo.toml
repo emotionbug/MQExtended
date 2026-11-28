@@ -7,6 +7,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+hashlink.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

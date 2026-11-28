@@ -2318,6 +2318,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
+ "hashlink",
  "indexmap",
  "mqx-auth",
  "mqx-cluster",
@@ -2486,6 +2487,7 @@ dependencies = [
 name = "mqx-topic"
 version = "0.1.0"
 dependencies = [
+ "hashlink",
  "proptest",
  "thiserror 2.0.21",
 ]

@@ -34,6 +34,43 @@ fn imported_legacy_password_survives_native_save_and_reload() {
     }
 }
 
+#[test]
+fn verbose_pages_keep_only_their_members_and_connections_in_order() {
+    let mut state = DynamicSecurity::parse(
+        br#"{"clients":[{"username":"amy"},{"username":"bea","clientid":"bound"}],
+             "groups":[{"groupname":"a"},{"groupname":"b","clients":[
+                {"username":"bea","priority":2},{"username":"amy"}]}]}"#,
+    )
+    .unwrap();
+    let request = DynsecRequest::prepare(
+        br#"{"commands":[{"command":"listGroups","verbose":true,"offset":1,"count":0},
+                         {"command":"listClients","verbose":true,"offset":1,"count":0}]}"#,
+    )
+    .unwrap()
+    .with_connections(vec![
+        ("bea".into(), "bound".into(), Some("first".into())),
+        ("amy".into(), "other".into(), Some("other user".into())),
+        ("bea".into(), "wrong".into(), Some("wrong id".into())),
+        ("bea".into(), "bound".into(), None),
+    ]);
+    let reply: Value = serde_json::from_slice(&state.apply(request).response).unwrap();
+    let groups = &reply["responses"][0]["data"];
+    assert_eq!(groups["totalCount"], 2);
+    assert_eq!(
+        groups["groups"],
+        json!([{"groupname":"b","clients":[{"username":"amy"},{"username":"bea"}],"roles":[]}])
+    );
+    let clients = reply["responses"][1]["data"]["clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0]["username"], "bea");
+    assert_eq!(clients[0]["connections"], json!([{"address":"first"}, {}]));
+    let saved: Value = serde_json::from_slice(&state.to_json().unwrap()).unwrap();
+    assert_eq!(
+        saved["groups"][1]["clients"],
+        json!([{"username":"amy"},{"username":"bea","priority":2}])
+    );
+}
+
 // plugins/dynamic-security/acl.c: acl_check, acl_check_subscribe;
 // libcommon/topic_common.c: sub_matches_acl.
 #[test]

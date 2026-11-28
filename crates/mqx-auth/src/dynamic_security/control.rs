@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -277,8 +277,22 @@ impl DynamicSecurity {
             "listclients" => {
                 return Ok(Some((
                     "listClients",
-                    list(&self.clients, "clients", body, |name, client| {
-                        client_response(name, client, connections)
+                    list(&self.clients, "clients", body, |page| {
+                        let mut active: HashMap<&str, Vec<_>> = page
+                            .clone()
+                            .map(|(name, _)| (name.as_str(), Vec::new()))
+                            .collect();
+                        if !active.is_empty() {
+                            for connection in connections {
+                                if let Some(rows) = active.get_mut(connection.0.as_str()) {
+                                    rows.push(connection);
+                                }
+                            }
+                        }
+                        page.map(|(name, client)| {
+                            client_response(name, client, active.remove(name.as_str()).unwrap())
+                        })
+                        .collect()
                     }),
                 )));
             }
@@ -346,17 +360,17 @@ impl DynamicSecurity {
             }
             "getgroup" => {
                 let name = group_name(body)?;
-                let group = self.groups.get(name).ok_or("Group not found")?;
+                let group = self.groups.get_key_value(name).ok_or("Group not found")?;
                 return Ok(Some((
                     "getGroup",
-                    json!({"group": self.group_json(name, group, false)}),
+                    json!({"group": self.groups_json(std::iter::once(group), false).pop().unwrap()}),
                 )));
             }
             "listgroups" => {
                 return Ok(Some((
                     "listGroups",
-                    list(&self.groups, "groups", body, |name, group| {
-                        self.group_json(name, group, false)
+                    list(&self.groups, "groups", body, |page| {
+                        self.groups_json(page, false)
                     }),
                 )));
             }
@@ -428,7 +442,9 @@ impl DynamicSecurity {
             "listroles" => {
                 return Ok(Some((
                     "listRoles",
-                    list(&self.roles, "roles", body, |name, role| role.json(name)),
+                    list(&self.roles, "roles", body, |page| {
+                        page.map(|(name, role)| role.json(name)).collect()
+                    }),
                 )));
             }
             "addroleacl" | "removeroleacl" => {
@@ -824,16 +840,16 @@ fn priority(body: &Value) -> i32 {
 }
 
 // clients.c: add_client_to_json, dynsec_connections__all_to_json.
-fn client_response(
+fn client_response<'a>(
     username: &str,
     client: &Client,
-    connections: &[(String, String, Option<String>)],
+    connections: impl IntoIterator<Item = &'a (String, String, Option<String>)>,
 ) -> Value {
     let mut value = client.json(username);
     value["groups"] = memberships_json(&client.groups, "groupname");
     value["connections"] = Value::Array(
         connections
-            .iter()
+            .into_iter()
             .filter_map(|(user, id, address)| {
                 if user != username
                     || client
@@ -854,13 +870,15 @@ fn client_response(
     value
 }
 
+type ListPage<'a, T> = std::iter::Take<std::iter::Skip<btree_map::Iter<'a, String, T>>>;
+
 // clients.c/groups.c/roles.c: dynsec_*__process_list. count=0 still emits the
 // first item at offset because Mosquitto counts down after appending it.
-fn list<T>(
-    entries: &BTreeMap<String, T>,
+fn list<'a, T>(
+    entries: &'a BTreeMap<String, T>,
     key: &str,
     body: &Value,
-    render: impl Fn(&str, &T) -> Value,
+    render: impl FnOnce(ListPage<'a, T>) -> Vec<Value>,
 ) -> Value {
     let verbose = item(body, "verbose")
         .and_then(Value::as_bool)
@@ -872,7 +890,11 @@ fn list<T>(
     } else {
         count.max(1) as usize
     };
-    json!({ "totalCount": entries.len(), key: entries.iter().skip(offset).take(limit).map(|(name, value)| {
-        if verbose { render(name, value) } else { json!(name) }
-    }).collect::<Vec<_>>() })
+    let page = entries.iter().skip(offset).take(limit);
+    let rows = if verbose {
+        render(page)
+    } else {
+        page.map(|(name, _)| json!(name)).collect()
+    };
+    json!({ "totalCount": entries.len(), key: rows })
 }

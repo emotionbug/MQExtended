@@ -29,6 +29,7 @@ mqx-extauth = { path = "crates/mqx-extauth" }
 mqx-broker = { path = "crates/mqx-broker" }
 
 bytes = "1.12"
+hashlink = "0.10"
 thiserror = "2.0"
 proptest = "1.12"
 tokio = { version = "1.54", features = ["full"] }

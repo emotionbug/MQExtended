@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, str::Split};
+use std::{
+    collections::BTreeMap,
+    hash::{Hash, RandomState},
+    str::Split,
+};
+
+use hashlink::LinkedHashMap;
 
 use crate::{TopicError, validate_topic_filter, validated_topic_name};
 
@@ -17,7 +23,109 @@ struct Branch<K, V> {
     // for each possible wildcard too.
     plus: Option<Box<Self>>,
     hash: Option<Box<Self>>,
-    entries: Vec<(K, V)>,
+    entries: Entries<K, V>,
+}
+
+const SMALL_MAX: usize = 8;
+const DENSE_DEMOTE: usize = SMALL_MAX / 2;
+
+#[derive(Debug)]
+enum Entries<K, V> {
+    Small(Vec<(K, V)>),
+    // Avoid embedding a hash table in every sparse branch.
+    Dense(Box<DenseEntries<K, V>>),
+}
+
+#[derive(Debug)]
+struct DenseEntries<K, V> {
+    map: LinkedHashMap<K, V, RandomState>,
+    peak_len: usize,
+}
+
+// Only the ordered entries matter, not the history that selected their storage.
+impl<K: PartialEq, V: PartialEq> PartialEq for Entries<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Small(left), Self::Small(right)) => left == right,
+            (Self::Dense(left), Self::Dense(right)) => left.map.iter().eq(right.map.iter()),
+            (Self::Small(small), Self::Dense(dense)) | (Self::Dense(dense), Self::Small(small)) => {
+                small.iter().map(|(key, value)| (key, value)).eq(&dense.map)
+            }
+        }
+    }
+}
+
+impl<K: Eq, V: Eq> Eq for Entries<K, V> {}
+
+impl<K, V> Entries<K, V> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Small(entries) => entries.is_empty(),
+            Self::Dense(entries) => entries.map.is_empty(),
+        }
+    }
+
+    fn visit(&self, visit: &mut impl FnMut(&K, &V)) {
+        match self {
+            Self::Small(entries) => entries.iter().for_each(|(key, value)| visit(key, value)),
+            Self::Dense(entries) => entries
+                .map
+                .iter()
+                .for_each(|(key, value)| visit(key, value)),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> Entries<K, V> {
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        match self {
+            Self::Small(entries) => {
+                if let Some((_, previous)) = entries.iter_mut().find(|(entry, _)| *entry == key) {
+                    return Some(std::mem::replace(previous, value));
+                }
+                if entries.len() < SMALL_MAX {
+                    entries.push((key, value));
+                    return None;
+                }
+                let mut map =
+                    LinkedHashMap::with_capacity_and_hasher(entries.len() + 1, RandomState::new());
+                map.extend(std::mem::take(entries));
+                map.replace(key, value);
+                *self = Self::Dense(Box::new(DenseEntries {
+                    peak_len: map.len(),
+                    map,
+                }));
+                None
+            }
+            Self::Dense(entries) => {
+                let previous = entries.map.replace(key, value);
+                entries.peak_len = entries.peak_len.max(entries.map.len());
+                previous
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        match self {
+            Self::Small(entries) => {
+                let index = entries.iter().position(|(entry, _)| entry == key)?;
+                Some(entries.remove(index).1)
+            }
+            Self::Dense(entries) => {
+                let previous = entries.map.remove(key)?;
+                let len = entries.map.len();
+                if len <= DENSE_DEMOTE {
+                    *self = Self::Small(entries.map.drain().collect());
+                } else if len <= entries.peak_len / 4 {
+                    // Reclaim the table and cached free nodes only after enough
+                    // removals to amortize resizing.
+                    entries.map.shrink_to_fit();
+                    entries.peak_len = len;
+                }
+                Some(previous)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -35,7 +143,7 @@ impl<K, V> Default for Branch<K, V> {
             children: LiteralChildren::Empty,
             plus: None,
             hash: None,
-            entries: Vec::new(),
+            entries: Entries::Small(Vec::new()),
         }
     }
 }
@@ -49,7 +157,7 @@ impl<K, V> Default for SubscriptionIndex<K, V> {
     }
 }
 
-impl<K: Eq, V> SubscriptionIndex<K, V> {
+impl<K: Eq + Hash, V> SubscriptionIndex<K, V> {
     /// Inserts or replaces an entry. Replacement preserves insertion order.
     pub fn insert(&mut self, filter: &str, key: K, value: V) -> Result<Option<V>, TopicError> {
         validate_topic_filter(filter)?;
@@ -62,7 +170,9 @@ impl<K: Eq, V> SubscriptionIndex<K, V> {
         let filter = c_str(filter);
         self.root_mut(filter).remove(filter.split('/'), key)
     }
+}
 
+impl<K, V> SubscriptionIndex<K, V> {
     /// Calls `visit` for each entry matched by a valid PUBLISH topic name.
     pub fn for_each_match(
         &self,
@@ -88,7 +198,7 @@ impl<K: Eq, V> SubscriptionIndex<K, V> {
     }
 }
 
-impl<K: Eq, V> Branch<K, V> {
+impl<K: Eq + Hash, V> Branch<K, V> {
     fn insert(&mut self, mut levels: Split<'_, char>, key: K, value: V) -> Option<V> {
         match levels.next() {
             Some("+") => self
@@ -100,23 +210,13 @@ impl<K: Eq, V> Branch<K, V> {
                 .get_or_insert_with(Box::default)
                 .insert(levels, key, value),
             Some(level) => self.children.insert(level, levels, key, value),
-            None => {
-                if let Some((_, previous)) =
-                    self.entries.iter_mut().find(|(entry, _)| *entry == key)
-                {
-                    Some(std::mem::replace(previous, value))
-                } else {
-                    self.entries.push((key, value));
-                    None
-                }
-            }
+            None => self.entries.insert(key, value),
         }
     }
 
     fn remove(&mut self, mut levels: Split<'_, char>, key: &K) -> Option<V> {
         let Some(level) = levels.next() else {
-            let index = self.entries.iter().position(|(entry, _)| entry == key)?;
-            return Some(self.entries.remove(index).1);
+            return self.entries.remove(key);
         };
         let wildcard = match level {
             "+" => Some(&mut self.plus),
@@ -134,7 +234,9 @@ impl<K: Eq, V> Branch<K, V> {
             self.children.remove(level, levels, key)
         }
     }
+}
 
+impl<K, V> Branch<K, V> {
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
             && matches!(self.children, LiteralChildren::Empty)
@@ -155,19 +257,15 @@ impl<K: Eq, V> Branch<K, V> {
             }
         }
         if let Some(wildcard) = &self.hash {
-            for (key, value) in &wildcard.entries {
-                visit(key, value);
-            }
+            wildcard.entries.visit(visit);
         }
         if level.is_none() {
-            for (key, value) in &self.entries {
-                visit(key, value);
-            }
+            self.entries.visit(visit);
         }
     }
 }
 
-impl<K: Eq, V> LiteralChildren<K, V> {
+impl<K, V> LiteralChildren<K, V> {
     fn get(&self, level: &str) -> Option<&Branch<K, V>> {
         match self {
             Self::Empty => None,
@@ -175,7 +273,9 @@ impl<K: Eq, V> LiteralChildren<K, V> {
             Self::Many(children) => children.get(level).map(Box::as_ref),
         }
     }
+}
 
+impl<K: Eq + Hash, V> LiteralChildren<K, V> {
     fn insert(&mut self, level: &str, levels: Split<'_, char>, key: K, value: V) -> Option<V> {
         match self {
             Self::Single(existing, child) if existing.as_ref() == level => {
@@ -301,6 +401,61 @@ mod tests {
             .for_each_match("foo", |_, &value| order.push(value))
             .unwrap();
         assert_eq!(order, [6, 2, 4, 1]);
+    }
+
+    #[test]
+    fn crowded_filter_preserves_order_through_removal_rejoin_and_demotion() {
+        let mut index = SubscriptionIndex::default();
+        let count = 4 * SMALL_MAX;
+        let mut expected: Vec<_> = (0..count).rev().map(|key| (key, key)).collect();
+        for &(key, value) in &expected {
+            assert_eq!(index.insert("#", key, value).unwrap(), None);
+        }
+        let matching = |index: &SubscriptionIndex<_, _>| {
+            let mut order = Vec::new();
+            index
+                .for_each_match("foo", |&key, &value| order.push((key, value)))
+                .unwrap();
+            order
+        };
+
+        let (key, old) = expected[1];
+        assert_eq!(index.insert("#", key, count).unwrap(), Some(old));
+        expected[1].1 = count;
+        let (rejoin, old) = expected.remove(count / 2);
+        assert_eq!(index.remove("#", &rejoin), Some(old));
+        assert_eq!(index.remove("#", &rejoin), None);
+        assert_eq!(index.insert("#", rejoin, count + 1).unwrap(), None);
+        expected.push((rejoin, count + 1));
+        assert_eq!(matching(&index), expected);
+
+        for &(key, value) in &expected[SMALL_MAX..] {
+            assert_eq!(index.remove("#", &key), Some(value));
+        }
+        let expected = &expected[..SMALL_MAX];
+        assert!(matches!(
+            &index.ordinary.hash.as_ref().unwrap().entries,
+            Entries::Dense(_)
+        ));
+        let mut fresh = SubscriptionIndex::default();
+        for &(key, value) in expected {
+            fresh.insert("#", key, value).unwrap();
+        }
+        assert_eq!(index, fresh);
+
+        for &(key, value) in &expected[DENSE_DEMOTE..] {
+            assert_eq!(index.remove("#", &key), Some(value));
+        }
+        let expected = &expected[..DENSE_DEMOTE];
+        assert!(matches!(
+            &index.ordinary.hash.as_ref().unwrap().entries,
+            Entries::Small(_)
+        ));
+        assert_eq!(matching(&index).as_slice(), expected);
+        for &(key, value) in expected {
+            assert_eq!(index.remove("#", &key), Some(value));
+        }
+        assert_eq!(index, SubscriptionIndex::default());
     }
 
     #[test]

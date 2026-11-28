@@ -4,6 +4,55 @@ use crate::persistence::{PersistentSession, PersistentState, PersistentSubscript
 
 use super::*;
 
+pub(super) mod shared_members {
+    use std::fmt;
+
+    use serde::{
+        Deserializer, Serializer,
+        de::{self, SeqAccess, Visitor},
+    };
+
+    use super::SharedMembers;
+
+    // Raft snapshots use the original VecDeque sequence of (client ID, subscription)
+    // pairs, in round-robin order, rather than a serialized map.
+    pub(in crate::state) fn serialize<S: Serializer>(
+        members: &SharedMembers,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(members.iter())
+    }
+
+    pub(in crate::state) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SharedMembers, D::Error> {
+        struct MembersVisitor;
+
+        impl<'de> Visitor<'de> for MembersVisitor {
+            type Value = SharedMembers;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a sequence of shared subscription members")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                // Bound the initial reservation from the encoded sequence length.
+                let capacity = seq.size_hint().unwrap_or_default().min(1024);
+                let mut members =
+                    SharedMembers::with_capacity_and_hasher(capacity, Default::default());
+                while let Some((id, sub)) = seq.next_element()? {
+                    if members.replace(id, sub).is_some() {
+                        return Err(de::Error::custom("duplicate shared subscription member"));
+                    }
+                }
+                Ok(members)
+            }
+        }
+
+        deserializer.deserialize_seq(MembersVisitor)
+    }
+}
+
 impl State {
     pub(crate) fn can_import_persistence(&self) -> bool {
         self.last_epoch == 0
@@ -262,15 +311,11 @@ impl State {
                     self.last_subscription += 1;
                     SharedGroup {
                         order: self.last_subscription,
-                        members: VecDeque::new(),
+                        members: SharedMembers::default(),
                     }
                 })
                 .members;
-            if let Some((_, existing)) = members.iter_mut().find(|(member, _)| member == &id) {
-                *existing = subscription;
-            } else {
-                members.push_back((id.clone(), subscription));
-            }
+            members.replace(id, subscription);
         } else {
             if path.starts_with('$') && dollar_root(path) != "$SYS" {
                 self.dollar_roots.insert(Arc::from(dollar_root(path)));

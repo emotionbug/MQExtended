@@ -31,6 +31,21 @@ Use `--require-p99-below-ms` with a target `--rate` for release qualification. `
 
 ## Current numbers
 
+### Many clients on one filter
+
+Total wall time for **all** connected clients to subscribe, replace the subscription at a different QoS, then unsubscribe. Each phase waited for every SUBACK or UNSUBACK; replacement and removal used a fixed shuffled client order. One standalone Linux release process per size and revision, two Tokio workers, MQTT 3.1.1 on loopback, 64 requests per batch, TCP_NODELAY on, persistence and `$SYS` sampling off. Connection setup is excluded.
+
+| Filter | 4,000 clients, before → after | 16,000 clients, before → after |
+| --- | ---: | ---: |
+| One ordinary filter | 0.351 → 0.169 s | 4.002 → 0.618 s |
+| One shared group on one filter | 0.318 → 0.171 s | 3.742 → 0.609 s |
+
+Previously each membership change scanned or shifted the existing subscribers, making a wave of changes quadratic. Crowded filters now look up members by key without losing delivery order. This does **not** make broadcasting constant-time: every matching ordinary subscriber still needs a delivery.
+
+As a separate control on the new build, each client subscribed to its own topic. With one QoS 1 publisher sending one 32-byte message at a time and exactly one QoS 0 recipient per message, p95 time to both PUBACK and receipt was 78 µs at 4,000 clients and 85 µs at 16,000. Each run verified 320 deliveries; timings exclude the first 64. These loopback observations are not cluster or saturation latency bounds.
+
+Dynamic-security administration also used to scan every connection for each listed user and every client for each group. With 4,000 users, groups and connections (one membership per user), the in-process release measurement for policy JSON serialization went from 345 to 17 ms; the verbose client and group query batch went from 477 to 63 ms. Old and new output bytes matched. These times exclude disk, network and policy parsing.
+
 ### Memory per device, subscription and fan-out burst
 
 Added broker RSS on Linux relative to the same process before each workload. One fresh standalone release process per case and revision; two Tokio workers, loopback MQTT 3.1.1, TCP_NODELAY on, persistence and `$SYS` sampling off.

@@ -19,11 +19,13 @@ pub(crate) use telemetry::Store;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    hash::RandomState,
     sync::Arc,
     time::Duration,
 };
 
 use bytes::Bytes;
+use hashlink::LinkedHashMap;
 use mqx_auth::{Access, AclFile, DynamicSecurity};
 use mqx_codec::{LastWill, PacketId, Publish, QoS, SubscribeReturnCode, v5::ReasonCode as R};
 use mqx_topic::{SubscriptionIndex, validate_topic_filter};
@@ -638,10 +640,14 @@ struct SharedKey {
     filter: Arc<str>,
 }
 
+// Hash client IDs for membership, but keep routing and snapshot order deterministic.
+type SharedMembers = LinkedHashMap<Arc<str>, Subscription, RandomState>;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SharedGroup {
     order: u64,
-    members: VecDeque<(Arc<str>, Subscription)>,
+    #[serde(with = "persistence::shared_members")]
+    members: SharedMembers,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2232,15 +2238,11 @@ impl State {
                         self.last_subscription += 1;
                         SharedGroup {
                             order: self.last_subscription,
-                            members: VecDeque::new(),
+                            members: SharedMembers::default(),
                         }
                     })
                     .members;
-                if let Some((_, previous)) = members.iter_mut().find(|(member, _)| member == id) {
-                    *previous = subscription;
-                } else {
-                    members.push_back((id.clone(), subscription));
-                }
+                members.replace(id.clone(), subscription);
             } else {
                 if path.starts_with('$') {
                     let root = dollar_root(path);
@@ -2391,7 +2393,10 @@ impl State {
                 // subscriber or one denied by ACL; it never tries a fallback.
                 let (id, sub) = members.front().unwrap();
                 router.route(id, *sub, true);
-                members.rotate_left(1);
+                if members.len() > 1 {
+                    let id = id.clone();
+                    members.to_back(&id).unwrap();
+                }
             });
         }
         let matched = router.matched;
@@ -2728,11 +2733,14 @@ fn remove_filter(
             filter: path.into(),
         };
         let members = &mut groups.get_mut(&key).unwrap().members;
-        let index = members.iter().position(|(member, _)| member == id).unwrap();
-        members.remove(index);
+        members.remove(id).unwrap();
         if members.is_empty() {
             shared.remove(path, &key.name);
             groups.remove(&key);
+        } else if members.len() < members.capacity() / 4 {
+            // Release the hash table's spare capacity and cached removed nodes
+            // after a large drop, not on every unsubscribe.
+            members.shrink_to_fit();
         }
     } else {
         normal.remove(path, id);
@@ -3027,6 +3035,193 @@ mod tests {
             assert_eq!(rmp_serde::to_vec(session).unwrap(), legacy);
             assert_eq!(&rmp_serde::from_slice::<Session>(&legacy).unwrap(), session);
         }
+    }
+
+    #[test]
+    fn shared_group_keeps_legacy_snapshot_order_through_rotation_and_churn() {
+        const FILTER: &str = "$share/work/topic";
+        let config = Arc::new(BrokerConfig::default());
+        let mut state = State::new(config.clone());
+        let subscribe = |state: &mut State, lease: &Lease, identifier| {
+            let mut request = SubscriptionRequest::legacy((FILTER.into(), QoS::AtMostOnce));
+            request.identifier = identifier;
+            assert_eq!(
+                state
+                    .apply(Command::Act(
+                        lease.clone(),
+                        Operation::Subscribe(vec![request], Duration::ZERO),
+                    ))
+                    .reply,
+                Reply::Subscribed(vec![SubscribeReturnCode::Success(QoS::AtMostOnce)]),
+            );
+        };
+        let clients = [("z-offline", false), ("b-denied", true), ("a-live", true)];
+        let leases = clients.map(|(id, transient)| {
+            let mut command = claim(id.into(), transient);
+            if id == "b-denied" {
+                let Command::Claim { request, .. } = &mut command else {
+                    unreachable!();
+                };
+                request.publisher.username = Some("denied".into());
+            }
+            let Reply::Claimed { lease, .. } = state.apply(command).reply else {
+                panic!("claim failed");
+            };
+            subscribe(&mut state, &lease, 0);
+            lease
+        });
+        let [offline, denied, live] = &leases;
+        state.apply(Command::Act(
+            offline.clone(),
+            Operation::Disconnect {
+                graceful: true,
+                now: Duration::ZERO,
+                expiry: None,
+            },
+        ));
+        assert_eq!(
+            state
+                .apply(Command::SetAcl {
+                    security: 1,
+                    text: Some(Bytes::from_static(
+                        b"topic read topic\nuser denied\ntopic deny topic\n",
+                    )),
+                    initial: true,
+                })
+                .reply,
+            Reply::NoChange
+        );
+
+        let source = state.sessions[&live.id].publisher.clone();
+        let publish = |state: &mut State| {
+            let mut effects = Vec::new();
+            assert!(state.publish(
+                Arc::new(Message {
+                    source: source.clone(),
+                    topic: "topic".into(),
+                    payload: Bytes::from_static(b"payload"),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    properties: Vec::new(),
+                    expires: None,
+                    broker_expires: None,
+                }),
+                Duration::ZERO,
+                &mut effects,
+            ));
+            effects
+        };
+        assert!(publish(&mut state).is_empty()); // offline, no fallback
+        assert!(publish(&mut state).is_empty()); // denied, no fallback
+        subscribe(&mut state, live, 7); // replacing the new head must not move it
+
+        let subscription = |identifier| Subscription {
+            qos: QoS::AtMostOnce,
+            bridge: false,
+            no_local: false,
+            retain_as_published: false,
+            identifier,
+        };
+        let key = SharedKey {
+            name: "work".into(),
+            filter: "topic".into(),
+        };
+        let group = &state.groups[&key];
+        let legacy = rmp_serde::to_vec(&(
+            group.order,
+            VecDeque::from([
+                (live.id.clone(), subscription(7)),
+                (offline.id.clone(), subscription(0)),
+                (denied.id.clone(), subscription(0)),
+            ]),
+        ))
+        .unwrap();
+        assert_eq!(rmp_serde::to_vec(group).unwrap(), legacy);
+        let decoded: SharedGroup = rmp_serde::from_slice(&legacy).unwrap();
+        assert_eq!(rmp_serde::to_vec(&decoded).unwrap(), legacy);
+
+        let mut restored = State::new(config);
+        restored.restore(&state.snapshot()).unwrap();
+        assert!(matches!(
+            publish(&mut restored).as_slice(),
+            [Effect::Deliver { owner, packet }]
+                if *owner == live.epoch && packet.subscription_identifier == 7
+        ));
+        let unsubscribe = |state: &mut State, lease: &Lease| {
+            assert_eq!(
+                state
+                    .apply(Command::Act(
+                        lease.clone(),
+                        Operation::Unsubscribe(vec![FILTER.into()]),
+                    ))
+                    .reply,
+                Reply::Unsubscribed(Vec::new()),
+            );
+        };
+        unsubscribe(&mut restored, denied);
+        subscribe(&mut restored, denied, 0);
+        assert!(
+            restored.groups[&key]
+                .members
+                .keys()
+                .eq([&offline.id, &live.id, &denied.id])
+        );
+
+        restored.remove_session(&offline.id);
+        unsubscribe(&mut restored, live);
+        unsubscribe(&mut restored, denied);
+        assert!(restored.groups.is_empty());
+        restored
+            .shared
+            .for_each_match("topic", |_, _| panic!("empty group still indexed"))
+            .unwrap();
+    }
+
+    #[test]
+    fn shared_group_import_preserves_member_order_on_replacement() {
+        use crate::persistence::{PersistentSession, PersistentState, PersistentSubscription};
+
+        let subscription = |order, identifier| PersistentSubscription {
+            filter: "$share/work/topic".into(),
+            order,
+            qos: QoS::AtLeastOnce,
+            no_local: false,
+            retain_as_published: false,
+            identifier,
+        };
+        let session = |id: &str, subscriptions| PersistentSession {
+            publisher: Publisher {
+                id: id.into(),
+                username: None,
+                security: 1,
+                dynamic_security: None,
+                external: None,
+            },
+            last_mid: 0,
+            expiry_interval: None,
+            expires: None,
+            bridge: None,
+            subscriptions,
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+        };
+        let mut state = State::new(Arc::new(BrokerConfig::default()));
+        let image = PersistentState {
+            sessions: vec![
+                session("a", vec![subscription(2, 2)]),
+                session("z", vec![subscription(1, 1), subscription(3, 3)]),
+            ],
+            ..PersistentState::default()
+        };
+        assert!(state.restore_persistence(image, Duration::ZERO));
+        let group = state.groups.values().next().unwrap();
+        assert!(
+            group
+                .members
+                .iter()
+                .map(|(id, sub)| (id.as_ref(), sub.identifier))
+                .eq([("z", 3), ("a", 2)])
+        );
     }
 
     #[test]

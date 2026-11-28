@@ -4,7 +4,7 @@ mod acl;
 mod control;
 mod init;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -536,7 +536,7 @@ impl DynamicSecurity {
                 }
                 value
             }).collect::<Vec<_>>(),
-            "groups": self.groups.iter().map(|(name, group)| self.group_json(name, group, true)).collect::<Vec<_>>(),
+            "groups": self.groups_json(self.groups.iter(), true),
         });
         if let Some(group) = &self.anonymous_group {
             value["anonymousGroup"] = json!(group);
@@ -550,24 +550,40 @@ impl DynamicSecurity {
         serde_json::to_vec_pretty(&value)
     }
 
-    fn group_json(&self, name: &str, group: &Group, file: bool) -> Value {
-        let mut value = json!({ "groupname": name });
-        group.text.write(&mut value);
-        value["clients"] = Value::Array(
-            self.clients
-                .iter()
-                .filter_map(|(username, client)| {
-                    let member = client.groups.iter().find(|member| member.name == name)?;
+    fn groups_json<'a>(
+        &self,
+        groups: impl Iterator<Item = (&'a String, &'a Group)> + Clone,
+        file: bool,
+    ) -> Vec<Value> {
+        // Invert only the requested memberships. Iterating clients in username
+        // order keeps both the file format and the verbose query order stable.
+        let mut members: HashMap<&str, Vec<Value>> = groups
+            .clone()
+            .map(|(name, _)| (name.as_str(), Vec::new()))
+            .collect();
+        if members.is_empty() {
+            return Vec::new();
+        }
+        for (username, client) in &self.clients {
+            for membership in &client.groups {
+                if let Some(clients) = members.get_mut(membership.name.as_str()) {
                     let mut value = json!({ "username": username });
-                    if file && member.priority != -1 {
-                        value["priority"] = json!(member.priority);
+                    if file && membership.priority != -1 {
+                        value["priority"] = json!(membership.priority);
                     }
-                    Some(value)
-                })
-                .collect(),
-        );
-        value["roles"] = memberships_json(&group.roles, "rolename");
-        value
+                    clients.push(value);
+                }
+            }
+        }
+        groups
+            .map(|(name, group)| {
+                let mut value = json!({ "groupname": name });
+                group.text.write(&mut value);
+                value["clients"] = Value::Array(members.remove(name.as_str()).unwrap());
+                value["roles"] = memberships_json(&group.roles, "rolename");
+                value
+            })
+            .collect()
     }
 
     /// `auth.c: dynsec_auth__basic_auth_callback`; `None` defers to the next plugin.

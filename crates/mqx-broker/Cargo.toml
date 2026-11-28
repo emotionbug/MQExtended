@@ -9,6 +9,7 @@ publish.workspace = true
 bytes.workspace = true
 futures-util = "0.3"
 getrandom = "0.4"
+hashlink.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 mqx-auth.workspace = true
 mqx-cluster = { path = "../mqx-cluster" }
