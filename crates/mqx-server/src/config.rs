@@ -49,6 +49,7 @@ pub struct ServerConfig {
     pub sys_interval: u16,
     pub enable_control_api: bool,
     pub persistence: PersistenceConfig,
+    pub storage_kms: Option<crate::storage_kms::Config>,
     pub aws_iot_config: Option<PathBuf>,
     pub cluster: Option<ClusterConfig>,
     pub cluster_qos1_replay_batch: bool,
@@ -543,6 +544,7 @@ impl Default for Parser {
                 sys_interval: 10,
                 enable_control_api: false,
                 persistence: PersistenceConfig::default(),
+                storage_kms: None,
                 aws_iot_config: None,
                 cluster: None,
                 cluster_qos1_replay_batch: false,
@@ -617,6 +619,28 @@ impl Parser {
                     "Ignoring standalone persistence in cluster mode; state is durable in Raft."
                         .into(),
                 );
+            }
+        }
+        if self.config.storage_kms.is_some() {
+            match self.config.cluster.as_ref() {
+                Some(cluster) if cluster.state_format != 2 || cluster.auto_recover => {
+                    return Err(ServerError::Arguments(
+                        "storage_kms requires cluster state_format 2 and auto_recover false."
+                            .into(),
+                    ));
+                }
+                Some(_) if self.config.persistence.enabled => {
+                    return Err(ServerError::Arguments(
+                        "storage_kms does not import plaintext standalone persistence into Raft."
+                            .into(),
+                    ));
+                }
+                None if !self.config.persistence.enabled => {
+                    return Err(ServerError::Arguments(
+                        "storage_kms requires persistence or cluster storage.".into(),
+                    ));
+                }
+                _ => {}
             }
         }
         if !self.config.auto_recover && self.config.auto_recover_timeout.is_some() {
@@ -1132,6 +1156,16 @@ impl Parser {
             | "cluster"
             | "plugins"
             | "bridges" => (),
+            "storage_kms" => {
+                if self.config.storage_kms.is_some() {
+                    return Err("Duplicate 'storage_kms'.".into());
+                }
+                let kms: crate::storage_kms::Config = serde::Deserialize::deserialize(v.json)
+                    .map_err(|_| ParseError("Invalid storage_kms object.".into()))?;
+                kms.validate()
+                    .map_err(|error| ParseError(error.to_string()))?;
+                self.config.storage_kms = Some(kms);
+            }
             "aws_iot_config" => {
                 let path = v.unique_string(self.config.aws_iot_config.is_some())?;
                 self.config.aws_iot_config = Some(path.into());

@@ -2,6 +2,7 @@ mod dynsec_config;
 mod file_security;
 mod persistence;
 mod process;
+mod storage_key;
 
 use std::{
     ffi::OsString,
@@ -495,11 +496,24 @@ fn reload_config(
     path: &Path,
     cli: &Cli,
     bound: &ServerConfig,
+    persistence: Option<&Persistence>,
 ) -> Result<ServerConfig, ServerError> {
     let mut fresh = ServerConfig::load_for_reload(path)?.with_command_line_ports(&cli.ports);
     add_local_http(&mut fresh);
     if let Some(location) = std::env::var_os("MOSQUITTO_PERSISTENCE_LOCATION") {
         fresh.persistence.location = Some(location.into());
+    }
+    if bound.storage_kms != fresh.storage_kms
+        || (bound.storage_kms.is_some()
+            && (bound.persistence.enabled != fresh.persistence.enabled
+                || bound.persistence.mosquitto_path() != fresh.persistence.mosquitto_path()))
+    {
+        return Err(ServerError::Arguments(
+            "Changing storage_kms or its persistence path requires a restart.".into(),
+        ));
+    }
+    if let Some(persistence) = persistence {
+        persistence.check_reload(&fresh.persistence)?;
     }
     if bound.aws_iot_config != fresh.aws_iot_config {
         return Err(ServerError::Arguments(
@@ -626,6 +640,7 @@ async fn serve_broker(
     let policy = |policies: &std::sync::RwLock<Vec<Arc<ListenerPolicy>>>, index: usize| {
         policies.read().unwrap_or_else(|e| e.into_inner())[index].clone()
     };
+    let storage_key = storage_key::unlock(&config).await?;
     let cluster = config.cluster.take();
     let cluster_identity = cluster
         .as_ref()
@@ -660,10 +675,14 @@ async fn serve_broker(
     broker_options.iot = iot.as_ref().map(|(endpoint, _)| endpoint.namespace());
     broker_options.iot_logging = iot.as_ref().and_then(|(_, worker)| worker.logging_sink());
     let file_limits = broker_options.reloadable_limits();
-    let persistence = cluster
-        .is_none()
-        .then(|| Arc::new(Persistence::new(config.persistence.clone())));
+    let persistence = cluster.is_none().then(|| {
+        Arc::new(Persistence::new(
+            config.persistence.clone(),
+            storage_key.clone(),
+        ))
+    });
     let (broker, membership, server) = if let Some(mut cluster) = cluster {
+        cluster.storage_key = storage_key;
         let server = Server::bind_with_iot(&config, iot.as_ref().map(|(endpoint, _)| endpoint))
             .await
             .map_err(|error| ServerError::Listen(Box::new(error)))?;
@@ -893,7 +912,7 @@ async fn serve_broker(
             },
             async |certificates: &mut CertificateReloader| {
                 if let Some(path) = &cli.file {
-                    match reload_config(path, cli, &config) {
+                    match reload_config(path, cli, &config, persistence.as_deref()) {
                         Ok(mut fresh) => {
                             let reloaded_limits = broker_config(&fresh).reloadable_limits();
                             let unapplied = startup_only_changes(&config, &fresh);

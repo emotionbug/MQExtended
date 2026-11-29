@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/mqx-atrest",
     "crates/mqx-topic",
     "crates/mqx-codec",
     "crates/mqx-auth",
@@ -23,6 +24,7 @@ repository = "https://github.com/emotionbug/MQExtended"
 publish = false
 
 [workspace.dependencies]
+mqx-atrest = { path = "crates/mqx-atrest" }
 mqx-topic = { path = "crates/mqx-topic" }
 mqx-codec = { path = "crates/mqx-codec" }
 mqx-auth = { path = "crates/mqx-auth" }

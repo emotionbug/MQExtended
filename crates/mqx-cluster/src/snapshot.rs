@@ -13,6 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
+use mqx_atrest::DataKey;
 use openraft::alias::{
     EntryOf, EntryPayloadOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
 };
@@ -75,6 +76,7 @@ pub(crate) struct Store<S> {
     pub(crate) events: broadcast::Sender<NodeEvent>,
     pub(crate) status: watch::Sender<MembershipStatus>,
     pub(crate) format: u16,
+    pub(crate) storage_key: Option<DataKey>,
 }
 
 impl<S> Clone for Store<S> {
@@ -90,12 +92,18 @@ impl<S> Clone for Store<S> {
             events: self.events.clone(),
             status: self.status.clone(),
             format: self.format,
+            storage_key: self.storage_key.clone(),
         }
     }
 }
 
 impl<S: StateMachine> Store<S> {
-    pub(crate) fn open(app: S, dir: PathBuf, format: u16) -> io::Result<Self> {
+    pub(crate) fn open(
+        app: S,
+        dir: PathBuf,
+        format: u16,
+        storage_key: Option<DataKey>,
+    ) -> io::Result<Self> {
         let mut state = Applied {
             app,
             leases: Leases::new(std::iter::empty()),
@@ -109,7 +117,7 @@ impl<S: StateMachine> Store<S> {
         };
         let snapshot = match open_private_file(&dir.join(SNAPSHOT_FILE)) {
             Ok(file) => {
-                let (meta, snapshot) = SnapshotData::open(file)?;
+                let (meta, snapshot) = SnapshotData::open(file, storage_key.clone())?;
                 Some(Snapshot { meta, snapshot })
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -131,7 +139,7 @@ impl<S: StateMachine> Store<S> {
         }
         let (events, _) = broadcast::channel(256);
         let (status, _) = watch::channel(state.membership_status()?);
-        let snapshot_size = snapshot.as_ref().map_or(0, |s| s.snapshot.size());
+        let snapshot_size = snapshot.as_ref().map_or(0, |s| s.snapshot.disk_size());
         Ok(Self {
             state: Arc::new(RwLock::new(state)),
             snapshot: Arc::new(Mutex::new(snapshot)),
@@ -143,6 +151,7 @@ impl<S: StateMachine> Store<S> {
             events,
             status,
             format,
+            storage_key,
         })
     }
 
@@ -262,6 +271,7 @@ impl<S: StateMachine> Store<S> {
             leases,
             SnapshotBody::Encoded(&app),
             (2, S::WRITE_VERSION),
+            self.storage_key.clone(),
         )?;
         Ok(())
     }
@@ -529,9 +539,10 @@ impl<S: StateMachine> RaftStateMachine<Types> for Store<S> {
                 .read()
                 .unwrap()
                 .publish_membership(&store.status)?;
-            let size = snapshot.size();
+            let disk_size = snapshot.disk_size();
+            let logical_size = snapshot.size();
             *current = Some(Snapshot { meta, snapshot });
-            store.record_snapshot_size(size);
+            store.record_snapshot_size(disk_size, logical_size);
             Ok(())
         })
         .await
@@ -659,6 +670,7 @@ impl<S: StateMachine> Store<S> {
                     None => SnapshotBody::Previous(&current.as_ref().unwrap().snapshot),
                 },
                 (store.format, S::WRITE_VERSION),
+                store.storage_key.clone(),
             )?;
             let snapshot = Snapshot { meta, snapshot };
             // Subtract only the bytes captured under the read lock. Applying
@@ -671,7 +683,7 @@ impl<S: StateMachine> Store<S> {
             }
             drop(state);
             *current = Some(snapshot.clone());
-            store.record_snapshot_size(snapshot.snapshot.size());
+            store.record_snapshot_size(snapshot.snapshot.disk_size(), snapshot.snapshot.size());
             Ok(snapshot)
         })
         .await
@@ -693,8 +705,8 @@ impl<S> Store<S> {
         self.snapshot_size.load(Ordering::Relaxed)
     }
 
-    fn record_snapshot_size(&self, size: u64) {
-        self.snapshot_size.store(size, Ordering::Relaxed);
+    fn record_snapshot_size(&self, disk_size: u64, size: u64) {
+        self.snapshot_size.store(disk_size, Ordering::Relaxed);
         if size > self.snapshot_limit {
             tracing::warn!(
                 snapshot_size_bytes = size,
@@ -923,6 +935,7 @@ mod tests {
                     Bytes::new(),
                     SnapshotBody::Encoded(b"compacted"),
                     (2, 1),
+                    None,
                 )?;
                 Ok(Snapshot { meta, snapshot })
             }
@@ -968,7 +981,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(Counts::default(), dir.path().into(), 2).unwrap();
+        let store = Store::open(Counts::default(), dir.path().into(), 2, None).unwrap();
         let initial = store.build_snapshot().await.unwrap();
         let leader = Leadership {
             term: 1,
@@ -1061,7 +1074,7 @@ mod tests {
             "a heartbeat stamped in the old term cannot renew"
         );
         assert_eq!(initial.snapshot.application().unwrap(), [0]);
-        let restarted = Store::open(Counts::default(), dir.path().into(), 2).unwrap();
+        let restarted = Store::open(Counts::default(), dir.path().into(), 2, None).unwrap();
         assert_eq!(restarted.state.read().unwrap().app.0, 13);
         assert_eq!(restarted.status.borrow().retired, BTreeSet::from([2]));
         assert_eq!(
@@ -1105,6 +1118,7 @@ mod tests {
             },
             dir.path().into(),
             2,
+            None,
         )
         .unwrap();
         assert_eq!(store.snapshot_size(), 0);
@@ -1162,7 +1176,7 @@ mod tests {
 
         let cached = store.get_current_snapshot().await.unwrap().unwrap();
         let (meta, disk) =
-            SnapshotData::open(File::open(dir.path().join(SNAPSHOT_FILE)).unwrap()).unwrap();
+            SnapshotData::open(File::open(dir.path().join(SNAPSHOT_FILE)).unwrap(), None).unwrap();
         assert_eq!(cached.meta, meta);
         assert_eq!(meta.last_log_id, Some(log_id(0)));
         let state = store.state.read().unwrap();

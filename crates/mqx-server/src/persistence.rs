@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use mqx_atrest::DataKey;
 use mqx_broker::{Broker, PersistenceCounts, PersistentState};
 use mqx_server::{ListenerProtocol, PersistenceConfig, ServerConfig, ServerError};
 use tokio::{
@@ -24,15 +25,34 @@ const ARCHIVE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(super) struct Persistence {
     config: watch::Sender<PersistenceConfig>,
+    key: Option<DataKey>,
     // Serialize backups and remember a native path we couldn't safely clear.
     writer: Mutex<Option<PathBuf>>,
 }
 
 impl Persistence {
-    pub(super) fn new(config: PersistenceConfig) -> Self {
+    pub(super) fn new(config: PersistenceConfig, key: Option<DataKey>) -> Self {
         Self {
             config: watch::Sender::new(config),
+            key,
             writer: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn check_reload(&self, fresh: &PersistenceConfig) -> Result<(), ServerError> {
+        let live = self.config.borrow();
+        if !fresh.enabled || (live.enabled && live.mosquitto_path() == fresh.mosquitto_path()) {
+            return Ok(());
+        }
+        let path = snapshot_path(fresh);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(ServerError::File {
+                operation: "Unable to inspect reload persistence destination", path, source,
+            }),
+            Ok(_) => Err(ServerError::Arguments(
+                "Restart to load an existing persistence destination; refusing to overwrite it on reload.".into(),
+            )),
         }
     }
 
@@ -49,15 +69,25 @@ impl Persistence {
             return Ok(());
         }
         let native = snapshot_path(&config.persistence);
-        expire_discarded(native.clone()).await;
-        let image = match load_database(
+        if self.key.is_some() {
+            reject_legacy_import(&config.persistence).await?;
+        }
+        let key = self.key.clone();
+        let recovery = (key.is_none() && config.auto_recover).then_some(Recovery::Native);
+        let loaded = load_database(
             RESTORE_FAILED,
             native.clone(),
-            config.auto_recover,
-            PersistentState::read_snapshot,
+            recovery,
+            move |path| match key.as_ref() {
+                Some(key) => PersistentState::read_encrypted_snapshot(path, key),
+                None => PersistentState::read_snapshot(path),
+            },
         )
-        .await?
-        {
+        .await?;
+        if self.key.is_none() {
+            expire_discarded(native.clone()).await;
+        }
+        let image = match loaded {
             Load::Restored(image) => {
                 let counts = image.counts();
                 let upgrade = image.needs_message_age_upgrade();
@@ -71,11 +101,12 @@ impl Persistence {
                     let (_, state) = broker
                         .persistence_snapshot(false)
                         .expect("standalone broker");
-                    write_snapshot(native, state).await?;
+                    write_snapshot(native, state, self.key.clone()).await?;
                 }
                 log_restored(counts);
                 return Ok(());
             }
+            Load::Missing if self.key.is_some() => return Ok(()),
             Load::Missing => {
                 // A crash after discard but before the next save must not
                 // revive data consumed since the original import.
@@ -110,7 +141,7 @@ impl Persistence {
             let (_, state) = broker
                 .persistence_snapshot(false)
                 .expect("standalone broker");
-            write_snapshot(native, state).await?;
+            write_snapshot(native, state, None).await?;
             log_imported(&config.persistence.mosquitto_path(), counts);
         }
         Ok(())
@@ -134,7 +165,11 @@ impl Persistence {
             let blocked = blocked.clone();
             let destination = path.clone();
             file_job(SAVE_FAILED, blocked.clone(), move || {
-                match read_for_recovery(&blocked, PersistentState::read_snapshot) {
+                match read_for_recovery(
+                    &blocked,
+                    Recovery::Native,
+                    PersistentState::read_snapshot,
+                ) {
                     Ok(None) => {}
                     Ok(Some(_)) => {
                         return Err(io::Error::new(
@@ -157,7 +192,7 @@ impl Persistence {
         let Some((changes, state)) = broker.persistence_snapshot(shutdown) else {
             return Ok(None);
         };
-        write_snapshot(path, state)
+        write_snapshot(path, state, self.key.clone())
             .await
             .inspect_err(|error| tracing::error!("{error}"))?;
         Ok(Some(changes))
@@ -237,10 +272,12 @@ impl Persistence {
                         }
                         Ok(None) => {}
                     }
-                    let _writer = self.writer.lock().await;
-                    let current = self.config.borrow().clone();
-                    if current.enabled {
-                        expire_discarded(snapshot_path(&current)).await;
+                    if self.key.is_none() {
+                        let _writer = self.writer.lock().await;
+                        let current = self.config.borrow().clone();
+                        if current.enabled {
+                            expire_discarded(snapshot_path(&current)).await;
+                        }
                     }
                 }
             }
@@ -276,6 +313,23 @@ fn snapshot_path(config: &PersistenceConfig) -> PathBuf {
     path.into()
 }
 
+async fn reject_legacy_import(config: &PersistenceConfig) -> Result<(), ServerError> {
+    let path = config.mosquitto_path();
+    file_job(
+        IMPORT_FAILED,
+        path.clone(),
+        move || match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "at-rest encryption does not support importing a Mosquitto database",
+            )),
+        },
+    )
+    .await
+}
+
 async fn read_mosquitto(config: &ServerConfig, auto_recover: bool) -> Result<Load, ServerError> {
     let path = config.persistence.mosquitto_path();
     let listeners = config.per_listener_settings.then(|| {
@@ -289,12 +343,17 @@ async fn read_mosquitto(config: &ServerConfig, auto_recover: bool) -> Result<Loa
         }
         ports
     });
-    load_database(IMPORT_FAILED, path, auto_recover, move |path| {
-        PersistentState::read_mosquitto(path, |port| match &listeners {
-            Some(ports) => ports.get(&port).copied().unwrap_or(0),
-            None => 1,
-        })
-    })
+    load_database(
+        IMPORT_FAILED,
+        path,
+        auto_recover.then_some(Recovery::Mosquitto),
+        move |path| {
+            PersistentState::read_mosquitto(path, |port| match &listeners {
+                Some(ports) => ports.get(&port).copied().unwrap_or(0),
+                None => 1,
+            })
+        },
+    )
     .await
 }
 
@@ -305,22 +364,28 @@ enum Load {
     Unusable,
 }
 
+#[derive(Clone, Copy)]
+enum Recovery {
+    Native,
+    Mosquitto,
+}
+
 async fn load_database(
     operation: &'static str,
     path: PathBuf,
-    auto_recover: bool,
+    recovery: Option<Recovery>,
     read: impl FnOnce(&Path) -> io::Result<Option<PersistentState>> + Send + 'static,
 ) -> Result<Load, ServerError> {
     file_job(operation, path.clone(), move || {
-        let result = if auto_recover {
-            read_for_recovery(&path, read)
+        let result = if let Some(recovery) = recovery {
+            read_for_recovery(&path, recovery, read)
         } else {
             read(&path)
         };
         match result {
             Ok(Some(image)) => Ok(Load::Restored(image)),
             Ok(None) => Ok(Load::Missing),
-            Err(error) if auto_recover && is_corruption(&error) => {
+            Err(error) if recovery.is_some() && is_corruption(&error) => {
                 tracing::warn!(
                     "{operation} '{}': {error}; starting with empty state",
                     path.display()
@@ -344,15 +409,19 @@ async fn load_database(
 
 fn read_for_recovery(
     path: &Path,
+    recovery: Recovery,
     read: impl FnOnce(&Path) -> io::Result<Option<PersistentState>>,
 ) -> io::Result<Option<PersistentState>> {
-    // The legacy reader accepts empty files and can optionally follow
-    // symlinks. Neither is usable for auto-recovery.
+    // Recovery never follows symlinks. Mosquitto accepts an empty file as an
+    // empty database, but its original bytes must be archived in recovery.
+    // An empty native file does not identify itself as recoverable plaintext.
     match database_metadata(path)? {
-        Some(metadata) if metadata.len() == 0 => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "persistence database is empty",
-        )),
+        Some(metadata) if matches!(recovery, Recovery::Mosquitto) && metadata.len() == 0 => {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "persistence database is empty",
+            ))
+        }
         Some(_) => read(path),
         None => Ok(None),
     }
@@ -454,11 +523,16 @@ fn database_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-async fn write_snapshot(path: PathBuf, state: PersistentState) -> Result<(), ServerError> {
+async fn write_snapshot(
+    path: PathBuf,
+    state: PersistentState,
+    key: Option<DataKey>,
+) -> Result<(), ServerError> {
     // src/persist_write.c: persist__backup logs before opening the file.
     tracing::info!("Saving in-memory database to {}.", path.display());
-    file_job(SAVE_FAILED, path.clone(), move || {
-        state.write_snapshot(&path)
+    file_job(SAVE_FAILED, path.clone(), move || match key.as_ref() {
+        Some(key) => state.write_encrypted_snapshot(&path, key),
+        None => state.write_snapshot(&path),
     })
     .await
 }
@@ -498,6 +572,120 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
 
+    fn test_config(dir: &Path) -> ServerConfig {
+        ServerConfig {
+            persistence: PersistenceConfig {
+                enabled: true,
+                location: Some(dir.to_path_buf()),
+                ..PersistenceConfig::default()
+            },
+            auto_recover: true,
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn plaintext_reload_cannot_clobber_an_unloaded_encrypted_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = test_config(dir.path()).persistence;
+        let next = PersistenceConfig {
+            file: Some("other".into()),
+            ..old.clone()
+        };
+        let live = Persistence::new(old, None);
+        let other = snapshot_path(&next);
+        PersistentState::default()
+            .write_encrypted_snapshot(&other, &DataKey::new(&[9; 32]))
+            .unwrap();
+        let prior = fs::read(&other).unwrap();
+        assert!(live.check_reload(&next).is_err());
+        assert_eq!(fs::read(&other).unwrap(), prior);
+        fs::remove_file(other).unwrap();
+        live.check_reload(&next).unwrap();
+        live.reload(next.clone());
+        PersistentState::default()
+            .write_snapshot(&snapshot_path(&next))
+            .unwrap();
+        live.check_reload(&next).unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_snapshots_fail_closed_even_with_auto_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let native = snapshot_path(&config.persistence);
+        let broker = Broker::new(mqx_broker::BrokerConfig::default());
+        let key = DataKey::new(&[3; 32]);
+        let persistence = Persistence::new(config.persistence.clone(), Some(key.clone()));
+        persistence.restore(&broker, &config).await.unwrap();
+        assert!(persistence.backup(&broker, false).await.unwrap().is_some());
+        let encrypted = fs::read(&native).unwrap();
+        persistence.restore(&broker, &config).await.unwrap();
+
+        let plaintext_path = dir.path().join("plaintext.mqx");
+        PersistentState::default()
+            .write_snapshot(&plaintext_path)
+            .unwrap();
+        let plaintext = fs::read(&plaintext_path).unwrap();
+        let mut corrupted = encrypted.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        let mut damaged_header = encrypted.clone();
+        damaged_header[0] ^= 1;
+        for (key, candidate) in [
+            (Some(key.clone()), plaintext),
+            (Some(DataKey::new(&[9; 32])), encrypted.clone()),
+            (Some(key.clone()), corrupted),
+            (None, encrypted),
+            (None, damaged_header),
+            (None, Vec::new()),
+        ] {
+            fs::write(&native, &candidate).unwrap();
+            let persistence = Persistence::new(config.persistence.clone(), key);
+            assert!(matches!(
+                persistence.restore(&broker, &config).await,
+                Err(ServerError::File {
+                    operation: RESTORE_FAILED,
+                    source,
+                    ..
+                }) if source.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert_eq!(fs::read(&native).unwrap(), candidate);
+            assert!(!discarded_path(&native).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_restore_rejects_legacy_even_with_a_valid_native_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let broker = Broker::new(mqx_broker::BrokerConfig::default());
+        let native = snapshot_path(&config.persistence);
+        let legacy = config.persistence.mosquitto_path();
+        let key = DataKey::new(&[3; 32]);
+        let persistence = Persistence::new(config.persistence.clone(), Some(key.clone()));
+        let original = b"\0\xb5\0mosquitto db\0\0\0\0\0\0\0\x02";
+        fs::write(&legacy, original).unwrap();
+        for existing_native in [false, true] {
+            if existing_native {
+                PersistentState::default()
+                    .write_encrypted_snapshot(&native, &key)
+                    .unwrap();
+            }
+            let native_before = fs::read(&native).ok();
+            assert!(matches!(
+                persistence.restore(&broker, &config).await,
+                Err(ServerError::File {
+                    operation: IMPORT_FAILED,
+                    source,
+                    ..
+                }) if source.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert_eq!(fs::read(&native).ok(), native_before);
+            assert_eq!(fs::read(&legacy).unwrap(), original);
+            assert!(!discarded_path(&legacy).exists());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn autosave_retries_a_failed_timed_save_before_the_next_interval() {
         use tokio::sync::Notify;
@@ -533,7 +721,7 @@ mod tests {
         let (stopping, stop) = watch::channel(false);
         let task = tokio::spawn(async move {
             let broker = Broker::new(mqx_broker::BrokerConfig::default());
-            Persistence::new(config).autosave(&broker, stop).await;
+            Persistence::new(config, None).autosave(&broker, stop).await;
         });
         time::timeout(Duration::from_secs(3620), unavailable.notified())
             .await

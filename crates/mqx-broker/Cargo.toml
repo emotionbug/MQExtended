@@ -11,6 +11,7 @@ bytes.workspace = true
 futures-util = "0.3"
 getrandom = "0.4"
 hashlink.workspace = true
+mqx-atrest.workspace = true
 mqx-auth.workspace = true
 mqx-cluster = { path = "../mqx-cluster" }
 mqx-codec = { workspace = true, features = ["serde"] }

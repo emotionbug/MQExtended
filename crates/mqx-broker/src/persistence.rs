@@ -1,5 +1,6 @@
 //! Standalone snapshots and read-only migration from Mosquitto.
 
+mod encrypted;
 mod mosquitto;
 
 use std::{
@@ -12,6 +13,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
+use mqx_atrest::DataKey;
 use mqx_codec::{PacketId, QoS};
 use serde::{Deserialize, Serialize, ser::SerializeStruct};
 
@@ -214,18 +216,36 @@ impl PersistentState {
         };
         let mut reader = BufReader::new(file);
         let mut header = [0; HEADER.len()];
-        reader.read_exact(&mut header)?;
-        if header != HEADER {
-            return Err(invalid(
-                "unrecognised MQExtended persistence header or version",
-            ));
+        match reader.read_exact(&mut header) {
+            Ok(()) if header == HEADER => {}
+            Ok(()) => return Err(unrecognised_header()),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(unrecognised_header());
+            }
+            Err(error) => return Err(error),
         }
+        Self::decode_snapshot(reader).map(Some)
+    }
+
+    pub fn read_encrypted_snapshot(path: &Path, key: &DataKey) -> io::Result<Option<Self>> {
+        let Some(file) = open_database(path)? else {
+            return Ok(None);
+        };
+        let reader = encrypted::Reader::new(BufReader::new(file), key)?;
+        // MessagePack can wrap a reader error in a decode error. No failure
+        // after opening an encrypted stream makes it eligible for discard.
+        Self::decode_snapshot(reader)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
+    }
+
+    fn decode_snapshot(mut reader: impl Read) -> io::Result<Self> {
         let state: Self = rmp_serde::from_read(&mut reader).map_err(invalid)?;
         if reader.read(&mut [0])? != 0 {
             return Err(invalid("trailing data in MQExtended persistence file"));
         }
         state.validate()?;
-        Ok(Some(state))
+        Ok(state)
     }
 
     /// Does not change the source DB. Listener ports resolve to stable security IDs.
@@ -244,6 +264,14 @@ impl PersistentState {
     /// libcommon/file_common.c: mosquitto_write_file preserves the previous
     /// database until the replacement has been written and synced.
     pub fn write_snapshot(&self, path: &Path) -> io::Result<()> {
+        self.write_snapshot_with_key(path, None)
+    }
+
+    pub fn write_encrypted_snapshot(&self, path: &Path, key: &DataKey) -> io::Result<()> {
+        self.write_snapshot_with_key(path, Some(key))
+    }
+
+    fn write_snapshot_with_key(&self, path: &Path, key: Option<&DataKey>) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -275,9 +303,16 @@ impl PersistentState {
                 .set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         let mut writer = BufWriter::new(temporary.as_file_mut());
-        writer.write_all(HEADER)?;
-        self.serialize(&mut rmp_serde::Serializer::new(&mut writer))
-            .map_err(io::Error::other)?;
+        if let Some(key) = key {
+            let mut encrypted = encrypted::Writer::new(&mut writer, key)?;
+            self.serialize(&mut rmp_serde::Serializer::new(&mut encrypted))
+                .map_err(io::Error::other)?;
+            encrypted.finish()?;
+        } else {
+            writer.write_all(HEADER)?;
+            self.serialize(&mut rmp_serde::Serializer::new(&mut writer))
+                .map_err(io::Error::other)?;
+        }
         writer.flush()?;
         drop(writer);
         temporary.as_file().sync_all()?;
@@ -345,6 +380,15 @@ fn open_database(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+fn unrecognised_header() -> io::Error {
+    // An unidentified native file may be an encrypted file with a damaged
+    // header. Only identified plaintext can be considered for auto-recovery.
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "unrecognised plaintext MQExtended persistence header or version",
+    )
+}
+
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
@@ -355,6 +399,56 @@ mod tests {
     use std::fs;
 
     use crate::{BrokerConfig, inbox::MAX_MESSAGE_AGE, state::State};
+
+    #[test]
+    fn encrypted_snapshot_restores_and_resaves_a_multiframe_publication() {
+        const MARKER: &[u8] = b"retain-this-private-payload";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.mqx");
+        let key = DataKey::new(&[17; 32]);
+        let payload = Bytes::from(MARKER.repeat(6000));
+        let state = PersistentState {
+            messages: vec![Arc::new(Message {
+                source: Publisher {
+                    id: "publisher".into(),
+                    username: None,
+                    security: 1,
+                    dynamic_security: None,
+                    external: None,
+                    device_target: None,
+                },
+                topic: "private/topic".into(),
+                payload: payload.clone(),
+                qos: QoS::AtLeastOnce,
+                retain: true,
+                properties: Vec::new(),
+                expires: None,
+                broker_expires: None,
+            })],
+            retained: vec![0],
+            ..PersistentState::default()
+        };
+        let read = || {
+            PersistentState::read_encrypted_snapshot(&path, &key)
+                .unwrap()
+                .unwrap()
+        };
+        let disk_bytes = || {
+            assert!(!path.with_extension("mqx.new").exists());
+            let bytes = fs::read(&path).unwrap();
+            assert!(!bytes.windows(MARKER.len()).any(|window| window == MARKER));
+            bytes
+        };
+
+        state.write_encrypted_snapshot(&path, &key).unwrap();
+        let before = disk_bytes();
+        let restored = read();
+        assert_eq!(restored.counts().retained, 1);
+        assert_eq!(restored.messages[restored.retained[0]].payload, payload);
+        restored.write_encrypted_snapshot(&path, &key).unwrap();
+        assert_ne!(disk_bytes(), before);
+        assert_eq!(read().messages[0].payload, payload);
+    }
 
     #[test]
     fn native_message_deadlines_survive_restart_without_refreshing() {

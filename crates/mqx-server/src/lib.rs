@@ -16,6 +16,7 @@ mod iot_websocket;
 mod kubernetes;
 mod listener;
 mod logging;
+pub mod storage_kms;
 mod tls;
 mod transport;
 

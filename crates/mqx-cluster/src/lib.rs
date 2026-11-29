@@ -2,8 +2,14 @@
 //!
 //! Use a CA dedicated to this cluster. A certificate authorizes its holder to
 //! participate in Raft; application RPCs additionally require voter membership.
+//!
+//! With an at-rest key, WAL entry bodies and snapshot contents are encrypted.
+//! WAL framing, log IDs, vote/commit/purge records, and node identity stay clear.
+//! Snapshot transfers keep their original wire format and use the configured
+//! transport security, not the local at-rest key.
 
 mod admission;
+mod at_rest;
 mod lease;
 mod membership;
 mod mtls;
@@ -178,6 +184,9 @@ pub struct ClusterConfig {
     /// Defaults to the lease timeout; only valid with automatic recovery enabled.
     pub auto_recover_timeout: Option<Duration>,
     pub data_dir: PathBuf,
+    /// Local at-rest key for a new or already encrypted state-format-2 store.
+    /// Cannot be combined with automatic recovery.
+    pub storage_key: Option<mqx_atrest::DataKey>,
     /// Emergency reserve in bytes. `None` is automatic; `Some(0)` disables
     /// the reserve and low-space actions but keeps age-based archive expiry.
     pub storage_reserve: Option<u64>,
@@ -221,6 +230,7 @@ impl ClusterConfig {
             auto_recover: false,
             auto_recover_timeout: None,
             data_dir,
+            storage_key: None,
             storage_reserve: None,
             security,
             heartbeat_interval: Duration::from_millis(100),
@@ -273,6 +283,11 @@ impl ClusterConfig {
     pub fn validate_auto_recover(&self) -> Result<(), ClusterError> {
         let invalid = |message: &str| ClusterError::InvalidConfig(message.into());
         if self.auto_recover {
+            if self.storage_key.is_some() {
+                return Err(invalid(
+                    "'auto_recover true' is incompatible with at-rest encryption",
+                ));
+            }
             if self.state_format != 2 {
                 return Err(invalid(
                     "'auto_recover true' requires 'cluster_state_format 2'",
@@ -330,6 +345,11 @@ impl ClusterConfig {
             });
         }
         self.validate_auto_recover()?;
+        if self.storage_key.is_some() && self.state_format != 2 {
+            return Err(invalid(
+                "at-rest encryption requires 'cluster_state_format 2'".into(),
+            ));
+        }
         if self.state_format == 1 && (self.join || self.membership_generation != 0) {
             return Err(invalid("dynamic membership requires state format 2".into()));
         }

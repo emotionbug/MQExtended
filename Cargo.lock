@@ -2272,6 +2272,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqx-atrest"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "zeroize",
+]
+
+[[package]]
 name = "mqx-auth"
 version = "0.1.0"
 dependencies = [
@@ -2327,6 +2335,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hashlink",
  "indexmap",
+ "mqx-atrest",
  "mqx-auth",
  "mqx-cluster",
  "mqx-codec",
@@ -2350,6 +2359,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "mqx-atrest",
  "nix",
  "openraft",
  "raft-log",
@@ -2487,6 +2497,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mqx-atrest",
  "mqx-auth",
  "mqx-bridge",
  "mqx-broker",
@@ -2503,6 +2514,7 @@ dependencies = [
  "rcgen",
  "ring",
  "roxmltree",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -2518,6 +2530,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

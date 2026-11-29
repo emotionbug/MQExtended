@@ -29,6 +29,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, timeout, timeout_at};
 
 use crate::admission::Admission;
+use crate::at_rest::{self, MODE_FILE};
 use crate::lease::{LeaseCommand, Stamp};
 use crate::membership::{Desired, MemberRole, MembershipControl, Serving, validate_change};
 use crate::mtls::Tls;
@@ -234,6 +235,7 @@ impl<S: StateMachine> Cluster<S> {
             node_id,
             data_dir,
             storage_reserve,
+            storage_key,
             security,
             peers,
             join,
@@ -278,7 +280,10 @@ impl<S: StateMachine> Cluster<S> {
                 // The outer lock also fences plain nodes so we can safely make
                 // space and resolve any switch journal before entering that call.
                 let lock = survivor::lock(&data_dir, true)?;
-                Switch::recover(&data_dir, auto_recover.then_some(node_id))?;
+                at_rest::check_or_init(&data_dir, storage_key.as_ref())?;
+                if storage_key.is_none() {
+                    Switch::recover(&data_dir, auto_recover.then_some(node_id))?;
+                }
                 match open_private_file(&data_dir.join(RETIRED_FILE)) {
                     Ok(_) => return Err(ClusterError::Removed(node_id)),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -296,7 +301,12 @@ impl<S: StateMachine> Cluster<S> {
                             || (is_staged_tempfile(&name) && kind.is_file())
                             || (matches!(
                                 name.to_str(),
-                                Some(survivor::LOCK_FILE | RESERVE_FILE | STAGED_RESERVE_FILE)
+                                Some(
+                                    survivor::LOCK_FILE
+                                        | RESERVE_FILE
+                                        | STAGED_RESERVE_FILE
+                                        | MODE_FILE
+                                )
                             ) && kind.is_file())
                             || (name == survivor::DISCARDED && kind.is_dir())
                         {
@@ -309,8 +319,13 @@ impl<S: StateMachine> Cluster<S> {
                 }
                 let storage = Storage::start(data_dir.clone(), storage_reserve, read_space);
                 let recover = |error| unusable_state(&data_dir, node_id, auto_recover, error);
-                let wal = Wal::open(&data_dir.join("wal"), max_append_size, state_format)
-                    .map_err(|error| recover(error.into()))?;
+                let wal = Wal::open(
+                    &data_dir.join("wal"),
+                    max_append_size,
+                    state_format,
+                    storage_key.clone(),
+                )
+                .map_err(|error| recover(error.into()))?;
                 // The WAL lock fences both recovery-enabled and plain nodes.
                 // Unlink only uncommitted staging files and never archive live
                 // state if cleanup itself fails.
@@ -335,7 +350,7 @@ impl<S: StateMachine> Cluster<S> {
                         digest,
                         existing,
                         record,
-                        Store::open(state_machine, data_dir.clone(), state_format)?,
+                        Store::open(state_machine, data_dir.clone(), state_format, storage_key)?,
                     ))
                 })();
                 let (initial, digest, existing, record, store) = match loaded {
@@ -2597,6 +2612,7 @@ impl<S: StateMachine> Core<S> {
             stream,
             self.store.dir().to_path_buf(),
             endpoint.max_snapshot_size,
+            self.store.storage_key.clone(),
         )
         .await?;
         if stored != meta {
@@ -2984,7 +3000,7 @@ mod tests {
             (1, "127.0.0.1:1234".parse::<SocketAddr>().unwrap()),
             (2, "127.0.0.1:1235".parse::<SocketAddr>().unwrap()),
         ]);
-        let mut store = Store::open(Counter::default(), old, 2).unwrap();
+        let mut store = Store::open(Counter::default(), old, 2, None).unwrap();
         let log_id = LogId::new(
             Leadership {
                 term: 1,
@@ -3016,7 +3032,7 @@ mod tests {
             .await
             .unwrap();
         store.fork_snapshot(&new, 1, peers.clone(), 2).unwrap();
-        let forked = Store::open(Counter::default(), new, 2).unwrap();
+        let forked = Store::open(Counter::default(), new, 2, None).unwrap();
         let s = forked.status.borrow();
         assert!(s.retired.is_empty());
         assert_eq!(s.members.keys().copied().collect::<Vec<_>>(), [1]);
@@ -3391,7 +3407,13 @@ mod tests {
         );
         config.storage_reserve = Some(0);
         config.join = true;
-        let wal = Wal::open(&config.data_dir.join("wal"), config.max_append_size, 2).unwrap();
+        let wal = Wal::open(
+            &config.data_dir.join("wal"),
+            config.max_append_size,
+            2,
+            None,
+        )
+        .unwrap();
         let (_, staged) = crate::snapshot::private_tempfile(&config.data_dir)
             .unwrap()
             .keep()
@@ -3424,7 +3446,13 @@ mod tests {
         // Older plain nodes use `enabled = false` and acquire the lock if it
         // exists. After this node shuts down they can open the same state.
         let old_lock = survivor::lock(&config.data_dir, false).unwrap().unwrap();
-        let old_wal = Wal::open(&config.data_dir.join("wal"), config.max_append_size, 2).unwrap();
+        let old_wal = Wal::open(
+            &config.data_dir.join("wal"),
+            config.max_append_size,
+            2,
+            None,
+        )
+        .unwrap();
         assert!(
             load_identity(
                 &config.data_dir,
@@ -3442,7 +3470,13 @@ mod tests {
         drop(old_lock);
 
         config.data_dir = root.path().join("unidentified");
-        let mut wal = Wal::open(&config.data_dir.join("wal"), config.max_append_size, 2).unwrap();
+        let mut wal = Wal::open(
+            &config.data_dir.join("wal"),
+            config.max_append_size,
+            2,
+            None,
+        )
+        .unwrap();
         wal.save_vote(&VoteOf::<Types>::new_committed(1, 1))
             .await
             .unwrap();
@@ -3730,12 +3764,12 @@ mod tests {
             let file = file.unwrap();
             std::fs::copy(file.path(), image.join("wal").join(file.file_name())).unwrap();
         }
-        let mut wal = Wal::open(&image.join("wal"), max_append_size, 2).unwrap();
+        let mut wal = Wal::open(&image.join("wal"), max_append_size, 2, None).unwrap();
         assert_eq!(
             wal.read_committed().await.unwrap().unwrap().index,
             downs[1].index
         );
-        let mut replay = Store::open(Counter::default(), image, 2).unwrap();
+        let mut replay = Store::open(Counter::default(), image, 2, None).unwrap();
         let mut replayed_events = replay.events.subscribe();
         openraft::storage::StorageHelper::new(&mut wal, &mut replay)
             .with_id(1)
@@ -3792,7 +3826,8 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_application_version_stops_replay_before_mutating_state() {
         let root = tempfile::tempdir().unwrap();
-        let mut store = Store::open(Counter::default(), root.path().to_path_buf(), 2).unwrap();
+        let mut store =
+            Store::open(Counter::default(), root.path().to_path_buf(), 2, None).unwrap();
         let leader = Leadership {
             term: 1,
             node_id: 1,
@@ -3833,9 +3868,10 @@ mod tests {
             Bytes::new(),
             crate::snapshot_file::SnapshotBody::Encoded(&[]),
             (2, 50),
+            None,
         )
         .unwrap();
-        let error = Store::open(Counter::default(), root.path().to_path_buf(), 2)
+        let error = Store::open(Counter::default(), root.path().to_path_buf(), 2, None)
             .err()
             .expect("the unknown application snapshot must refuse startup");
         assert!(
@@ -3843,5 +3879,71 @@ mod tests {
                 .to_string()
                 .contains("unsupported application snapshot version 50")
         );
+    }
+
+    #[tokio::test]
+    async fn existing_encrypted_cluster_refuses_plain_startup_downgrade_and_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterConfig::new(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            BTreeMap::from([(1, "127.0.0.1:1".parse().unwrap())]),
+            root.path().join("data"),
+            ClusterSecurity::InsecurePlaintext,
+        );
+        config.storage_reserve = Some(0);
+        config.snapshot_policy = SnapshotPolicy::Never;
+        config.storage_key = Some(mqx_atrest::DataKey::new(&[3; 32]));
+        let node = Cluster::start(config.clone(), Counter::default())
+            .await
+            .unwrap();
+        timeout(
+            Duration::from_secs(5),
+            node.membership_control().wait_serving(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(node.submit(42).await.unwrap().1, 42);
+        node.shutdown().await.unwrap();
+
+        let data = &config.data_dir;
+        let original_marker = std::fs::read(data.join(MODE_FILE)).unwrap();
+        let original_identity = std::fs::read(data.join(IDENTITY_FILE)).unwrap();
+        for key in [None, Some(mqx_atrest::DataKey::new(&[4; 32]))] {
+            let mut incompatible = config.clone();
+            incompatible.auto_recover = key.is_none();
+            incompatible.storage_key = key;
+            let result = Cluster::start(incompatible, Counter::default()).await;
+            assert!(matches!(
+                result,
+                Err(ClusterError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
+        let mut incompatible = config.clone();
+        incompatible.state_format = 1;
+        assert!(matches!(
+            Cluster::start(incompatible, Counter::default()).await,
+            Err(ClusterError::InvalidConfig(error)) if error.contains("cluster_state_format 2")
+        ));
+        let mut incompatible = config.clone();
+        incompatible.auto_recover = true;
+        assert!(matches!(
+            Cluster::start(incompatible, Counter::default()).await,
+            Err(ClusterError::InvalidConfig(error)) if error.contains("incompatible")
+        ));
+        assert_eq!(
+            std::fs::read(data.join(MODE_FILE)).unwrap(),
+            original_marker
+        );
+        assert_eq!(
+            std::fs::read(data.join(IDENTITY_FILE)).unwrap(),
+            original_identity
+        );
+        assert!(!data.join(survivor::DISCARDED).exists());
+
+        let restarted = Cluster::start(config, Counter::default()).await.unwrap();
+        assert_eq!(restarted.read(|counter| counter.0), 42);
+        restarted.shutdown().await.unwrap();
     }
 }

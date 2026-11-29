@@ -1,0 +1,13 @@
+[package]
+name = "mqx-atrest"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ring = "0.17"
+zeroize = "1"
+
+[lints]
+workspace = true

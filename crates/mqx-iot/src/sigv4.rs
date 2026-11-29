@@ -9,6 +9,7 @@ use http::uri::Authority;
 use http::{HeaderMap, Method, Uri};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use ring::{digest, hmac};
+use zeroize::Zeroizing;
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const TERMINATOR: &str = "aws4_request";
@@ -884,7 +885,7 @@ fn string_to_sign(date: &str, scope: &str, canonical_hash: &[u8; 64]) -> String 
 fn signing_key(credential: &Credential, date: &str, region: &str, service: &str) -> hmac::Key {
     let secret = credential.secret_key.as_bytes();
     let mut key = if secret.len() <= 60 {
-        let mut root = [0; 64];
+        let mut root = Zeroizing::new([0; 64]);
         root[..4].copy_from_slice(b"AWS4");
         root[4..4 + secret.len()].copy_from_slice(secret);
         hmac::Key::new(hmac::HMAC_SHA256, &root[..4 + secret.len()])

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -7,16 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::os::unix::fs::FileExt;
 
 use bytes::Bytes;
+use mqx_atrest::{DataKey, OVERHEAD};
 use tempfile::TempPath;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::spawn_blocking;
 
+use crate::at_rest::denied;
 use crate::snapshot::SnapshotMeta;
-use crate::transport::{Connection, MAX_CONTROL_FRAME, decode, encode, invalid_data};
+use crate::transport::{MAX_CONTROL_FRAME, decode, encode, invalid_data};
 
 const MAGIC: &[u8; 7] = b"MQXSNAP";
 const TRANSFER_CHUNK: usize = 256 * 1024;
+const ENCRYPTED_MAGIC: &[u8; 8] = b"MQXSENC1";
+const SEALED_LENGTH: usize = 8 + OVERHEAD;
+const ENCRYPTED_HEADER: usize = ENCRYPTED_MAGIC.len() + SEALED_LENGTH;
 // Hold the slot through install, not just upload, to bound both staged disk use
 // and the number of application snapshots materialized for StateMachine::restore.
 static STAGING: Semaphore = Semaphore::const_new(2);
@@ -25,7 +30,7 @@ static STAGING: Semaphore = Semaphore::const_new(2);
 pub(crate) struct SnapshotData {
     file: Arc<SnapshotFile>,
     stage: Option<Arc<Staged>>,
-    size: u64,
+    // Offsets refer to the logical wire image, independently of disk encoding.
     app_start: u64,
     pub(crate) format: u16,
     pub(crate) app_version: u16,
@@ -41,21 +46,38 @@ impl SnapshotBody<'_> {
     fn len(&self) -> u64 {
         match self {
             Self::Encoded(body) => body.len() as u64,
-            Self::Previous(old) => old.size - old.app_start,
+            Self::Previous(old) => old.size() - old.app_start,
         }
     }
 
-    fn write_to(&self, dst: &mut File) -> io::Result<()> {
+    fn write_to(&self, dst: &mut impl Write) -> io::Result<()> {
         match self {
             Self::Encoded(body) => dst.write_all(body),
-            Self::Previous(old) => old.file.at(old.app_start, |src| {
+            Self::Previous(old) => {
                 let len = self.len();
+                if io::copy(&mut old.file.reader(old.app_start), dst)? != len {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_plain_to(&self, dst: &mut File) -> io::Result<()> {
+        if let Self::Previous(old) = self {
+            if old.file.encrypted.is_some() {
+                return Err(denied("cannot downgrade an encrypted cluster snapshot"));
+            }
+            // Preserve the standard library's file-to-file copy fast path.
+            let len = self.len();
+            return old.file.at(old.app_start, |src| {
                 if io::copy(&mut src.take(len), dst)? != len {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
                 Ok(())
-            }),
+            });
         }
+        self.write_to(dst)
     }
 
     #[cfg(all(
@@ -68,11 +90,11 @@ impl SnapshotBody<'_> {
         let Self::Previous(old) = self else {
             return Ok(false);
         };
-        if old.app_start != app_start || self.len() < 64 * 1024 {
+        if old.file.encrypted.is_some() || old.app_start != app_start || self.len() < 64 * 1024 {
             return Ok(false);
         }
         match ioctl_ficlone(dst, &old.file.handle) {
-            Ok(()) if dst.metadata()?.len() == old.size => Ok(true),
+            Ok(()) if dst.metadata()?.len() == old.size() => Ok(true),
             Ok(()) => Err(invalid_data("source snapshot size changed")),
             Err(
                 Errno::OPNOTSUPP
@@ -95,13 +117,24 @@ struct Staged {
 
 impl SnapshotData {
     pub(crate) fn size(&self) -> u64 {
-        self.size
+        self.file.size
     }
 
-    pub(crate) fn open(mut file: File) -> io::Result<(SnapshotMeta, Self)> {
-        let size = file.metadata()?.len();
-        file.rewind()?;
-        let mut reader = BufReader::new(file);
+    pub(crate) fn disk_size(&self) -> u64 {
+        if self.file.encrypted.is_some() {
+            encrypted_size(self.size()).expect("encrypted snapshot size fits on disk")
+        } else {
+            self.size()
+        }
+    }
+
+    pub(crate) fn open(file: File, key: Option<DataKey>) -> io::Result<(SnapshotMeta, Self)> {
+        Self::open_logical(SnapshotFile::open(file, key)?)
+    }
+
+    fn open_logical(file: SnapshotFile) -> io::Result<(SnapshotMeta, Self)> {
+        let size = file.size;
+        let mut reader = file.reader(0);
         let mut magic = [0; MAGIC.len()];
         reader.read_exact(&mut magic)?;
         if &magic != MAGIC {
@@ -128,16 +161,15 @@ impl SnapshotData {
         )?)?;
         let leases = read_bounded(&mut reader, size.min(lease_limit(format)))?;
         let len = read_u64(&mut reader)?;
-        let app_start = reader.stream_position()?;
+        let app_start = reader.offset;
         if app_start.checked_add(len) != Some(size) {
             return Err(invalid_data("wrong application data length in snapshot"));
         }
         Ok((
             meta,
             Self {
-                file: Arc::new(SnapshotFile::new(reader.into_inner())),
+                file: Arc::new(file),
                 stage: None,
-                size,
                 app_start,
                 format,
                 app_version,
@@ -153,6 +185,7 @@ impl SnapshotData {
         leases: Bytes,
         app: SnapshotBody<'_>,
         (format, app_version): (u16, u16),
+        key: Option<DataKey>,
     ) -> io::Result<Self> {
         let meta = encode(meta)?;
         let app_len = app.len();
@@ -172,31 +205,45 @@ impl SnapshotData {
         let mut temp = crate::snapshot::private_tempfile(dir)?;
         let write = (|| {
             let file = temp.as_file_mut();
-            // If the old body already lies at the new offset, a reflink leaves
-            // just the header blocks to rewrite. Never modify the published inode.
-            #[cfg(all(
-                target_os = "linux",
-                not(any(target_arch = "sparc", target_arch = "sparc64"))
-            ))]
-            let cloned = app.clone_extents(file, app_start)?;
-            #[cfg(not(all(
-                target_os = "linux",
-                not(any(target_arch = "sparc", target_arch = "sparc64"))
-            )))]
-            let cloned = false;
-            for part in header {
-                file.write_all(part)?;
+            let encrypted = EncryptedSnapshot::create(file, size, key)?;
+            if let Some(crypto) = &encrypted {
+                let mut writer = EncryptedWriter::new(file, crypto, size);
+                for part in header {
+                    writer.write_all(part)?;
+                }
+                app.write_to(&mut writer)?;
+                writer.finish()?;
+            } else {
+                // If the old body already lies at the new offset, a reflink
+                // leaves just the header blocks to rewrite.
+                #[cfg(all(
+                    target_os = "linux",
+                    not(any(target_arch = "sparc", target_arch = "sparc64"))
+                ))]
+                let cloned = app.clone_extents(file, app_start)?;
+                #[cfg(not(all(
+                    target_os = "linux",
+                    not(any(target_arch = "sparc", target_arch = "sparc64"))
+                )))]
+                let cloned = false;
+                for part in header {
+                    file.write_all(part)?;
+                }
+                if !cloned {
+                    app.write_plain_to(file)?;
+                }
             }
-            if !cloned {
-                app.write_to(file)?;
-            }
-            file.sync_all()
+            file.sync_all()?;
+            Ok(encrypted)
         })();
-        if let Err(error) = write {
-            // Retry a disk-full attempt only if cleanup actually succeeded.
-            temp.close().map_err(io::Error::other)?;
-            return Err(error);
-        }
+        let encrypted = match write {
+            Ok(encrypted) => encrypted,
+            Err(error) => {
+                // Retry a disk-full attempt only if cleanup actually succeeded.
+                temp.close().map_err(io::Error::other)?;
+                return Err(error);
+            }
+        };
         let file = match temp.persist(dir.join(name)) {
             Ok(file) => file,
             Err(error) => {
@@ -209,9 +256,8 @@ impl SnapshotData {
             .and_then(|directory| directory.sync_all())
             .map_err(io::Error::other)?;
         Ok(Self {
-            file: Arc::new(SnapshotFile::new(file)),
+            file: Arc::new(SnapshotFile::new(file, size, encrypted)),
             stage: None,
-            size,
             app_start,
             format,
             app_version,
@@ -223,8 +269,9 @@ impl SnapshotData {
         stream: &mut (impl AsyncRead + Unpin),
         dir: PathBuf,
         max: u64,
+        key: Option<DataKey>,
     ) -> io::Result<(SnapshotMeta, Self)> {
-        let mut remaining = read_transfer_length(stream, max).await?;
+        let size = read_transfer_length(stream, max).await?;
         let slot = STAGING.try_acquire().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -232,31 +279,41 @@ impl SnapshotData {
             )
         })?;
         let mut staged = spawn_blocking(move || {
-            crate::snapshot::private_tempfile(&dir).map(|temp| (temp, slot))
+            let mut temp = crate::snapshot::private_tempfile(&dir)?;
+            let encrypted = EncryptedSnapshot::create(temp.as_file_mut(), size, key)?;
+            Ok::<_, io::Error>((temp, slot, encrypted))
         })
         .await
         .map_err(io::Error::other)??;
-        let mut buffer = vec![0; remaining.min(TRANSFER_CHUNK as u64) as usize];
+        let mut remaining = size;
+        let mut index = 0;
+        let mut buffer = vec![0; size.min(TRANSFER_CHUNK as u64) as usize];
         // Accumulate small socket/TLS reads in the disk buffer itself. Move the
         // staging permit with the file so cancellation cannot leave an
         // in-flight write using disk after its slot has been released.
         while remaining > buffer.len() as u64 {
             stream.read_exact(&mut buffer).await?;
             (staged, buffer) = spawn_blocking(move || {
-                staged.0.as_file_mut().write_all(&buffer)?;
+                write_chunk(staged.0.as_file_mut(), staged.2.as_ref(), index, &buffer)?;
                 Ok::<_, io::Error>((staged, buffer))
             })
             .await
             .map_err(io::Error::other)??;
             remaining -= buffer.len() as u64;
+            index += 1;
         }
         let remaining = remaining as usize;
         stream.read_exact(&mut buffer[..remaining]).await?;
         spawn_blocking(move || {
-            let (mut temp, slot) = staged;
-            temp.as_file_mut().write_all(&buffer[..remaining])?;
+            let (mut temp, slot, encrypted) = staged;
+            write_chunk(
+                temp.as_file_mut(),
+                encrypted.as_ref(),
+                index,
+                &buffer[..remaining],
+            )?;
             let (file, path) = temp.into_parts();
-            let (meta, mut data) = Self::open(file)?;
+            let (meta, mut data) = Self::open_logical(SnapshotFile::new(file, size, encrypted))?;
             data.stage = Some(Arc::new(Staged { path, _slot: slot }));
             Ok((meta, data))
         })
@@ -264,39 +321,44 @@ impl SnapshotData {
         .map_err(io::Error::other)?
     }
 
-    pub(crate) async fn send(&self, stream: &mut Connection, max: u64) -> io::Result<()> {
-        check_transfer_length(self.size, max)?;
-        stream.write_u64(self.size).await?;
-        let mut buffer = vec![0; self.size.min(TRANSFER_CHUNK as u64) as usize];
-        let mut reader = self.file.clone();
-        let mut offset = 0;
-        while offset < self.size {
-            let len = (self.size - offset).min(buffer.len() as u64) as usize;
-            (reader, buffer) = spawn_blocking(move || {
-                reader.read_at(&mut buffer[..len], offset)?;
-                Ok::<_, io::Error>((reader, buffer))
+    pub(crate) async fn send(
+        &self,
+        stream: &mut (impl AsyncWrite + Unpin),
+        max: u64,
+    ) -> io::Result<()> {
+        let size = self.size();
+        check_transfer_length(size, max)?;
+        stream.write_u64(size).await?;
+        let mut file = self.file.clone();
+        let mut buffers = ChunkBuffers::default();
+        for index in 0..size.div_ceil(TRANSFER_CHUNK as u64) {
+            (file, buffers) = spawn_blocking(move || {
+                buffers.load(&file, index)?;
+                Ok::<_, io::Error>((file, buffers))
             })
             .await
             .map_err(io::Error::other)??;
-            stream.write_all(&buffer[..len]).await?;
-            offset += len as u64;
+            stream.write_all(&buffers.logical).await?;
         }
         Ok(())
     }
 
     pub(crate) fn application(&self) -> io::Result<Vec<u8>> {
         // Use the validated length, not a growing buffer.
-        let len = self.size - self.app_start;
+        let len = self.size() - self.app_start;
         let mut body = Vec::new();
         // Allocation stays fallible on platforms with a narrow address space.
         body.try_reserve_exact(usize::try_from(len).map_err(io::Error::other)?)
             .map_err(io::Error::other)?;
-        self.file.at(self.app_start, |src| {
-            if src.take(len).read_to_end(&mut body)? as u64 != len {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            Ok(())
-        })?;
+        if self
+            .file
+            .reader(self.app_start)
+            .take(len)
+            .read_to_end(&mut body)? as u64
+            != len
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         Ok(body)
     }
 
@@ -313,14 +375,68 @@ impl SnapshotData {
 #[derive(Debug)]
 struct SnapshotFile {
     handle: File,
+    size: u64,
+    encrypted: Option<EncryptedSnapshot>,
     cursor: Mutex<()>,
 }
 
 impl SnapshotFile {
-    fn new(handle: File) -> Self {
+    fn new(handle: File, size: u64, encrypted: Option<EncryptedSnapshot>) -> Self {
         Self {
             handle,
+            size,
+            encrypted,
             cursor: Mutex::new(()),
+        }
+    }
+
+    fn open(mut handle: File, key: Option<DataKey>) -> io::Result<Self> {
+        let disk_size = handle.metadata()?.len();
+        handle.rewind()?;
+        let mut magic = [0; ENCRYPTED_MAGIC.len()];
+        handle.read_exact(&mut magic).map_err(|error| {
+            if key.is_some() {
+                truncated_ciphertext(error)
+            } else {
+                error
+            }
+        })?;
+        if &magic != ENCRYPTED_MAGIC {
+            if key.is_some() {
+                return Err(denied(
+                    "encrypted cluster store contains a non-encrypted snapshot",
+                ));
+            }
+            return Ok(Self::new(handle, disk_size, None));
+        }
+        let key =
+            key.ok_or_else(|| denied("encrypted cluster snapshot requires an at-rest key"))?;
+        let mut sealed_length = [0; SEALED_LENGTH];
+        handle
+            .read_exact(&mut sealed_length)
+            .map_err(truncated_ciphertext)?;
+        let length = key.open(ENCRYPTED_MAGIC, &sealed_length)?;
+        let size = u64::from_be_bytes(
+            length
+                .try_into()
+                .map_err(|_| denied("invalid encrypted cluster snapshot length"))?,
+        );
+        if encrypted_size(size) != Some(disk_size) {
+            return Err(denied("wrong encrypted cluster snapshot disk length"));
+        }
+        Ok(Self::new(
+            handle,
+            size,
+            Some(EncryptedSnapshot { key, sealed_length }),
+        ))
+    }
+
+    fn reader(&self, offset: u64) -> SnapshotReader<'_> {
+        SnapshotReader {
+            file: self,
+            offset,
+            buffers: ChunkBuffers::default(),
+            loaded: None,
         }
     }
 
@@ -342,6 +458,180 @@ impl SnapshotFile {
         {
             self.at(offset, |src| src.read_exact(buffer))
         }
+    }
+}
+
+fn encrypted_size(size: u64) -> Option<u64> {
+    (ENCRYPTED_HEADER as u64)
+        .checked_add(size)?
+        .checked_add(size.div_ceil(TRANSFER_CHUNK as u64) * OVERHEAD as u64)
+}
+
+// The authenticated length identifies this snapshot. Every fixed-size disk
+// frame is bound to that exact header and its position, including the short
+// final frame. No logical metadata or application content is left in clear.
+#[derive(Debug)]
+struct EncryptedSnapshot {
+    key: DataKey,
+    sealed_length: [u8; SEALED_LENGTH],
+}
+
+impl EncryptedSnapshot {
+    fn create(file: &mut File, size: u64, key: Option<DataKey>) -> io::Result<Option<Self>> {
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        encrypted_size(size).ok_or_else(|| invalid_data("encrypted snapshot size overflows"))?;
+        let sealed_length = key.seal(ENCRYPTED_MAGIC, &size.to_be_bytes())?;
+        file.write_all(ENCRYPTED_MAGIC)?;
+        file.write_all(&sealed_length)?;
+        Ok(Some(Self {
+            key,
+            sealed_length: sealed_length
+                .try_into()
+                .map_err(|_| denied("invalid encrypted cluster snapshot length"))?,
+        }))
+    }
+
+    fn chunk_aad(&self, index: u64) -> [u8; ENCRYPTED_HEADER + 8] {
+        let mut aad = [0; ENCRYPTED_HEADER + 8];
+        aad[..ENCRYPTED_MAGIC.len()].copy_from_slice(ENCRYPTED_MAGIC);
+        aad[ENCRYPTED_MAGIC.len()..ENCRYPTED_HEADER].copy_from_slice(&self.sealed_length);
+        aad[ENCRYPTED_HEADER..].copy_from_slice(&index.to_be_bytes());
+        aad
+    }
+
+    fn write_chunk(&self, file: &mut File, index: u64, bytes: &[u8]) -> io::Result<()> {
+        file.write_all(&self.key.seal(&self.chunk_aad(index), bytes)?)
+    }
+}
+
+fn write_chunk(
+    file: &mut File,
+    crypto: Option<&EncryptedSnapshot>,
+    index: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    match crypto {
+        Some(crypto) if !bytes.is_empty() => crypto.write_chunk(file, index, bytes),
+        Some(_) => Ok(()),
+        None => file.write_all(bytes),
+    }
+}
+
+fn truncated_ciphertext(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        denied("truncated encrypted cluster snapshot")
+    } else {
+        error
+    }
+}
+
+struct EncryptedWriter<'a> {
+    file: &'a mut File,
+    crypto: &'a EncryptedSnapshot,
+    pending: Vec<u8>,
+    index: u64,
+}
+
+impl<'a> EncryptedWriter<'a> {
+    fn new(file: &'a mut File, crypto: &'a EncryptedSnapshot, size: u64) -> Self {
+        Self {
+            file,
+            crypto,
+            pending: Vec::with_capacity(size.min(TRANSFER_CHUNK as u64) as usize),
+            index: 0,
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        write_chunk(self.file, Some(self.crypto), self.index, &self.pending)
+    }
+}
+
+impl Write for EncryptedWriter<'_> {
+    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len();
+        if !self.pending.is_empty() {
+            let prefix = bytes.len().min(TRANSFER_CHUNK - self.pending.len());
+            self.pending.extend_from_slice(&bytes[..prefix]);
+            bytes = &bytes[prefix..];
+            if self.pending.len() == TRANSFER_CHUNK {
+                self.crypto
+                    .write_chunk(self.file, self.index, &self.pending)?;
+                self.index += 1;
+                self.pending.clear();
+            }
+        }
+        let (chunks, tail) = bytes.as_chunks::<TRANSFER_CHUNK>();
+        for chunk in chunks {
+            self.crypto.write_chunk(self.file, self.index, chunk)?;
+            self.index += 1;
+        }
+        self.pending.extend_from_slice(tail);
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Only finish can commit a final frame shorter than TRANSFER_CHUNK.
+        self.file.flush()
+    }
+}
+
+#[derive(Default)]
+struct ChunkBuffers {
+    logical: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+impl ChunkBuffers {
+    fn load(&mut self, file: &SnapshotFile, index: u64) -> io::Result<()> {
+        let offset = index * TRANSFER_CHUNK as u64;
+        let len = (file.size - offset).min(TRANSFER_CHUNK as u64) as usize;
+        if let Some(crypto) = &file.encrypted {
+            self.ciphertext.resize(len + OVERHEAD, 0);
+            let disk_offset = ENCRYPTED_HEADER as u64 + offset + index * OVERHEAD as u64;
+            file.read_at(&mut self.ciphertext, disk_offset)
+                .map_err(truncated_ciphertext)?;
+            self.logical = crypto
+                .key
+                .open(&crypto.chunk_aad(index), &self.ciphertext)?;
+        } else {
+            self.logical.resize(len, 0);
+            file.read_at(&mut self.logical, offset)?;
+        }
+        Ok(())
+    }
+}
+
+struct SnapshotReader<'a> {
+    file: &'a SnapshotFile,
+    offset: u64,
+    buffers: ChunkBuffers,
+    loaded: Option<u64>,
+}
+
+impl Read for SnapshotReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let mut len = (self.file.size - self.offset).min(output.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        if self.file.encrypted.is_some() {
+            let index = self.offset / TRANSFER_CHUNK as u64;
+            if self.loaded != Some(index) {
+                self.buffers.load(self.file, index)?;
+                self.loaded = Some(index);
+            }
+            let in_chunk = (self.offset % TRANSFER_CHUNK as u64) as usize;
+            let remaining = &self.buffers.logical[in_chunk..];
+            len = len.min(remaining.len());
+            output[..len].copy_from_slice(&remaining[..len]);
+        } else {
+            self.file.read_at(&mut output[..len], self.offset)?;
+        }
+        self.offset += len as u64;
+        Ok(len)
     }
 }
 
@@ -424,7 +714,7 @@ mod tests {
         let frame = transfer_frame(&app);
         let max = crate::DEFAULT_MAX_SNAPSHOT_SIZE;
         let mut short = &frame[..frame.len() - 1];
-        let result = SnapshotData::receive(&mut short, root.path().to_path_buf(), max).await;
+        let result = SnapshotData::receive(&mut short, root.path().to_path_buf(), max, None).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
 
@@ -434,9 +724,10 @@ mod tests {
             writer.write_u8(0x81).await.unwrap();
         };
         let download = async {
-            let (meta, data) = SnapshotData::receive(&mut reader, root.path().to_path_buf(), max)
-                .await
-                .unwrap();
+            let (meta, data) =
+                SnapshotData::receive(&mut reader, root.path().to_path_buf(), max, None)
+                    .await
+                    .unwrap();
             assert_eq!(reader.read_u8().await.unwrap(), 0x81);
             assert_eq!(meta, SnapshotMeta::default());
             assert_eq!(data.application().unwrap(), app);
@@ -453,13 +744,15 @@ mod tests {
 
         use tokio::net::{TcpListener, TcpStream};
 
+        use crate::transport::Connection;
+
         let app: Vec<_> = (0..2 * TRANSFER_CHUNK + 19)
             .map(|i| (i % 251) as u8)
             .collect();
         let frame = transfer_frame(&app);
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&frame[8..]).unwrap();
-        let (_, data) = SnapshotData::open(file).unwrap();
+        let (_, data) = SnapshotData::open(file, None).unwrap();
 
         let transfer = || async {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -489,7 +782,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let len = 1025u64.to_be_bytes();
         let mut input = len.as_slice();
-        let result = SnapshotData::receive(&mut input, root.path().to_path_buf(), 1024).await;
+        let result = SnapshotData::receive(&mut input, root.path().to_path_buf(), 1024, None).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
     }
@@ -535,10 +828,147 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"MQXSNAP9").unwrap();
         assert!(
-            SnapshotData::open(file)
+            SnapshotData::open(file, None)
                 .unwrap_err()
                 .to_string()
                 .contains("unsupported snapshot format version")
+        );
+    }
+
+    const SECRET: &[u8] = b"snapshot contents must stay encrypted at rest";
+
+    fn assert_ciphertext(path: &Path) -> Vec<u8> {
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes.starts_with(ENCRYPTED_MAGIC));
+        assert!(!bytes.windows(SECRET.len()).any(|part| part == SECRET));
+        assert!(!bytes.windows(MAGIC.len()).any(|part| part == MAGIC));
+        bytes
+    }
+
+    #[tokio::test]
+    async fn independently_keyed_nodes_stage_and_publish_a_logical_snapshot_transfer() {
+        let sender = tempfile::tempdir().unwrap();
+        let receiver = tempfile::tempdir().unwrap();
+        let sender_key = DataKey::new(&[31; 32]);
+        let receiver_key = DataKey::new(&[32; 32]);
+        let app = SECRET.repeat(TRANSFER_CHUNK / SECRET.len() + 19);
+        let meta = SnapshotMeta::default();
+        let leases = Bytes::from_static(SECRET);
+        let previous = SnapshotData::build(
+            sender.path(),
+            "previous",
+            &meta,
+            Bytes::new(),
+            SnapshotBody::Encoded(&app),
+            (2, 1),
+            Some(sender_key.clone()),
+        )
+        .unwrap();
+        let data = SnapshotData::build(
+            sender.path(),
+            "current",
+            &meta,
+            leases.clone(),
+            SnapshotBody::Previous(&previous),
+            (2, 1),
+            Some(sender_key.clone()),
+        )
+        .unwrap();
+        assert_ciphertext(&sender.path().join("previous"));
+        let original = assert_ciphertext(&sender.path().join("current"));
+        assert!(original.len() as u64 > data.size());
+        let (_, reopened) = SnapshotData::open(
+            File::open(sender.path().join("current")).unwrap(),
+            Some(sender_key.clone()),
+        )
+        .unwrap();
+        assert_eq!(reopened.application().unwrap(), app);
+        assert_eq!(reopened.leases, leases);
+
+        let max = data.size();
+        let error = data
+            .send(&mut tokio::io::sink(), max - 1)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let (mut writer, mut reader) = tokio::io::duplex(4093);
+        let ((), (stored_meta, staged)) = tokio::try_join!(
+            data.send(&mut writer, max),
+            SnapshotData::receive(
+                &mut reader,
+                receiver.path().to_path_buf(),
+                max,
+                Some(receiver_key.clone()),
+            ),
+        )
+        .unwrap();
+        assert_eq!(stored_meta, meta);
+        assert_eq!(staged.leases, leases);
+        assert_eq!(staged.application().unwrap(), app);
+        assert_eq!(staged.size(), data.size());
+        let staged_bytes = assert_ciphertext(staged.stage.as_ref().unwrap().path.as_ref());
+        assert_ne!(staged_bytes, original);
+        drop(staged.publish(receiver.path(), "current").unwrap());
+        let current = receiver.path().join("current");
+        assert_eq!(assert_ciphertext(&current), staged_bytes);
+        let error =
+            SnapshotData::open(File::open(&current).unwrap(), Some(sender_key)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let (_, restarted) =
+            SnapshotData::open(File::open(&current).unwrap(), Some(receiver_key)).unwrap();
+        assert_eq!(restarted.application().unwrap(), app);
+    }
+
+    #[test]
+    fn encrypted_snapshot_authenticates_length_chunk_position_and_snapshot_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = DataKey::new(&[40; 32]);
+        let app = vec![4; 3 * TRANSFER_CHUNK];
+        for name in ["one", "two"] {
+            SnapshotData::build(
+                dir.path(),
+                name,
+                &SnapshotMeta::default(),
+                Bytes::new(),
+                SnapshotBody::Encoded(&app),
+                (2, 1),
+                Some(key.clone()),
+            )
+            .unwrap();
+        }
+        let path = dir.path().join("one");
+        let open = |key| SnapshotData::open(File::open(&path).unwrap(), key);
+        assert_eq!(
+            open(None).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let raw = fs::read(&path).unwrap();
+        fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+        assert_eq!(
+            open(Some(key.clone())).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let disk_chunk = TRANSFER_CHUNK + OVERHEAD;
+        let chunk = |index: usize| {
+            let start = ENCRYPTED_HEADER + index * disk_chunk;
+            start..start + disk_chunk
+        };
+        let other = fs::read(dir.path().join("two")).unwrap();
+        for wrong in [&raw[chunk(2)], &other[chunk(1)]] {
+            let mut substituted = raw.clone();
+            substituted[chunk(1)].copy_from_slice(wrong);
+            fs::write(&path, substituted).unwrap();
+            let (_, snapshot) = open(Some(key.clone())).unwrap();
+            assert_eq!(
+                snapshot.application().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        fs::write(&path, &transfer_frame(SECRET)[8..]).unwrap();
+        assert_eq!(
+            open(Some(key)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 }

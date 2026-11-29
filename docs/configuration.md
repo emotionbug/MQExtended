@@ -50,6 +50,7 @@ used, is a separate file selected by the `aws_iot_config` path string.
 | `packet_buffer_size`, `websockets_headers_size` | Aliases; integer bytes in 0–65535. Set at most one. |
 | `persistence`, `retained_persistence` | Aliases; boolean, default `false`. Set at most one. Cluster mode stores durable state in Raft instead. |
 | `persistence_file`, `persistence_location` | Filename (default `mosquitto.db`) and directory path strings. |
+| `storage_kms` | Optional object. Protects standalone native snapshots or a node's Raft snapshots and WAL entry payloads with a data key wrapped by an operator-pinned AWS KMS key. See below. |
 | `autosave_interval`, `autosave_on_changes` | Integer interval in seconds (default 1800) and boolean to count changes instead (default `false`). |
 | `auto_recover`, `auto_recover_timeout` | Boolean and positive integer timeout in milliseconds; a timeout requires recovery to be enabled. Recovery is on by default in standalone mode, and in cluster mode only for a configured voter using state format 2. |
 | `log_dest` | Array of `"stderr"`, `"stdout"`, `"syslog"`, `"topic"`, `"dlt"`, `"none"`, or `{"file":"/path/to/broker.log"}`. At most one file can be configured. Defaults to `stderr` and `dlt`. |
@@ -70,13 +71,43 @@ The main file is applied first, followed by the `.json` files under
 case-sensitive tie-breaker at each byte. Other extensions are ignored and
 includes cannot be nested. Listener, plugin, and bridge arrays append across
 files. Most root scalars can be overridden by a later file; `aws_iot_config`,
-`auto_recover`, `auto_recover_timeout`, root `auto_id_prefix`,
+`storage_kms`, `auto_recover`, `auto_recover_timeout`, root `auto_id_prefix`,
 `log_timestamp_format`, `pid_file`, `persistence_file`, and `persistence_location`
 can each be set only once. Setting `per_listener_settings` to `true` in any
 file enables it for the entire configuration. Log declarations accumulate in
 file order after the first occurrence replaces the defaults. Cluster fields
 can be spread across files, but any field other than `peers` can be set only
 once and each peer ID/address must be unique.
+
+### Customer-managed storage encryption
+
+```json
+{
+  "persistence": true,
+  "persistence_location": "/var/lib/mqextended/data",
+  "storage_kms": {
+    "region": "us-east-1",
+    "key_arn": "arn:aws:kms:us-east-1:123456789012:key/01234567-89ab-cdef-0123-456789abcdef",
+    "origin": "https://kms.us-east-1.amazonaws.com",
+    "envelope_file": "/var/lib/mqextended/keys/standalone.json",
+    "credentials": {
+      "access_key_id_env": "MQX_KMS_ACCESS_KEY_ID",
+      "secret_access_key_env": "MQX_KMS_SECRET_ACCESS_KEY",
+      "session_token_env": "MQX_KMS_SESSION_TOKEN"
+    }
+  }
+}
+```
+
+Precreate the storage directory and a separate private envelope directory (mode `0700`, owned by the broker user). Start with empty storage; this is **not** an in-place migration of plaintext data. Grant the outbound principal `kms:GenerateDataKey` and `kms:Decrypt` on the exact symmetric key. An optional absolute `ca_file` pins a private HTTPS trust root. Omit `session_token_env` for credentials without a session token. `--test-config` validates the settings without contacting KMS. A normal start contacts the configured origin; the example real AWS origin is not a test fixture.
+
+To restrict a KMS grant further, require `kms:EncryptionContext:purpose` to equal `mqextended-storage-at-rest-v1` and `kms:EncryptionContext:store` to equal that node's absolute `envelope_file`. Use distinct envelope paths when sharing a KMS principal across stores. Credentials need not be able to create, rotate or delete KMS keys.
+
+On first start the broker durably saves only the KMS-wrapped data key in `envelope_file`. On restart KMS must unwrap it before the service can run. Back up that file with the encrypted storage and restore it to the **same absolute path**: the encryption context includes the path. Do not delete the envelope, change its KMS key ARN or lose permission to decrypt it. Deleting the KMS key can make backups permanently unreadable. Removing `storage_kms` does not decrypt an existing store.
+
+The broker keeps the unwrapped data key in process memory while it is running. Revoking KMS access prevents a subsequent start; it does not erase an already running broker's key. Bind credential/key changes by restarting. Authenticated encryption detects modification, not replacement with an older complete backup. Protect backup versions, envelope files and credentials against rollback independently.
+
+For Raft, configure `storage_kms` on **each** node, set `cluster.state_format` to `2`, set root `auto_recover` to `false`, leave standalone `persistence` disabled, and give each node its own envelope. The encrypted data key stays local: configure peer mTLS independently to protect traffic. Raft indices, votes, node identity, file names and sizes remain visible. Logs, operator configuration, process memory, swap and external service output are outside this storage boundary. This setting does not provision AWS IAM roles or implement the AWS `UpdateEncryptionConfiguration` API.
 
 ## Listeners
 

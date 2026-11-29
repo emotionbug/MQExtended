@@ -88,6 +88,7 @@ python3 -m pip install --require-hashes --only-binary=:all: -r scripts/test-iot-
 python3 scripts/test-iot-sdk.py
 python3 scripts/test-iot-provisioning-sdk.py
 python3 scripts/test-iot-jitr-sdk.py
+python3 scripts/test-storage-kms.py
 ```
 
 The scripts start real brokers with temporary JSON, a local TLS CA and made-up credentials. Boto3 signs `iot`, `iot-data` and `iot-jobs-data` requests. Paho uses issued certificates and acknowledges actual MQTT deliveries. The SDK test reads back writes after a standalone restart and through two surviving members of a three-node cluster. The provisioning test exercises trusted-user and static claims, JSON and CBOR, CSR issuance, token replay rejection and restart. Neither script needs an AWS account.
@@ -95,6 +96,8 @@ The scripts start real brokers with temporary JSON, a local TLS CA and made-up c
 To also read back state with the AWS CLI, set `AWS_CLI` to its absolute executable path before running `test-iot-sdk.py`. CI exercises this path. The child CLI receives temporary credentials and an explicit loopback endpoint, not your shell's AWS profile.
 
 `test-iot-sdk.py` also exercises billing-group membership, resource-scoped grants and restart persistence. The JITR/JITP test distinguishes pending registration from MQTT authorization and checks that a CA-bound template can enroll a new device but cannot claim things outside the provisioning role's allowed prefix. Neither test contacts AWS.
+
+`test-storage-kms.py` uses a loopback HTTPS KMS fixture and checks the broker's outbound SigV4 signatures independently with botocore. It publishes a private MQTT message, checks standalone and Raft storage bytes, restarts to read the retained payload, and verifies that denied or missing keys and a plaintext downgrade cannot overwrite the store.
 
 ## Root process smoke
 

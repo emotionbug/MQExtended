@@ -1581,7 +1581,7 @@ async fn auto_recover_does_not_reimport_stale_state_after_a_crash() {
         1
     );
 
-    let invalid = b"corrupt native snapshot";
+    let invalid = b"MQXPERSIST\0\x01\xc1";
     fs::write(&native, invalid).unwrap();
     let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();
     let address = listen_address();
@@ -1616,7 +1616,7 @@ async fn auto_recover_retries_a_blocked_discard_and_saves_pending_changes() {
     let dir = tempfile::tempdir().unwrap();
     let native = dir.path().join("mosquitto.db.mqx");
     let discarded = dir.path().join("mosquitto.db.mqx.discarded");
-    let invalid = b"corrupt native snapshot";
+    let invalid = b"MQXPERSIST\0\x01\xc1";
     fs::write(&native, invalid).unwrap();
     // A directory blocks the discard even when run as root.
     fs::create_dir(&discarded).unwrap();
@@ -1651,7 +1651,7 @@ async fn auto_recover_does_not_discard_a_valid_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let native = dir.path().join("mosquitto.db.mqx");
     let discarded = dir.path().join("mosquitto.db.mqx.discarded");
-    fs::write(&native, b"corrupt native snapshot").unwrap();
+    fs::write(&native, b"MQXPERSIST\0\x01\xc1").unwrap();
     fs::create_dir(&discarded).unwrap();
     let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();
     let address = listen_address();
@@ -1720,23 +1720,10 @@ async fn auto_recover_rejects_an_invalid_persistence_location() {
 async fn auto_recover_discards_bad_persistence_and_saves_a_fresh_snapshot() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    for (file, data, reason) in [
-        (
-            "mosquitto.db.mqx",
-            &b"garbage-not-a-db"[..],
-            "unrecognised MQExtended persistence header",
-        ),
-        (
-            "mosquitto.db.mqx",
-            &b""[..],
-            "persistence database is empty",
-        ),
-        (
-            "mosquitto.db",
-            &b"\0\xb5\0mosquitto db\0"[..],
-            "failed to fill whole buffer",
-        ),
-        ("mosquitto.db", &b""[..], "persistence database is empty"),
+    for (file, data) in [
+        ("mosquitto.db.mqx", &b"MQXPERSIST\0\x01\xc1"[..]),
+        ("mosquitto.db", &b"\0\xb5\0mosquitto db\0"[..]),
+        ("mosquitto.db", &b""[..]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(file);
@@ -1782,12 +1769,28 @@ async fn auto_recover_discards_bad_persistence_and_saves_a_fresh_snapshot() {
                 .unwrap()
                 .is_some()
         );
-        let log = fs::read_to_string(dir.path().join("broker.log")).unwrap();
-        assert!(
-            log.lines()
-                .any(|line| line.contains(file) && line.contains(reason)),
-            "{log}"
-        );
+    }
+}
+
+#[tokio::test]
+async fn auto_recover_preserves_unidentified_native_images() {
+    for data in [&b"garbage-not-a-db"[..], &b""[..]] {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("mosquitto.db.mqx");
+        let archived = dir.path().join("mosquitto.db.mqx.discarded");
+        fs::write(&native, data).unwrap();
+        fs::write(&archived, b"previous recovery").unwrap();
+        let status = timeout(
+            WAIT,
+            persistence_command(dir.path(), listen_address(), json!({"auto_recover":true}))
+                .status(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!status.success());
+        assert_eq!(fs::read(native).unwrap(), data);
+        assert_eq!(fs::read(archived).unwrap(), b"previous recovery");
     }
 }
 
