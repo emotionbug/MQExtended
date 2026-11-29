@@ -41,8 +41,7 @@ MQExtended takes JSON for its broker configuration; Mosquitto's own binary still
 - **One subject per doc.** If the subject doesn't fit in a sentence, split the doc.
 - **New doc?** Put it in the directory for its readers and add a line to [the documentation index](docs/README.md), or to the [AWS IoT index](docs/aws-iot/README.md) for an AWS IoT page. Link it from the docs that should send readers there.
 - **Page structure.** Use one `#` title, an opening paragraph that states the scope and audience, then `##` sections.
-- **Korean mirror.** `docs/ko/` mirrors `docs/` in Korean with the same relative paths and heading structure, and `README.ko.md` mirrors `README.md`. English is the source. Update the Korean page in the same commit as its English page.
-- **Check before committing.** `python3 scripts/check-docs.py` verifies every link and anchor in both languages and that each Korean page matches its English page in headings, code blocks, tables, lists, inline code and link targets. CI runs it.
+- **Korean translation.** `docs/ko/` and `README.ko.md` translate `docs/` and `README.md` at the same relative paths. English is the source: during development, change only the English pages and leave the Korean ones alone. When cutting a release, list the English pages changed since the previous release (`git diff --name-only <previous-release-tag> -- README.md docs ':!docs/ko'`) and bring their Korean pages up to date, adding, moving or removing pages to match.
 - Code-level facts belong in comments next to the code.
 
 ### Doc voice
