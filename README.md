@@ -57,3 +57,7 @@ cargo test --workspace
 ```
 
 Tests that compare MQExtended with a real Mosquitto need extra setup and are skipped by default. See [Testing](docs/contributing/testing.md#differential-tests).
+
+## License
+
+Original MQExtended code is [MIT licensed](LICENSE). You can use it in commercial products without publishing your changes. When redistributing it, keep the license and [third-party notices](THIRD-PARTY-NOTICES) with your copy.

@@ -21,6 +21,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 repository = "https://github.com/emotionbug/MQExtended"
+license = "MIT"
 publish = false
 
 [workspace.dependencies]

@@ -15,7 +15,7 @@ The broker passed an MQTT publish/subscribe and shutdown test on the CentOS 6.10
 If you want to make the same archive yourself, run these commands **on an x86_64 Debian or Ubuntu build machine** with Rust installed:
 
 ```sh
-sudo apt-get install build-essential musl-tools perl
+sudo apt-get install build-essential musl-tools perl python3
 rustup target add x86_64-unknown-linux-musl
 ./scripts/stage-linux.sh --static mqextended-x86_64-linux-static
 tar -czf mqextended-x86_64-linux-static.tar.gz mqextended-x86_64-linux-static
@@ -23,7 +23,7 @@ tar -czf mqextended-x86_64-linux-static.tar.gz mqextended-x86_64-linux-static
 
 ### Native bundle
 
-For a server with the same architecture, a compatible libc and OpenSSL 3 (`libssl.so.3` and `libcrypto.so.3`), run `./scripts/stage-linux.sh /path/to/new-bundle` on the build machine. On Debian or Ubuntu, install `build-essential`, `pkg-config` and `libssl-dev` there first. Both bundle types contain the binary, a loopback configuration, a systemd unit and checksums.
+For a server with the same architecture, a compatible libc and OpenSSL 3 (`libssl.so.3` and `libcrypto.so.3`), run `./scripts/stage-linux.sh /path/to/new-bundle` on the build machine. On Debian or Ubuntu, install `build-essential`, `pkg-config`, `libssl-dev` and `python3` there first. Both bundle types contain the binary, a loopback configuration, a systemd unit, checksums and license notices. Keep the notices with the binary when you copy it to other devices.
 
 ## Check a staged bundle
 
@@ -61,6 +61,7 @@ Set `bundle` to the path of the bundle and `release` to a name for this release 
     sudo mkdir -m 0755 /opt/mqextended /etc/mqextended
     sudo mkdir -m 0755 /opt/mqextended/releases "/opt/mqextended/releases/$release"
     sudo install -D -m 0755 bin/mqextended "/opt/mqextended/releases/$release/bin/mqextended"
+    sudo install -m 0644 LICENSE THIRD-PARTY-NOTICES RUST-COPYRIGHT.html "/opt/mqextended/releases/$release/"
     sudo install -m 0644 etc/mqextended.json /etc/mqextended/mqextended.json
     sudo install -m 0644 lib/systemd/system/mqextended.service /etc/systemd/system/mqextended.service
     sudo ln -s "releases/$release" /opt/mqextended/current

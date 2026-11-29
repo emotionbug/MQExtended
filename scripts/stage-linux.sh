@@ -41,7 +41,11 @@ if "$static"; then
 fi
 
 target_dir=${CARGO_TARGET_DIR:-target}
-cargo build --locked --release --target "$target" --target-dir "$target_dir" -p mqx-server --bin mqextended
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cargo build --locked --release --target "$target" --target-dir "$target_dir" -p mqx-server --bin mqextended \
+    --message-format=json-render-diagnostics > "$work/artifacts"
+python3 scripts/bundle-notices.py "$target" < "$work/artifacts" > "$work/THIRD-PARTY-NOTICES"
 binary=$target_dir/$target/release/mqextended
 if "$static"; then
     headers=$(LC_ALL=C readelf -lWd -- "$binary")
@@ -53,8 +57,11 @@ fi
 umask 022
 mkdir -- "$bundle"
 install -Dm 0755 -- "$binary" "$bundle/bin/mqextended"
+install -m 0644 -- LICENSE "$work/THIRD-PARTY-NOTICES" "$bundle/"
+install -m 0644 -- "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$bundle/RUST-COPYRIGHT.html"
 install -Dm 0644 -- packaging/linux/mqextended.json "$bundle/etc/mqextended.json"
 install -Dm 0644 -- packaging/linux/mqextended.service "$bundle/lib/systemd/system/mqextended.service"
 cd "$bundle"
-sha256sum bin/mqextended etc/mqextended.json lib/systemd/system/mqextended.service > SHA256SUMS
+sha256sum bin/mqextended etc/mqextended.json lib/systemd/system/mqextended.service \
+    LICENSE THIRD-PARTY-NOTICES RUST-COPYRIGHT.html > SHA256SUMS
 printf 'Staged %s in %s\n' "$target" "$bundle"

@@ -6,3 +6,13 @@
 !crates/*/Cargo.toml
 !crates/*/src/
 !crates/*/src/**
+!LICENSE
+!THIRD-PARTY-NOTICES
+!packaging/
+!packaging/linux/
+!packaging/linux/*
+!packaging/licenses/
+!packaging/licenses/*
+!scripts/
+!scripts/stage-linux.sh
+!scripts/bundle-notices.py

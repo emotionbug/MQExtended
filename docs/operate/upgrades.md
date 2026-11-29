@@ -24,7 +24,8 @@ These steps are for a broker installed as in [Install on Linux](../install/linux
 
    ```sh
    sudo mkdir -m 0755 "/opt/mqextended/releases/$release" &&
-   sudo install -D -m 0755 "$bundle/bin/mqextended" "/opt/mqextended/releases/$release/bin/mqextended"
+   sudo install -D -m 0755 "$bundle/bin/mqextended" "/opt/mqextended/releases/$release/bin/mqextended" &&
+   sudo install -m 0644 "$bundle/LICENSE" "$bundle/THIRD-PARTY-NOTICES" "$bundle/RUST-COPYRIGHT.html" "/opt/mqextended/releases/$release/"
    ```
 
    Keep the installed configuration and unit unless you want other changes.
