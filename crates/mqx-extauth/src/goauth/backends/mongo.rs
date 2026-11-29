@@ -10,6 +10,7 @@ use mongodb::{
     options::{ClientOptions, Credential, Tls, TlsOptions},
 };
 use mqx_auth::external::BoxFuture;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::sql::{expand, option};
 use crate::{
@@ -83,13 +84,18 @@ impl Mongo {
         username: &str,
         action: &str,
     ) -> Result<Option<RawDocumentBuf>, BackendError> {
-        self.users
-            .find_one(doc! { "username": username })
-            .await
-            .map_err(|err| {
-                self.log.debug(format_args!("Mongo {action} error: {err}"));
-                error(err)
-            })
+        timeout(
+            crate::net::BACKEND_TIMEOUT,
+            self.users
+                .find_one(doc! { "username": username })
+                .into_future(),
+        )
+        .await
+        .map_err(error)?
+        .map_err(|err| {
+            self.log.debug(format_args!("Mongo {action} error: {err}"));
+            error(err)
+        })
     }
 
     fn decode<'a>(&self, doc: &'a RawDocument, action: &str) -> Result<User<'a>, BackendError> {
@@ -152,16 +158,26 @@ impl Backend for Mongo {
             }) {
                 return Ok(true);
             }
-            let mut cursor = self
-                .acls
-                .find(doc! { "acc": { "$in": [access, 3] } })
-                .await
-                .map_err(|err| {
-                    self.log.debug(format_args!("Mongo check acl error: {err}"));
-                    error(err)
-                })?;
+            let deadline = Instant::now() + crate::net::BACKEND_TIMEOUT;
+            let mut cursor = timeout_at(
+                deadline,
+                self.acls
+                    .find(doc! { "acc": { "$in": [access, 3] } })
+                    .into_future(),
+            )
+            .await
+            .map_err(error)?
+            .map_err(|err| {
+                self.log.debug(format_args!("Mongo check acl error: {err}"));
+                error(err)
+            })?;
             // Go ignores cur.Err after Next stops and logs/skips bad documents.
-            while matches!(cursor.advance().await, Ok(true)) {
+            while matches!(
+                timeout_at(deadline, cursor.advance())
+                    .await
+                    .map_err(error)?,
+                Ok(true)
+            ) {
                 match Acl::decode(cursor.current()) {
                     Ok(acl) if topics::matches(&expand(&acl.topic, client_id, username), topic) => {
                         return Ok(true);
@@ -177,7 +193,9 @@ impl Backend for Mongo {
     }
 
     fn halt(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async { self.client.clone().shutdown().await })
+        Box::pin(async {
+            self.client.clone().shutdown().immediate(true).await;
+        })
     }
 }
 

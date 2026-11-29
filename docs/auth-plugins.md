@@ -43,6 +43,7 @@ In each of these cases the outcome depends on callback order across plugin kinds
 ## What both plugins share
 
 - SUBSCRIBE is checked with access 4, delivery with 1 (read), PUBLISH and a will with 2 (write). UNSUBSCRIBE never reaches the plugin.
+- The broker gives each external authentication or authorization callback at most 60 seconds. A timeout is a back-end error, not a cached denial. Network back-ends also apply their own operation deadlines.
 - When a back-end fails (an HTTP 5xx or a lost database connection, for example):
   - CONNECT: the connection closes without a CONNACK.
   - PUBLISH: the connection closes without an acknowledgement.
@@ -51,9 +52,13 @@ In each of these cases the outcome depends on callback order across plugin kinds
   - Delivery or will: the message is dropped.
 - Back-end calls don't block the broker. In Mosquitto every client waits while the plugin waits for its back-end. Here only the message being checked waits, so a delivery can arrive after the publisher's acknowledgement. Each subscriber still receives messages in order.
 - A retained message the serving node couldn't foresee when the SUBSCRIBE arrived is checked after the SUBACK. A back-end error then drops only that message.
-- The HTTP API asks the plugin directly from the node that serves the request, without the shared ACL cache.
+- The HTTP API asks the plugin directly from the node that serves the request, without the shared ACL cache. The [HTTP request deadline](monitoring.md#http-api) applies.
 - A standalone broker with `persistence true` doesn't save deliveries that are waiting for a verdict, or cached verdicts.
 - The C plugin's memory errors and the Go plugin's panics are not reproduced. Input that would overflow or crash the original gets a defined result instead.
+
+Each plugin's in-process authentication cache holds at most 65,536 entries. Entries expire by elapsed time, so a wall-clock step does not extend them. The broker's separate ACL verdict cache uses broker timestamps, not these local timers or entry limits.
+
+After an LDAP transport failure the back-end opens a new service connection and binds it again. PostgreSQL and MySQL reconnect for later checks after a connection failure. PostgreSQL in either plugin and MySQL in `auth-plug` reread configured TLS files when they reconnect. Restart to load replacement TLS material for go-auth's MySQL pool.
 
 ### SQL query plans
 
@@ -107,13 +112,13 @@ The port keeps what clients observe through Mosquitto's wrapper, including the q
 - **Anonymous clients are refused.** A CONNECT without a username or without a password is refused even with `allow_anonymous true`. The plugin's C shim rejects it before any back-end is asked, and prints `error: received null username or password for unpwd check` on standard output.
 - **ACL checks use the real client id and username**, including the recheck of a retained message's publisher under `check_retain_source true`.
 - **`files` rules:** deny rules win over grants, and `readwrite` also grants SUBSCRIBE, `#` included. Without an ACL file, `files` grants everything only when it is the only configured back-end.
-- **SIGHUP reloads the `files` back-end** the way go-auth's own signal handler does: new users and rules are added, but deleted ones stay in force until a restart. MQExtended also reloads its own configuration. Under Mosquitto only one of the two happens, depending on which signal handler was installed last at startup. Restart to revoke a user or rule from those files.
+- **SIGHUP replaces the whole file snapshot** for the `files` back-end and JWT files mode. Deleted users and rules disappear after a successful read. If a read fails partway through or the loader rejects the files, the previous snapshot stays in force. Reloading does not invalidate verdicts before their cache deadlines.
 
 ### Caches
 
 - Without `cache true`, every check asks the back-ends.
-- With the memory cache, authentication results stay in the plugin on each node. ACL verdicts go into the broker's verdict cache for `acl_cache_seconds` ± `acl_jitter_seconds`, shared by all nodes of a cluster. `cache_refresh` does not extend ACL entries.
-- With `cache_type redis`, both caches stay in the plugin and use go-auth's keys, refresh and `cache_reset` (which flushes the configured database). Those keys contain the username, password, topic and client id in recoverable form, as in go-auth. Protect the cache database accordingly.
+- With the memory cache, authentication results stay in the plugin on each node. ACL verdicts go into the broker's verdict cache for `acl_cache_seconds` ± `acl_jitter_seconds`, shared by all nodes of a cluster. `cache_refresh` does not extend those ACL entries. A negative `auth_cache_seconds` or `acl_cache_seconds` prevents storing new verdicts of that kind.
+- With `cache_type redis`, both caches stay in the plugin and use go-auth's keys, refresh and `cache_reset` (which flushes the configured database). A zero Redis lifetime uses 60 seconds. A negative lifetime prevents new writes but does not skip lookups of existing keys. If Redis is unavailable at startup, the broker checks the back-ends without caching until Redis answers a lookup. The keys contain the username, password, topic and client id in recoverable form, as in go-auth. Protect the cache database accordingly.
 
 ### Differences from the Go plugin
 
@@ -122,8 +127,8 @@ The port keeps what clients observe through Mosquitto's wrapper, including the q
 - LDAP rejects passwords that are not UTF-8.
 - When `prefixes` maps two back-ends to the same prefix, the first configured mapping wins. In go-auth the result depends on Go's map order.
 - Some Argon2id parameter sizes that Go accepts are rejected, and oversized work parameters are bounded.
-- HTTP back-ends don't use proxy environment variables.
-- A Redis command follows one cluster redirection, and connection reuse and retry timing differ from go-redis.
+- HTTP and remote JWT back-ends don't use proxy environment variables. A nonpositive `http_timeout` or `jwt_http_timeout` uses 60 seconds. Idle pooled connections expire after 90 seconds.
+- A Redis command follows one cluster redirection. When a cluster connection fails, the client refreshes the topology and retries if it finds a different owner for that slot.
 - Error messages in the log come from different drivers.
 
 ## KMS-signed CONNECT

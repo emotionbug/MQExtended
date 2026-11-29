@@ -148,10 +148,11 @@ pub(crate) async fn load(
         chain.push(backends::create(name, &options).await.map_err(fatal)?);
     }
     let redact_username = chain.iter().any(|backend| backend.name() == "jwt");
+    let auth_cache = AuthCache::new(settings.auth.seconds > 0);
     Ok(Arc::new(AuthPlug {
         settings,
         backends: chain,
-        auth_cache: AuthCache::default(),
+        auth_cache,
         deny_special_chars,
         redact_username,
     }))
@@ -186,9 +187,7 @@ impl ExternalSecurity for AuthPlug {
             log(format_args!("mosquitto_auth_unpwd_check({log_user})"));
             let key = (self.settings.auth.seconds > 0)
                 .then(|| cache::key([username.as_bytes(), b":", password]));
-            if let Some(verdict) =
-                key.and_then(|key| self.auth_cache.query(key, log_user, cache::now()))
-            {
+            if let Some(verdict) = key.and_then(|key| self.auth_cache.query(key, log_user)) {
                 let granted = i32::from(verdict == Verdict::Allow);
                 log(format_args!("getuser({log_user}) CACHEDAUTH: {granted}"));
                 return verdict;
@@ -245,13 +244,8 @@ impl ExternalSecurity for AuthPlug {
             if let Some(key) = key {
                 let lifetime = self.settings.auth.duration();
                 if !lifetime.is_zero() {
-                    self.auth_cache.insert(
-                        key,
-                        log_user,
-                        verdict,
-                        cache::now(),
-                        lifetime.as_secs(),
-                    );
+                    self.auth_cache
+                        .insert(key, log_user, verdict, lifetime.as_secs());
                 }
             }
             verdict
@@ -285,7 +279,7 @@ impl ExternalSecurity for AuthPlug {
         access: AclAccess,
     ) -> BoxFuture<'a, Authorization> {
         Box::pin(async move {
-            let started = cache::wall_time();
+            let started = self.auth_cache.elapsed();
             let username = identity
                 .username
                 .as_deref()

@@ -12,15 +12,48 @@ use tokio::sync::Mutex;
 use crate::{
     authplug::{atoi, log},
     backend::{Backend, BackendResult, GetUser, LoadError, Options},
+    net::BACKEND_TIMEOUT,
 };
 
 struct Mysql {
     opts: Opts,
+    tls_options: Option<Options>,
     connection: Mutex<Option<Conn>>,
     reconnect: bool,
     user_query: String,
     super_query: Option<String>,
     acl_query: Option<String>,
+}
+
+// mysql_async's default drop can leave a cancelled query draining forever.
+// Mark the connection closed even when the broker cancels the caller's future.
+pub(crate) struct QueryConnection(Option<Conn>);
+
+impl QueryConnection {
+    pub(crate) fn new(conn: Conn) -> Self {
+        Self(Some(conn))
+    }
+
+    pub(crate) fn get(&mut self) -> &mut Conn {
+        self.0.as_mut().expect("connection is leased")
+    }
+
+    pub(crate) fn release(mut self) -> Conn {
+        self.0.take().expect("connection is leased")
+    }
+}
+
+impl Drop for QueryConnection {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            tokio::spawn(async move {
+                // disconnect() sets the closed flag before any I/O, so
+                // cancelling it drops the socket instead of recycling it.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), conn.disconnect())
+                    .await;
+            });
+        }
+    }
 }
 
 fn bool_option(options: &Options, name: &str, default: bool) -> bool {
@@ -146,30 +179,38 @@ pub(crate) async fn create(options: &Options) -> Result<Box<dyn Backend>, LoadEr
             env::var("MYSQL_UNIX_PORT").unwrap_or_else(|_| "/run/mysqld/mysqld.sock".to_owned());
         builder = builder.socket(Some(socket));
     }
-    if bool_option(options, "ssl_enabled", false) {
-        let options = options.clone();
-        let ssl = tokio::task::spawn_blocking(move || mysql_tls(&options))
-            .await
-            .map_err(|_| LoadError::new("mysql init returns NULL"))??;
-        builder = builder.ssl_opts(ssl);
-    }
-    let opts: Opts = builder.into();
+    let tls_options = bool_option(options, "ssl_enabled", false).then(|| options.clone());
+    let opts: Opts = builder.clone().into();
+    let initial: Opts = if let Some(options) = &tls_options {
+        let ssl = load_tls(options).await?;
+        builder.ssl_opts(ssl).into()
+    } else {
+        opts.clone()
+    };
     let auto_connect = bool_option(options, "mysql_auto_connect", true);
     let opt_reconnect = bool_option(options, "mysql_opt_reconnect", true);
     let reconnect = auto_connect || opt_reconnect;
-    let connection = match Conn::new(opts.clone()).await {
-        Ok(conn) => Some(conn),
-        Err(_) if reconnect => None,
-        Err(_) => return Err(LoadError::new("mysql init returns NULL")),
+    let connection = match tokio::time::timeout(BACKEND_TIMEOUT, Conn::new(initial)).await {
+        Ok(Ok(conn)) => Some(conn),
+        _ if reconnect => None,
+        _ => return Err(LoadError::new("mysql init returns NULL")),
     };
     Ok(Box::new(Mysql {
         opts,
+        tls_options,
         connection: Mutex::new(connection),
         reconnect,
         user_query,
         super_query: options.get("superquery").map(str::to_owned),
         acl_query: options.get("aclquery").map(str::to_owned),
     }))
+}
+
+async fn load_tls(options: &Options) -> Result<SslOpts, LoadError> {
+    let options = options.clone();
+    tokio::task::spawn_blocking(move || mysql_tls(&options))
+        .await
+        .map_err(|_| LoadError::new("mysql init returns NULL"))?
 }
 
 // be-mysql.c: escape uses mysql_real_escape_string. MariaDB library doubles
@@ -353,6 +394,22 @@ enum QueryError {
 }
 
 impl Mysql {
+    async fn reconnect(&self) -> Option<Conn> {
+        // be-mysql.c: auto_connect reopens a connection using the TLS file
+        // paths from mysql_ssl_set, not the old connection's certificate.
+        let opts = if let Some(options) = &self.tls_options {
+            OptsBuilder::from_opts(self.opts.clone())
+                .ssl_opts(load_tls(options).await.ok()?)
+                .into()
+        } else {
+            self.opts.clone()
+        };
+        tokio::time::timeout(BACKEND_TIMEOUT, Conn::new(opts))
+            .await
+            .ok()?
+            .ok()
+    }
+
     async fn query(
         &self,
         sql: &str,
@@ -363,27 +420,42 @@ impl Mysql {
         // be-mysql.c: mysql_ping reconnects before the query. A failed ping
         // with no successful reconnect is an ERROR, including for getuser.
         let mut guard = self.connection.lock().await;
-        let mut connection = guard.take();
+        let mut connection = guard.take().map(QueryConnection::new);
         let alive = match &mut connection {
-            Some(conn) => !conn.is_disconnected() && conn.ping().await.is_ok(),
+            Some(conn) => {
+                !conn.get().is_disconnected()
+                    && tokio::time::timeout(BACKEND_TIMEOUT, conn.get().ping())
+                        .await
+                        .is_ok_and(|result| result.is_ok())
+            }
             None => false,
         };
         if !alive {
+            drop(connection.take());
             if !self.reconnect {
                 return Err(QueryError::Connection);
             }
-            connection = Conn::new(self.opts.clone()).await.ok();
+            connection = self.reconnect().await.map(QueryConnection::new);
         }
         let mut conn = connection.ok_or(QueryError::Connection)?;
         let no_backslash = conn
+            .get()
             .last_ok_packet()
             .is_some_and(|packet| packet.status_flags().bits() & 0x0200 != 0);
         let username = escape(super::c_str(username), no_backslash);
         let result = match substitute(sql, &username, second) {
-            Some(query) => query_rows(&mut conn, query, &mut visit).await,
+            Some(query) => match tokio::time::timeout(
+                BACKEND_TIMEOUT,
+                query_rows(conn.get(), query, &mut visit),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => return Err(QueryError::Connection),
+            },
             None => Err(QueryError::Format),
         };
-        *guard = Some(conn);
+        *guard = Some(conn.release());
         result
     }
 }
@@ -541,5 +613,35 @@ mod tests {
         );
         assert!(substitute("SELECT %s, %d", "alice", None).is_none());
         assert!(substitute("SELECT %n", "alice", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn silent_mysql_server_cannot_block_auto_connect_initialization() {
+        use tokio::{
+            net::TcpListener,
+            time::{advance, pause, timeout},
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let options = Options::new(vec![
+            ("host".into(), "127.0.0.1".into()),
+            (
+                "port".into(),
+                listener.local_addr().unwrap().port().to_string(),
+            ),
+            ("userquery".into(), "SELECT '%s'".into()),
+        ]);
+        let check = timeout(
+            BACKEND_TIMEOUT + std::time::Duration::from_secs(1),
+            create(&options),
+        );
+        let stalled = async {
+            let (peer, _) = listener.accept().await.unwrap();
+            pause();
+            advance(BACKEND_TIMEOUT).await;
+            peer
+        };
+        let (result, _peer) = tokio::join!(check, stalled);
+        assert_eq!(result.unwrap().unwrap().name(), "mysql");
     }
 }

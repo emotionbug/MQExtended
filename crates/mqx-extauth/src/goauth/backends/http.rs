@@ -22,7 +22,7 @@ use hyper_util::{
         Client as HyperClient,
         connect::{Connected, Connection, HttpConnector},
     },
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use mqx_auth::external::BoxFuture;
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
@@ -33,6 +33,7 @@ use tower_service::Service;
 
 use crate::backend::LoadError;
 use crate::goauth::backend::{Backend, BackendError, Init, Log};
+use crate::net::BACKEND_TIMEOUT;
 
 pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError> {
     init.log.set_level(init.log.level()); // http.go: NewHTTP
@@ -230,11 +231,13 @@ impl Endpoint {
         let verify = option("verify_peer") == Some("true");
         let connector = Connector::new(verify).map_err(|err| LoadError::new(err.to_string()))?;
         let mut client = HyperClient::builder(TokioExecutor::new());
-        client.http1_title_case_headers(true);
-        if !verify {
-            // A Go Transport literal has zero IdleConnTimeout (DefaultTransport uses 90s).
-            client.pool_idle_timeout(None);
-        }
+        // Install a timer even for the literal Transport variant. Without
+        // it, idle sockets to an old URL/DNS target can live until shutdown.
+        client
+            .http1_title_case_headers(true)
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(2);
         Ok(Self {
             mode,
             host: host.into(),
@@ -303,16 +306,17 @@ impl Endpoint {
         };
         let url = parse_uri(&url)?;
         let request = self.exchange(url, method, body, user_agent, content_type, token);
-        // Go's Client.Timeout bounds redirects and the complete body read. A
-        // non-positive time.Duration disables it.
-        let timeout = self.timeout.wrapping_mul(1_000_000_000);
-        let result = if timeout > 0 {
-            tokio::time::timeout(Duration::from_nanos(timeout as u64), request)
-                .await
-                .unwrap_or_else(|_| Err(BackendError::new("Client.Timeout exceeded")))
+        // http.go: httpRequest; bound redirects and the complete body read.
+        // A non-positive Go timeout is unlimited; cap that case locally.
+        let nanos = self.timeout.saturating_mul(1_000_000_000);
+        let budget = if nanos > 0 {
+            Duration::from_nanos(nanos as u64)
         } else {
-            request.await
+            BACKEND_TIMEOUT
         };
+        let result = tokio::time::timeout(budget, request)
+            .await
+            .unwrap_or_else(|_| Err(BackendError::new("Client.Timeout exceeded")));
         let (status, body) = result.inspect_err(|err| {
             let prefix = if self.mode == Mode::Http {
                 "http request error"

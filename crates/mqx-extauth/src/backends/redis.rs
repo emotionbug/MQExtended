@@ -87,8 +87,11 @@ impl Redis {
         acl: Option<(&str, i32)>,
     ) -> Result<Option<Vec<u8>>, BackendResult> {
         let mut socket = self.connection.lock().await;
-        if let Some(mut connected) = socket.take()
-            && let Some(query) = sprintf(template, args)
+        let mut connected = match socket.take() {
+            Some(conn) => conn,
+            None => self.connect().await.ok_or(BackendResult::Error)?,
+        };
+        if let Some(query) = sprintf(template, args)
             && let Some(command) = hiredis(&query, acl)
             && let Ok(reply) = connected.command(&command).await
         {

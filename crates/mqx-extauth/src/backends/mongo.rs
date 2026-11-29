@@ -140,9 +140,14 @@ async fn lookup(
 ) -> Option<RawDocumentBuf> {
     let mut query = Document::new();
     query.insert(key, value);
-    match collection.find_one(query).await {
-        Ok(document) => document,
-        Err(_) => {
+    match tokio::time::timeout(
+        crate::net::BACKEND_TIMEOUT,
+        collection.find_one(query).into_future(),
+    )
+    .await
+    {
+        Ok(Ok(document)) => document,
+        _ => {
             // be-mongo.c: be_mongo_getuser, be_mongo_superuser and
             // be_mongo_aclcheck log cursor failures, then defer.
             eprintln!("[mongo] Cursor Failure");

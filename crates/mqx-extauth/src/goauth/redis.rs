@@ -1,7 +1,7 @@
 //! Redis transports shared by the go-auth backend and its caches.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     ops::RangeInclusive,
     sync::{Arc, Mutex},
@@ -16,6 +16,7 @@ const SLOTS: u16 = 16384;
 // go-redis v8 options.go: Options.init.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_IDLE_CONNECTIONS: usize = 64;
 
 pub(crate) struct Client {
     password: String,
@@ -40,6 +41,20 @@ type SlotRange = (RangeInclusive<u16>, Arc<str>);
 struct Routes {
     ranges: Vec<SlotRange>,
     moved: HashMap<u16, Arc<str>>,
+}
+
+impl Routes {
+    fn address(&self, slot: Option<u16>) -> Option<&Arc<str>> {
+        slot.and_then(|slot| {
+            self.moved.get(&slot).or_else(|| {
+                self.ranges
+                    .iter()
+                    .find(|(range, _)| range.contains(&slot))
+                    .map(|(_, addr)| addr)
+            })
+        })
+        .or_else(|| self.ranges.first().map(|(_, addr)| addr))
+    }
 }
 
 impl Client {
@@ -98,23 +113,32 @@ impl Client {
         let slot = key.map(hash_slot);
         // A successful PING populated slots; if a slot was not in the
         // advertised ranges, try the first reachable seed or primary.
-        let address = {
-            let routes = routes.lock().unwrap_or_else(|err| err.into_inner());
-            slot.and_then(|slot| {
-                routes.moved.get(&slot).or_else(|| {
-                    routes
-                        .ranges
-                        .iter()
-                        .find(|(range, _)| range.contains(&slot))
-                        .map(|(_, addr)| addr)
-                })
-            })
-            .or_else(|| routes.ranges.first().map(|(_, addr)| addr))
-            .or_else(|| seeds.first())
-            .cloned()
-        }
-        .ok_or_else(|| BackendError::new("redis: no cluster nodes"))?;
-        let reply = self.send(&address, parts, false).await?;
+        let select = || {
+            routes
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .address(slot)
+                .or_else(|| seeds.first())
+                .cloned()
+                .ok_or_else(|| BackendError::new("redis: no cluster nodes"))
+        };
+        let mut address = select()?;
+        let reply = match self.send(&address, parts, false).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                // A failed primary cannot send MOVED. Reload from another node
+                // and retry only if it found a different owner for this slot.
+                if self.refresh_routes(seeds, routes).await.is_err() {
+                    return Err(error);
+                }
+                let updated = select()?;
+                if updated == address {
+                    return Err(error);
+                }
+                address = updated;
+                self.send(&address, parts, false).await?
+            }
+        };
         let Value::Error(error) = &reply else {
             return Ok(reply);
         };
@@ -139,8 +163,25 @@ impl Client {
         seeds: &[Arc<str>],
         routes: &Mutex<Routes>,
     ) -> Result<(), BackendError> {
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut push = |address: &Arc<str>| {
+            if seen.insert(address.clone()) {
+                candidates.push(address.clone());
+            }
+        };
+        seeds.iter().for_each(&mut push);
+        {
+            let known = routes.lock().unwrap_or_else(|err| err.into_inner());
+            known
+                .ranges
+                .iter()
+                .map(|(_, addr)| addr)
+                .for_each(&mut push);
+            known.moved.values().for_each(push);
+        }
         let mut last = BackendError::new("redis: no cluster nodes");
-        for address in seeds {
+        for address in &candidates {
             match self
                 .send(address, &[b"cluster", b"slots"], false)
                 .await
@@ -196,10 +237,16 @@ impl Client {
             }
             Err(err) => return Err(redis_error(err)),
         };
-        self.idle
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(address.clone(), connection);
+        let mut idle = self.idle.lock().unwrap_or_else(|err| err.into_inner());
+        // Redis can advertise different node addresses across every failover;
+        // retain a bounded working set, not a socket for each old address.
+        if idle.len() == MAX_IDLE_CONNECTIONS
+            && !idle.contains_key(address)
+            && let Some(old) = idle.keys().next().cloned()
+        {
+            idle.remove(&old);
+        }
+        idle.insert(address.clone(), connection);
         Ok(value)
     }
 
@@ -277,7 +324,11 @@ fn redirect(message: &str, origin: &str) -> Option<(u16, bool, Arc<str>)> {
         "ASK" => true,
         _ => return None,
     };
-    let slot = words.next()?.parse().ok()?;
+    let slot = words
+        .next()?
+        .parse::<u16>()
+        .ok()
+        .filter(|&slot| slot < SLOTS)?;
     let target = words.next()?;
     Some((
         slot,
@@ -438,5 +489,84 @@ mod tests {
         }
         seed_task.await.unwrap();
         target_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cluster_recovers_when_dead_primary_cannot_redirect() {
+        let seed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let old = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let new = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let seed_addr = seed.local_addr().unwrap();
+        let topology =
+            |port| format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n");
+        let before = topology(old.local_addr().unwrap().port());
+        let after = topology(new.local_addr().unwrap().port());
+        drop(old);
+        let seeds = tokio::spawn(async move {
+            let (mut socket, _) = seed.accept().await.unwrap();
+            let command = b"*2\r\n$7\r\ncluster\r\n$5\r\nslots\r\n";
+            for reply in [before, after] {
+                let mut bytes = [0; 28];
+                socket
+                    .read_exact(&mut bytes[..command.len()])
+                    .await
+                    .unwrap();
+                assert_eq!(&bytes[..command.len()], command);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let primary = tokio::spawn(async move {
+            let (mut socket, _) = new.accept().await.unwrap();
+            let mut bytes = [0; 20];
+            let command = b"*2\r\n$3\r\nget\r\n$1\r\nk\r\n";
+            socket
+                .read_exact(&mut bytes[..command.len()])
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..command.len()], command);
+            socket.write_all(b"$2\r\nok\r\n").await.unwrap();
+        });
+        let client = Client::cluster(vec![seed_addr.to_string()], String::new());
+        let Mode::Cluster {
+            seeds: addresses,
+            routes,
+        } = &client.mode
+        else {
+            unreachable!()
+        };
+        client.refresh_routes(addresses, routes).await.unwrap();
+        let result = client.command(&[b"get", b"k"], Some(b"k")).await;
+        assert_eq!(result.unwrap(), Value::Bulk(b"ok".to_vec()));
+        seeds.await.unwrap();
+        primary.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn obsolete_redis_nodes_do_not_keep_all_their_sockets_open() {
+        let client = Client::cluster(Vec::new(), String::new());
+        let mut peers = Vec::new();
+        for _ in 0..=MAX_IDLE_CONNECTIONS {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let address = Arc::<str>::from(listener.local_addr().unwrap().to_string());
+            let reply = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 14];
+                socket.read_exact(&mut bytes).await.unwrap();
+                socket.write_all(b"+PONG\r\n").await.unwrap();
+                socket
+            };
+            let (pong, peer) = tokio::join!(client.send(&address, &[b"ping"], false), reply);
+            assert_eq!(pong.unwrap(), Value::Simple(b"PONG".to_vec()));
+            peers.push((address, peer));
+        }
+        let (_, mut closed) = {
+            let idle = client.idle.lock().unwrap();
+            assert_eq!(idle.len(), MAX_IDLE_CONNECTIONS);
+            peers
+                .into_iter()
+                .find(|(address, _)| !idle.contains_key(address))
+                .unwrap()
+        };
+        assert_eq!(closed.read(&mut [0]).await.unwrap(), 0);
     }
 }

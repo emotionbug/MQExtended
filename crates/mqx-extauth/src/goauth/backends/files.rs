@@ -160,8 +160,7 @@ impl Checker {
         if acl.is_empty() {
             log.info(format_args!("[StaticFiles] acls won't be checked"));
         }
-        let mut state = State::default();
-        state.read(&passwords, &acl, &log)?;
+        let state = State::load(&passwords, &acl, &log)?;
         let acl_enabled = !acl.is_empty();
         let state = Arc::new(RwLock::new(state));
         #[cfg(unix)]
@@ -209,16 +208,28 @@ impl Checker {
                 let args = args.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let (passwords, acl, log) = &*args;
-                    // loadStaticFiles mutates existing state: removed users
-                    // and rules persist, including changes before a parse error.
-                    state
-                        .write()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .read(passwords, acl, log)
+                    if let Err(err) = Self::reload(&state, passwords, acl, log) {
+                        log.error(format_args!("[StaticFiles] reload failed: {err}"));
+                    }
                 })
                 .await;
             }
         })))
+    }
+
+    #[cfg(unix)]
+    fn reload(
+        state: &RwLock<State>,
+        passwords: &str,
+        acl: &str,
+        log: &Log,
+    ) -> Result<(), LoadError> {
+        // backends/files/files.go: loadStaticFiles appends to the old rules.
+        // Replace the whole snapshot so successful reloads also revoke removed
+        // grants, and do not publish a partly parsed snapshot on failure.
+        let next = State::load(passwords, acl, log)?;
+        *state.write().unwrap_or_else(|err| err.into_inner()) = next;
+        Ok(())
     }
 
     // backends/files/files.go: CheckAcl. A deny on either list overrides
@@ -290,20 +301,21 @@ fn substitute<'a>(pattern: Cow<'a, str>, token: &str, value: &str) -> Cow<'a, st
 }
 
 impl State {
-    fn read(&mut self, passwords: &str, acl: &str, log: &Log) -> Result<(), LoadError> {
+    fn load(passwords: &str, acl: &str, log: &Log) -> Result<Self, LoadError> {
+        let mut state = Self::default();
         if !passwords.is_empty() {
-            let count = self
+            let count = state
                 .read_passwords(passwords, log)
                 .map_err(|err| LoadError::new(format!("read passwords: {err}")))?;
             log.debug(format_args!("got {count} users from passwords file"));
         }
         if !acl.is_empty() {
-            let count = self
+            let count = state
                 .read_acl(acl, !passwords.is_empty(), log)
                 .map_err(|err| LoadError::new(format!("read acls: {err}")))?;
             log.debug(format_args!("got {count} lines from acl file"));
         }
-        Ok(())
+        Ok(state)
     }
 
     // backends/files/files.go: readPasswords, checkCommentOrEmpty.
@@ -316,7 +328,9 @@ impl State {
         let mut count = 0;
         let mut index = 0;
         let mut line = Vec::new();
-        while scan_line(&mut scanner, &mut line) {
+        while scan_line(&mut scanner, &mut line)
+            .map_err(|err| LoadError::new(format!("read passwords file {path}: {err}")))?
+        {
             index += 1;
             if comment_or_empty(&line) {
                 continue;
@@ -360,7 +374,9 @@ impl State {
         let mut index = 0;
         let mut current = CurrentUser::None;
         let mut line = Vec::new();
-        while scan_line(&mut scanner, &mut line) {
+        while scan_line(&mut scanner, &mut line)
+            .map_err(|err| LoadError::new(format!("read acl file {path}: {err}")))?
+        {
             index += 1;
             if comment_or_empty(&line) {
                 continue;
@@ -447,16 +463,21 @@ fn comment_or_empty(line: &[u8]) -> bool {
     line.first() == Some(&b'#') || line.iter().all(|&byte| byte == b' ')
 }
 
-// The reference's bufio.Scanner stops at a 64 KiB token or an I/O error;
-// the caller ignores scanner.Err() and keeps the previous lines.
-fn scan_line(scanner: &mut BufReader<File>, line: &mut Vec<u8>) -> bool {
+// backends/files/files.go: readPasswords/readAcls use bufio.Scanner's
+// 64 KiB limit. Reject incomplete scans instead of publishing a partial file.
+fn scan_line(scanner: &mut BufReader<File>, line: &mut Vec<u8>) -> io::Result<bool> {
     use io::Read as _;
+    const MAX_LINE: usize = 64 * 1024;
     line.clear();
-    let Ok(read) = scanner.take(64 * 1024).read_until(b'\n', line) else {
-        return false;
-    };
-    if read == 0 || (read == 64 * 1024 && !line.ends_with(b"\n")) {
-        return false;
+    let read = scanner.take(MAX_LINE as u64).read_until(b'\n', line)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    if read == MAX_LINE && !line.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "static-file line too long",
+        ));
     }
     if line.ends_with(b"\n") {
         line.pop();
@@ -464,7 +485,7 @@ fn scan_line(scanner: &mut BufReader<File>, line: &mut Vec<u8>) -> bool {
     if line.ends_with(b"\r") {
         line.pop();
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -624,27 +645,37 @@ pattern read test/%c
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn reload_accumulates_old_users_and_rules() {
+    fn reload_replaces_removed_grants_and_preserves_last_good_snapshot() {
         let dir = tempdir();
-        let pw = fixture(&dir, "p", "test1:first\n");
-        let acl = fixture(&dir, "acl", "user test1\ntopic read test/#\n");
-        let mut state = State::default();
-        state.read(&pw, &acl, &log()).unwrap();
-        std::fs::write(&pw, "test2:second\n").unwrap();
-        std::fs::write(
-            &acl,
-            "user test1\ntopic deny test/denied\nuser test2\ntopic write test/#\n",
-        )
-        .unwrap();
-        state.read(&pw, &acl, &log()).unwrap();
-        assert_eq!(
-            state.users["test1"].password.as_deref(),
-            Some(b"first".as_slice())
+        let pw = fixture(&dir, "p", "test1:first\ntest2:second\n");
+        let acl = fixture(
+            &dir,
+            "acl",
+            "pattern read common/#\nuser test1\ntopic read test/#\nuser test2\ntopic read old/#\n",
         );
-        assert_eq!(state.users["test1"].rules.len(), 2);
-        assert_eq!(state.users["test1"].rules[0].access, READ);
-        assert_eq!(state.users["test1"].rules[1].access, DENY);
-        assert_eq!(state.users["test2"].rules[0].access, WRITE);
+        let checker = Checker::load(pw.clone(), acl.clone(), false, log()).unwrap();
+        assert!(checker.check_acl("test1", "test/foo", "cid", READ));
+        assert!(checker.check_acl("test2", "old/foo", "cid", READ));
+        assert!(checker.check_acl("test2", "common/foo", "cid", READ));
+
+        std::fs::write(&pw, "test2:second\n").unwrap();
+        std::fs::write(&acl, "user test2\ntopic write test/#\n").unwrap();
+        for _ in 0..2 {
+            Checker::reload(&checker.state, &pw, &acl, &checker.log).unwrap();
+        }
+        assert!(!checker.state.read().unwrap().users.contains_key("test1"));
+        assert!(!checker.check_acl("test1", "test/foo", "cid", READ));
+        assert!(!checker.check_acl("test2", "old/foo", "cid", READ));
+        assert!(!checker.check_acl("test2", "common/foo", "cid", READ));
+        assert!(checker.check_acl("test2", "test/foo", "cid", WRITE));
+
+        std::fs::write(&acl, "user test2\ntopic deny test/#\ninvalid\n").unwrap();
+        assert!(Checker::reload(&checker.state, &pw, &acl, &checker.log).is_err());
+        assert!(checker.check_acl("test2", "test/foo", "cid", WRITE));
+        std::fs::write(&acl, "#".repeat(64 * 1024)).unwrap();
+        assert!(Checker::reload(&checker.state, &pw, &acl, &checker.log).is_err());
+        assert!(checker.check_acl("test2", "test/foo", "cid", WRITE));
     }
 }

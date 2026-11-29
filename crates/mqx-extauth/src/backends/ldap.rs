@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 
-use ldap3::{Ldap, LdapConnAsync, Scope};
+use ldap3::Scope;
 use mqx_auth::external::BoxFuture;
 use percent_encoding::percent_decode_str;
-use tokio::sync::Mutex;
 use url::Url;
 
 use crate::backend::{Backend, BackendResult, GetUser, LoadError, Options};
+use crate::net::ldap::{Connection, Service};
 
 struct SearchUrl {
     connection: Url,
@@ -111,17 +111,8 @@ impl SearchUrl {
 
 struct Directory {
     url: SearchUrl,
-    service: Mutex<Ldap>,
+    service: Service,
     deny: bool,
-}
-
-async fn connect(url: &Url) -> ldap3::result::Result<Ldap> {
-    let (conn, ldap) = LdapConnAsync::from_url(url).await?;
-    tokio::spawn(async move {
-        // Driver failures are reported to the pending bind/search operation.
-        let _ = conn.drive().await;
-    });
-    Ok(ldap)
 }
 
 pub(crate) async fn create(options: &Options) -> Result<Box<dyn Backend>, LoadError> {
@@ -129,23 +120,18 @@ pub(crate) async fn create(options: &Options) -> Result<Box<dyn Backend>, LoadEr
         .get("ldap_uri")
         .ok_or_else(|| LoadError::new("Mandatory option 'ldap_uri' is missing"))?;
     let url = SearchUrl::parse(uri)?;
-    let mut service = connect(&url.connection)
+    let binddn = options.get("binddn").unwrap_or_default();
+    let bindpw = options.get("bindpw").unwrap_or_default();
+    let mut connection = Connection::open(&url.connection)
         .await
         .map_err(|_| LoadError::new("Cannot ldap_initialize"))?;
-    service
-        .simple_bind(
-            options.get("binddn").unwrap_or_default(),
-            options.get("bindpw").unwrap_or_default(),
-        )
+    connection
+        .bind(binddn, bindpw)
         .await
-        .and_then(ldap3::LdapResult::success)
         .map_err(|_| LoadError::new("Cannot bind to LDAP"))?;
+    let service = Service::new(url.connection.clone(), binddn, bindpw, connection);
     let deny = options.get("ldap_acl_deny") == Some("true");
-    Ok(Box::new(Directory {
-        url,
-        service: Mutex::new(service),
-        deny,
-    }))
+    Ok(Box::new(Directory { url, service, deny }))
 }
 
 impl Backend for Directory {
@@ -163,8 +149,6 @@ impl Backend for Directory {
             let filter = self.url.filter_for(username);
             let search = self
                 .service
-                .lock()
-                .await
                 .search(&self.url.base, self.url.scope, &filter, &self.url.attrs)
                 .await
                 .and_then(ldap3::SearchResult::success);
@@ -190,14 +174,10 @@ impl Backend for Directory {
             };
             // be-ldap.c: user_bind uses a fresh connection, leaving the
             // service connection bound as the search identity.
-            let Ok(mut user) = connect(&self.url.connection).await else {
+            let Ok(mut user) = Connection::open(&self.url.connection).await else {
                 return GetUser::result(BackendResult::Defer);
             };
-            let bound = user
-                .simple_bind(&dn, password)
-                .await
-                .and_then(ldap3::LdapResult::success)
-                .is_ok();
+            let bound = user.bind(&dn, password).await.is_ok();
             let _ = user.unbind().await;
             GetUser::result(if bound {
                 BackendResult::Allow

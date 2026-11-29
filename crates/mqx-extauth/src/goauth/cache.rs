@@ -3,12 +3,16 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::{self, Write as _},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use base64::prelude::*;
-use tokio::time::Instant;
+use sha2::{Digest, Sha256};
+use tokio::{task::JoinHandle, time::Instant};
 
 use crate::net::resp::Value;
 
@@ -19,16 +23,28 @@ use super::{
     spaces_true,
 };
 
+const MAX_MEMORY_ENTRIES: usize = 65_536;
+
 pub(super) enum Cache {
     Disabled,
     Memory {
         settings: Settings,
-        records: Mutex<Memory>,
+        records: Arc<Mutex<Memory>>,
+        sweeper: JoinHandle<()>,
     },
     Redis {
         settings: Settings,
         client: Client,
+        ready: AtomicBool,
     },
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if let Self::Memory { sweeper, .. } = self {
+            sweeper.abort();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -46,12 +62,9 @@ struct Lifetime {
 
 impl Lifetime {
     fn new(seconds: i64, jitter: i64) -> Self {
-        // go-auth.go: setCache converts seconds to signed time.Duration.
         Self {
-            nanos: seconds.wrapping_mul(1_000_000_000),
-            // rand.Int63n panics on negative/overflowing jitter; treat that
-            // configuration as zero jitter rather than crashing the broker.
-            jitter: u64::try_from(jitter.wrapping_mul(1_000_000_000)).unwrap_or_default(),
+            nanos: seconds.saturating_mul(1_000_000_000),
+            jitter: u64::try_from(jitter.saturating_mul(1_000_000_000)).unwrap_or_default(),
         }
     }
 
@@ -98,9 +111,25 @@ impl Cache {
             if reset {
                 log.info(format_args!("flushed go-cache"));
             }
+            let records = Arc::new(Mutex::<Memory>::default());
+            let weak = Arc::downgrade(&records);
+            let period = Duration::from_secs(30);
+            let mut sweep = tokio::time::interval_at(Instant::now() + period, period);
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let sweeper = tokio::spawn(async move {
+                loop {
+                    sweep.tick().await;
+                    let Some(records) = weak.upgrade() else { break };
+                    records
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .prune(Instant::now());
+                }
+            });
             return Self::Memory {
                 settings,
-                records: Mutex::default(),
+                records,
+                sweeper,
             };
         }
         let password = options.get("cache_password").cloned().unwrap_or_default();
@@ -135,21 +164,34 @@ impl Cache {
             });
             Client::standalone(format!("{host}:{port}"), password, db)
         };
-        if let Err(err) = client.ping().await {
-            log.error(format_args!("couldn't start redis. error: {err}"));
-            log.info(format_args!("couldn't start cache, defaulting to no cache"));
-            return Self::Disabled;
+        let ready = match client.ping().await {
+            Ok(()) => {
+                log.info(format_args!("started redis cache"));
+                if reset {
+                    let _ = client.command(&[b"flushdb"], None).await;
+                    log.info(format_args!("flushed redis cache"));
+                }
+                true
+            }
+            Err(err) => {
+                log.error(format_args!("couldn't start redis. error: {err}"));
+                log.info(format_args!("using no cache until Redis is reachable"));
+                false
+            }
+        };
+        Self::Redis {
+            settings,
+            client,
+            ready: AtomicBool::new(ready),
         }
-        log.info(format_args!("started redis cache"));
-        if reset {
-            let _ = client.command(&[b"flushdb"], None).await;
-            log.info(format_args!("flushed redis cache"));
-        }
-        Self::Redis { settings, client }
     }
 
     pub(super) fn auth_record(&self, username: &str, password: &[u8], log: &Log) -> Option<Record> {
-        if matches!(self, Self::Disabled) {
+        let settings = match self {
+            Self::Memory { settings, .. } | Self::Redis { settings, .. } => settings,
+            Self::Disabled => return None,
+        };
+        if settings.auth.nanos < 0 {
             return None;
         }
         log.debug(format_args!("checking auth cache for {username}"));
@@ -165,6 +207,9 @@ impl Cache {
         log: &Log,
     ) -> Option<Record> {
         if matches!(self, Self::Disabled) {
+            return None;
+        }
+        if matches!(self, Self::Redis { settings, .. } if settings.acl.nanos < 0) {
             return None;
         }
         log.debug(format_args!("checking acl cache for {username}"));
@@ -184,23 +229,33 @@ impl Cache {
     pub(super) async fn get_auth(&self, record: &Record, log: &Log) -> Option<bool> {
         record.log(log);
         match self {
-            Self::Memory { settings, records } => records
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .get(&record.key, settings.refresh, Instant::now()),
-            Self::Redis { settings, client } => {
-                get_redis(client, record, settings.auth, settings.refresh, log).await
-            }
+            Self::Memory {
+                settings, records, ..
+            } => records.lock().unwrap_or_else(|err| err.into_inner()).get(
+                &record.key,
+                settings.refresh,
+                Instant::now(),
+            ),
+            Self::Redis {
+                settings,
+                client,
+                ready,
+            } => get_redis(client, record, settings.auth, settings.refresh, ready, log).await,
             Self::Disabled => None,
         }
     }
 
     pub(super) async fn get_acl(&self, record: &Record, log: &Log) -> Option<bool> {
-        let Self::Redis { settings, client } = self else {
+        let Self::Redis {
+            settings,
+            client,
+            ready,
+        } = self
+        else {
             return None;
         };
         record.log(log);
-        get_redis(client, record, settings.acl, settings.refresh, log).await
+        get_redis(client, record, settings.acl, settings.refresh, ready, log).await
     }
 
     pub(super) async fn put_auth(
@@ -211,20 +266,26 @@ impl Cache {
     ) -> Result<(), BackendError> {
         record.log(log);
         match self {
-            Self::Memory { settings, records } => {
+            Self::Memory {
+                settings, records, ..
+            } => {
                 let ttl = settings.auth.jittered();
                 records.lock().unwrap_or_else(|err| err.into_inner()).put(
-                    record.key,
+                    &record.key,
                     allowed,
                     ttl,
                     Instant::now(),
                 );
                 Ok(())
             }
-            Self::Redis { settings, client } => {
+            Self::Redis {
+                settings,
+                client,
+                ready,
+            } if ready.load(Ordering::Relaxed) => {
                 put_redis(client, &record, allowed, settings.auth.jittered()).await
             }
-            Self::Disabled => Ok(()),
+            _ => Ok(()),
         }
     }
 
@@ -236,7 +297,11 @@ impl Cache {
     ) -> Result<(), BackendError> {
         record.log(log);
         match self {
-            Self::Redis { settings, client } => {
+            Self::Redis {
+                settings,
+                client,
+                ready,
+            } if ready.load(Ordering::Relaxed) => {
                 put_redis(client, record, allowed, settings.acl.jittered()).await
             }
             _ => Ok(()),
@@ -343,17 +408,27 @@ async fn get_redis(
     record: &Record,
     ttl: Lifetime,
     refresh: bool,
+    ready: &AtomicBool,
     log: &Log,
 ) -> Option<bool> {
     let key = record.key.as_bytes();
     let result = async {
         let allowed = match client.command(&[b"get", key], Some(key)).await? {
             Value::Bulk(value) => value == b"true",
-            Value::Nil => return Err(BackendError::new("redis: nil")),
+            Value::Nil => {
+                ready.store(true, Ordering::Relaxed);
+                return Err(BackendError::new("redis: nil"));
+            }
             _ => return Err(BackendError::new("invalid Redis GET response")),
         };
+        ready.store(true, Ordering::Relaxed);
         if refresh {
-            let seconds = (ttl.nanos / 1_000_000_000).to_string();
+            let seconds = if ttl.nanos == 0 {
+                60
+            } else {
+                ttl.nanos / 1_000_000_000
+            }
+            .to_string();
             if !matches!(
                 client
                     .command(&[b"expire", key, seconds.as_bytes()], Some(key))
@@ -375,8 +450,9 @@ async fn get_redis(
     }
 }
 
-// cache/cache.go: redisStore.set uses go-redis Set: zero removes TTL, whole
-// seconds use EX, subsecond/nonintegral seconds use PX (minimum positive 1ms).
+// cache/cache.go: redisStore.set uses EX/PX for positive durations. Use the
+// memory store's 60-second default for zero to avoid ever creating a Redis key
+// with no expiry (including a TTL jitter sample which clamps to zero).
 async fn put_redis(
     client: &Client,
     record: &Record,
@@ -385,6 +461,7 @@ async fn put_redis(
 ) -> Result<(), BackendError> {
     let key = record.key.as_bytes();
     let value: &[u8] = if allowed { b"true" } else { b"false" };
+    let ns = if ns == 0 { 60_000_000_000 } else { ns };
     let reply = if ns > 0 {
         let (unit, amount): (&[u8], _) = if ns % 1_000_000_000 == 0 {
             (b"ex", ns / 1_000_000_000)
@@ -397,12 +474,8 @@ async fn put_redis(
                 Some(key),
             )
             .await?
-    } else if ns == -1 {
-        client
-            .command(&[b"set", key, value, b"keepttl"], Some(key))
-            .await?
     } else {
-        client.command(&[b"set", key, value], Some(key)).await?
+        return Ok(());
     };
     match reply {
         Value::Simple(_) => Ok(()),
@@ -412,14 +485,14 @@ async fn put_redis(
 
 #[derive(Default)]
 pub(super) struct Memory {
-    entries: HashMap<Arc<str>, Entry>,
-    expiries: BTreeSet<(Instant, Arc<str>)>,
+    entries: HashMap<[u8; 32], Entry>,
+    expiries: BTreeSet<(Instant, [u8; 32])>,
 }
 
 struct Entry {
     allowed: bool,
     ttl: Duration,
-    deadline: Option<Instant>,
+    deadline: Instant,
 }
 
 impl Memory {
@@ -432,44 +505,55 @@ impl Memory {
             let (_, key) = self.expiries.pop_first().expect("an expired entry");
             self.entries.remove(&key);
         }
+        if self.entries.capacity() > (4 * self.entries.len()).max(256) {
+            self.entries.shrink_to(2 * self.entries.len());
+        }
     }
 
     fn get(&mut self, key: &str, refresh: bool, now: Instant) -> Option<bool> {
         self.prune(now);
-        let (key, entry) = self.entries.get_key_value(key)?;
+        // Preserve the reference's cache-key equality without retaining the
+        // variable-length credential bytes in every cached verdict.
+        let key = Sha256::digest(key.as_bytes()).into();
+        let entry = self.entries.get(&key)?;
         let allowed = entry.allowed;
         // cache/cache.go: goStore.checkRecord; ttlcache extends by the
         // original jittered TTL (not the unjittered configuration value).
-        if refresh && let Some(expiry) = entry.deadline {
-            let key = key.clone();
-            self.expiries.remove(&(expiry, key.clone()));
+        if refresh {
+            self.expiries.remove(&(entry.deadline, key));
             let deadline = now + entry.ttl;
             self.entries
                 .get_mut(&key)
                 .expect("the looked up entry")
-                .deadline = Some(deadline);
+                .deadline = deadline;
             self.expiries.insert((deadline, key));
         }
         Some(allowed)
     }
 
-    fn put(&mut self, key: String, allowed: bool, ns: i64, now: Instant) {
+    fn put(&mut self, key: &str, allowed: bool, ns: i64, now: Instant) {
         self.prune(now);
-        let key: Arc<str> = key.into();
-        if let Some(old) = self.entries.get(&key).and_then(|entry| entry.deadline) {
-            self.expiries.remove(&(old, key.clone()));
+        // ttlcache treats negatives as immortal. Skip such verdicts rather
+        // than letting distinct credentials accumulate for the process lifetime.
+        if ns < 0 {
+            return;
         }
-        // cache/cache.go: NewGoStore sets ttlcache's default to 60 seconds;
-        // ttlcache Set interprets zero as the default and negatives as no TTL.
+        let key = Sha256::digest(key.as_bytes()).into();
+        if let Some(old) = self.entries.get(&key) {
+            self.expiries.remove(&(old.deadline, key));
+        } else if self.entries.len() == MAX_MEMORY_ENTRIES
+            && let Some((_, victim)) = self.expiries.pop_first()
+        {
+            self.entries.remove(&victim);
+        }
+        // cache/cache.go: NewGoStore sets ttlcache's default to 60 seconds.
         let ttl = if ns == 0 {
             Duration::from_secs(60)
         } else {
-            Duration::from_nanos(ns.max(0) as u64)
+            Duration::from_nanos(ns as u64)
         };
-        let deadline = (ns >= 0).then(|| now + ttl);
-        if let Some(deadline) = deadline {
-            self.expiries.insert((deadline, key.clone()));
-        }
+        let deadline = now + ttl;
+        self.expiries.insert((deadline, key));
         self.entries.insert(
             key,
             Entry {
@@ -528,10 +612,10 @@ mod tests {
         let then = Instant::now();
         let seconds = |delta| then + Duration::from_secs(delta);
         let mut cache = Memory::default();
-        cache.put("touch".into(), false, 2_000_000_000, then);
-        cache.put("no-touch".into(), true, 2_000_000_000, then);
-        cache.put("zero".into(), true, 0, then);
-        cache.put("negative".into(), false, -1, then);
+        cache.put("touch", false, 2_000_000_000, then);
+        cache.put("no-touch", true, 2_000_000_000, then);
+        cache.put("zero", true, 0, then);
+        cache.put("negative", false, -1, then);
         assert_eq!(cache.get("touch", true, seconds(1)), Some(false));
         assert_eq!(cache.get("no-touch", false, seconds(1)), Some(true));
         assert_eq!(cache.get("touch", false, seconds(2)), Some(false));
@@ -539,6 +623,120 @@ mod tests {
         assert_eq!(cache.get("touch", false, seconds(3)), None);
         assert_eq!(cache.get("zero", false, seconds(59)), Some(true));
         assert_eq!(cache.get("zero", false, seconds(60)), None);
-        assert_eq!(cache.get("negative", true, seconds(100)), Some(false));
+        assert_eq!(cache.get("negative", true, seconds(0)), None);
+    }
+
+    #[test]
+    fn go_memory_cache_evicts_earliest_expiring_result_when_full() {
+        let now = Instant::now();
+        let mut cache = Memory::default();
+        cache.put("old", true, 1_000_000_000, now);
+        let later = now + Duration::from_secs(2);
+        for n in 0..MAX_MEMORY_ENTRIES - 1 {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            cache.entries.insert(
+                key,
+                Entry {
+                    allowed: false,
+                    ttl: later - now,
+                    deadline: later,
+                },
+            );
+            cache.expiries.insert((later, key));
+        }
+        cache.put("new", true, 3_000_000_000, now);
+        assert_eq!(cache.get("old", false, now), None);
+        assert_eq!(cache.get("new", false, now), Some(true));
+    }
+
+    #[tokio::test]
+    async fn redis_cache_recovers_after_startup_and_never_writes_a_zero_ttl() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let log = Log::new(Level::Panic, Box::new(std::io::sink()));
+        let options = Options::from([
+            ("cache".into(), "true".into()),
+            ("cache_type".into(), "redis".into()),
+            ("cache_host".into(), "127.0.0.1".into()),
+            (
+                "cache_port".into(),
+                listener.local_addr().unwrap().port().to_string(),
+            ),
+            ("cache_db".into(), "0".into()),
+            ("auth_cache_seconds".into(), "0".into()),
+        ]);
+        let key = Record::auth("user", b"pw").key;
+        let get = format!("*2\r\n$3\r\nget\r\n${}\r\n{key}\r\n", key.len());
+        let set = format!(
+            "*5\r\n$3\r\nset\r\n${}\r\n{key}\r\n$4\r\ntrue\r\n$2\r\nex\r\n$2\r\n60\r\n",
+            key.len()
+        );
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for (command, reply) in [
+                (
+                    b"*1\r\n$4\r\nping\r\n".as_slice(),
+                    b"-ERR unavailable\r\n".as_slice(),
+                ),
+                (get.as_bytes(), b"-ERR unavailable\r\n"),
+                (get.as_bytes(), b"$-1\r\n"),
+                (set.as_bytes(), b"+OK\r\n"),
+                (get.as_bytes(), b"$4\r\ntrue\r\n"),
+            ] {
+                let mut received = vec![0; command.len()];
+                socket.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, command);
+                socket.write_all(reply).await.unwrap();
+            }
+        });
+        let cache = Cache::new(&options, &log).await;
+        for _ in 0..2 {
+            let record = cache.auth_record("user", b"pw", &log).unwrap();
+            assert_eq!(cache.get_auth(&record, &log).await, None);
+            cache.put_auth(record, true, &log).await.unwrap();
+        }
+        let record = cache.auth_record("user", b"pw", &log).unwrap();
+        assert_eq!(cache.get_auth(&record, &log).await, Some(true));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_memory_cache_releases_expired_keys_without_new_queries() {
+        let log = Log::new(Level::Panic, Box::new(std::io::sink()));
+        let options = Options::from([
+            ("cache".into(), "true".into()),
+            ("auth_cache_seconds".into(), "1".into()),
+        ]);
+        let cache = Cache::new(&options, &log).await;
+        let Cache::Memory { records, .. } = &cache else {
+            panic!("expected memory cache")
+        };
+        cache
+            .put_auth(Record::auth("alice", b"password"), true, &log)
+            .await
+            .unwrap();
+        records.lock().unwrap().entries.reserve(16_384);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        let entries = records.lock().unwrap();
+        assert!(entries.entries.is_empty());
+        assert!(entries.entries.capacity() <= 256);
+    }
+
+    #[test]
+    fn very_long_go_cache_lifetimes_do_not_turn_negative() {
+        let ten_years = 315_600_000;
+        assert_eq!(
+            Lifetime::new(ten_years, 0).jittered(),
+            ten_years * 1_000_000_000
+        );
+        assert_eq!(Lifetime::new(i64::MAX, 0).jittered(), i64::MAX);
+        assert_eq!(Lifetime::new(i64::MIN, 0).jittered(), i64::MIN);
     }
 }

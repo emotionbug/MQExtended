@@ -341,7 +341,7 @@ impl DynamicSecurity {
                         return Err(INTERNAL_ERROR);
                     }
                 } else {
-                    client.roles.retain(|member| member.name != role);
+                    remove_membership(&mut client.roles, role);
                 }
                 change.kick(username);
             }
@@ -355,7 +355,7 @@ impl DynamicSecurity {
                 self.groups.remove(group).ok_or("Group not found")?;
                 self.kick_group(group, change);
                 for client in self.clients.values_mut() {
-                    client.groups.retain(|member| member.name != group);
+                    remove_membership(&mut client.groups, group);
                 }
             }
             "getgroup" => {
@@ -402,7 +402,7 @@ impl DynamicSecurity {
                         return Err("Client is already in this group");
                     }
                 } else {
-                    client.groups.retain(|member| member.name != group);
+                    remove_membership(&mut client.groups, group);
                 }
             }
             "addgrouprole" | "removegrouprole" => {
@@ -417,7 +417,7 @@ impl DynamicSecurity {
                         return Err("Group is already in this role");
                     }
                 } else {
-                    group_state.roles.retain(|member| member.name != role);
+                    remove_membership(&mut group_state.roles, role);
                 }
                 self.kick_group(group, change);
             }
@@ -428,10 +428,10 @@ impl DynamicSecurity {
                 self.roles.remove(role).ok_or("Role not found")?;
                 self.kick_role(role, change);
                 for client in self.clients.values_mut() {
-                    client.roles.retain(|member| member.name != role);
+                    remove_membership(&mut client.roles, role);
                 }
                 for group in self.groups.values_mut() {
-                    group.roles.retain(|member| member.name != role);
+                    remove_membership(&mut group.roles, role);
                 }
             }
             "getrole" => {
@@ -601,7 +601,7 @@ impl DynamicSecurity {
             }
             self.kick_group(name, change);
             for client in self.clients.values_mut() {
-                client.groups.retain(|member| member.name != name);
+                remove_membership(&mut client.groups, name);
             }
             for (username, priority) in members {
                 let client = self.clients.get_mut(username).expect("checked client");
@@ -691,6 +691,7 @@ impl DynamicSecurity {
                 .position(|acl| acl.kind == kind && acl.topic == topic)
                 .ok_or("ACL not found")?;
             role.acls.remove(index);
+            reclaim_after_removal(&mut role.acls);
         }
         self.kick_role(name, change);
         Ok(())
@@ -754,6 +755,19 @@ impl DynamicSecurity {
                 change.kick(username);
             }
         }
+    }
+}
+
+fn remove_membership(memberships: &mut Vec<Membership>, name: &str) {
+    memberships.retain(|member| member.name != name);
+    reclaim_after_removal(memberships);
+}
+
+fn reclaim_after_removal<T>(entries: &mut Vec<T>) {
+    // The C role and ACL lists free removed nodes. Keep spare room for
+    // small edits without retaining the largest past version of the policy.
+    if entries.capacity() > (4 * entries.len()).max(16) {
+        entries.shrink_to(2 * entries.len());
     }
 }
 
@@ -897,4 +911,58 @@ fn list<'a, T>(
         page.map(|(name, _)| json!(name)).collect()
     };
     json!({ "totalCount": entries.len(), key: rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_policy_removal_reclaims_vectors_and_lists_only_live_rules() {
+        let removed = (0..64).map(|i| format!("old-{i:02}"));
+        let mut commands = Vec::new();
+        let mut rules =
+            vec![json!({"acltype": "publishClientSend", "topic": "live", "allow": true})];
+        let mut memberships = vec![json!({"rolename": "live"})];
+        let mut roles = vec![json!({"rolename": "live"})];
+        for name in removed {
+            memberships.push(json!({"rolename": name}));
+            roles.push(json!({"rolename": name}));
+            rules.push(json!({"acltype": "publishClientSend", "topic": name, "allow": true}));
+            commands.push(json!({"command": "deleteRole", "rolename": name}));
+            commands.push(json!({
+                "command": "removeRoleACL", "rolename": "policy",
+                "acltype": "publishClientSend", "topic": name,
+            }));
+        }
+        roles.push(json!({"rolename": "policy", "acls": rules}));
+        let initial = json!({
+            "clients": [{"username": "member", "roles": memberships}],
+            "groups": [{"groupname": "group", "roles": memberships}],
+            "roles": roles,
+        });
+        let mut state = DynamicSecurity::parse(initial.to_string().as_bytes()).unwrap();
+        commands.push(json!({"command": "getRole", "rolename": "policy"}));
+        let request =
+            DynsecRequest::prepare(json!({"commands": commands}).to_string().as_bytes()).unwrap();
+        let result = state.apply(request);
+        let response: Value = serde_json::from_slice(&result.response).unwrap();
+        let responses = response["responses"].as_array().unwrap();
+        assert!(
+            responses
+                .iter()
+                .all(|response| response.get("error").is_none())
+        );
+        let rules = responses.last().unwrap()["data"]["role"]["acls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["topic"], "live");
+        for memberships in [&state.clients["member"].roles, &state.groups["group"].roles] {
+            assert_eq!(memberships.len(), 1);
+            assert_eq!(memberships[0].name, "live");
+            assert!(memberships.capacity() <= 16);
+        }
+        assert!(state.roles["policy"].acls.capacity() <= 16);
+    }
 }

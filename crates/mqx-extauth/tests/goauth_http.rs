@@ -870,6 +870,7 @@ enum Rpc {
 struct GrpcServer {
     capture: Capture<Rpc>,
     name_error: bool,
+    stall: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl NamedService for GrpcServer {
@@ -892,6 +893,13 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let server = self.clone();
         Box::pin(async move {
+            if request.uri().path() == "/grpc.AuthService/GetUser" {
+                let stall = server.stall.lock().unwrap().take();
+                if let Some(stalled) = stall {
+                    let _ = stalled.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
             macro_rules! rpc {
                 ($input:ty, $output:ty, |$state:ident, $msg:ident| $handler:expr) => {{
                     struct Handler(GrpcServer);
@@ -968,6 +976,7 @@ async fn grpc_wire_verdicts_and_halt() {
         let server = GrpcServer {
             capture: capture.clone(),
             name_error: !with_block,
+            stall: Arc::default(),
         };
         if with_tls {
             let ca = Credential::new("test CA", None);
@@ -1153,4 +1162,159 @@ async fn grpc_wire_verdicts_and_halt() {
         .await
         .unwrap();
     assert_eq!(result.err().unwrap().0, "context deadline exceeded");
+}
+
+#[tokio::test]
+async fn stalled_grpc_check_times_out_and_next_check_succeeds() {
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stalled, ready) = tokio::sync::oneshot::channel();
+    let service = GrpcServer {
+        capture: Capture::default(),
+        name_error: false,
+        stall: Arc::new(Mutex::new(Some(stalled))),
+    };
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let options = grpc_options(port)
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect();
+    let plugin = load(Library::GoAuth, options, true).await.unwrap();
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(62),
+        plugin.authenticate(CLIENT_ID, Some("allowed"), Some(b"password")),
+    );
+    let tick = async {
+        tokio::time::timeout(TIMEOUT, ready).await.unwrap().unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+    };
+    let (attempt, ()) = tokio::join!(attempt, tick);
+    assert_eq!(attempt.unwrap(), Verdict::Error);
+    tokio::time::resume();
+    assert_eq!(
+        plugin
+            .authenticate(CLIENT_ID, Some("allowed"), Some(b"password"))
+            .await,
+        Verdict::Allow
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn zero_http_timeout_still_bounds_a_stalled_authentication_check() {
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let options = http_options(
+        listener.local_addr().unwrap().port(),
+        "/auth",
+        "/acl",
+        &[("http_timeout", "0")],
+    );
+    let plugin = load(
+        Library::GoAuth,
+        options.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        true,
+    )
+    .await
+    .unwrap();
+    let drive = async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1];
+        peer.read_exact(&mut request).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        peer
+    };
+    let check = tokio::time::timeout(
+        Duration::from_secs(62),
+        plugin.authenticate(CLIENT_ID, Some("user"), Some(b"password")),
+    );
+    let (result, _peer) = tokio::join!(check, drive);
+    assert_eq!(result.unwrap(), Verdict::Error);
+}
+
+#[tokio::test]
+async fn go_http_transport_closes_idle_socket_without_another_request() {
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let options = http_options(
+        listener.local_addr().unwrap().port(),
+        "/auth",
+        "/acl",
+        &[("http_method", "GET")],
+    );
+    let plugin = load(
+        Library::GoAuth,
+        options.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        true,
+    )
+    .await
+    .unwrap();
+    let serve = async {
+        let (peer, _) = listener.accept().await.unwrap();
+        let mut peer = BufReader::new(peer);
+        let mut line = String::new();
+        assert!(peer.read_line(&mut line).await.unwrap() > 0);
+        assert_eq!(line, "GET /auth HTTP/1.1\r\n");
+        let mut content_length = None;
+        loop {
+            line.clear();
+            assert!(peer.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("content-length") {
+                assert!(
+                    content_length
+                        .replace(value.trim().parse::<usize>().unwrap())
+                        .is_none()
+                );
+            }
+        }
+        // The Go-compatible GET carries a JSON body. Drain it before replying
+        // so the next read measures socket closure rather than request bytes.
+        let mut body = vec![0; content_length.expect("missing request body")];
+        assert!(!body.is_empty());
+        peer.read_exact(&mut body).await.unwrap();
+        peer.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        peer
+    };
+    let (verdict, mut peer) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(
+            plugin.authenticate(CLIENT_ID, Some("user"), Some(b"password")),
+            serve,
+        )
+    })
+    .await
+    .expect("HTTP authentication exchange did not finish");
+    assert_eq!(verdict, Verdict::Allow);
+    tokio::time::pause();
+    let idle_started = tokio::time::Instant::now();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(89), peer.read(&mut [0]))
+            .await
+            .is_err(),
+        "connection did not stay open while idle"
+    );
+    // Hyper reaps on a 90s sweep and expires entries strictly older than 90s.
+    // Let the paused clock run both sweeps in order; a jump can skip the
+    // first timer registration or run only one sweep.
+    tokio::time::sleep_until(idle_started + Duration::from_secs(181)).await;
+    tokio::time::resume();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
 }

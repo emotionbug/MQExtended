@@ -30,14 +30,15 @@ use tokio_rustls::TlsConnector;
 use crate::{
     authplug::{atoi, log},
     backend::{Backend, BackendResult, GetUser, LoadError, Options},
+    net::{BACKEND_TIMEOUT, TlsTime},
 };
 
 const CONNECTION_ERROR: &str = "We were unable to connect to the database";
 
 struct ConnectionSettings {
     hosts: Vec<Arc<Config>>,
-    tls: Option<TlsConnector>,
-    timeout: Option<Duration>,
+    tls: Option<(Options, String)>,
+    timeout: Duration,
 }
 
 struct Postgres {
@@ -59,7 +60,7 @@ fn option(options: &Options, name: &str, var: &str) -> Option<String> {
 impl ConnectionSettings {
     // be-postgres.c: be_pg_init passes host, port, dbname, user, password,
     // sslcert and sslkey to libpq. Empty options use the environment/default.
-    fn new(options: &Options) -> Result<Self, LoadError> {
+    fn new(options: &Options) -> Result<(Self, Option<TlsConnector>), LoadError> {
         let error = || LoadError::new(CONNECTION_ERROR);
         let host = option(options, "host", "PGHOST");
         let port = option(options, "port", "PGPORT");
@@ -96,7 +97,7 @@ impl ConnectionSettings {
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&secs| secs != 0)
-            .map(|secs| Duration::from_secs(secs.max(2)));
+            .map_or(BACKEND_TIMEOUT, |secs| Duration::from_secs(secs.max(2)));
         let mut configs = Vec::with_capacity(count * modes.len());
         let mut needs_tls = false;
         for index in 0..count {
@@ -138,27 +139,20 @@ impl ConnectionSettings {
         } else {
             None
         };
-        Ok(Self {
+        let settings = Self {
             hosts: configs,
-            tls,
+            tls: needs_tls.then(|| (options.clone(), sslmode)),
             timeout,
-        })
+        };
+        Ok((settings, tls))
     }
 
-    async fn connect(&self) -> Option<PgWireClient> {
+    async fn connect(&self, tls: Option<TlsConnector>) -> Option<PgWireClient> {
         for config in &self.hosts {
-            let result = PgWireClient::connect(
-                config.clone(),
-                DefaultStartupHandler::new(),
-                self.tls.clone(),
-            );
-            let result = if let Some(timeout) = self.timeout {
-                match tokio::time::timeout(timeout, result).await {
-                    Ok(result) => result,
-                    Err(_) => continue,
-                }
-            } else {
-                result.await
+            let result =
+                PgWireClient::connect(config.clone(), DefaultStartupHandler::new(), tls.clone());
+            let Ok(result) = tokio::time::timeout(self.timeout, result).await else {
+                continue;
             };
             match result {
                 Ok(client) => return Some(client),
@@ -171,6 +165,23 @@ impl ConnectionSettings {
             }
         }
         None
+    }
+
+    async fn reconnect(&self) -> Option<PgWireClient> {
+        // be-postgres.c: be_pg_getuser resets libpq's connection, which
+        // loads certificate and key files during each new TLS setup.
+        let tls = if let Some((options, mode)) = &self.tls {
+            let (options, mode) = (options.clone(), mode.clone());
+            Some(
+                tokio::task::spawn_blocking(move || pg_tls(&options, &mode))
+                    .await
+                    .ok()?
+                    .ok()?,
+            )
+        } else {
+            None
+        };
+        self.connect(tls).await
     }
 }
 
@@ -247,7 +258,7 @@ pub(crate) fn pg_tls_connector(
         roots,
         verify_name,
     };
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+    let builder = ClientConfig::builder_with_details(Arc::new(provider), Arc::new(TlsTime))
         .with_safe_default_protocol_versions()
         .map_err(|_| error())?
         .dangerous()
@@ -328,11 +339,12 @@ pub(crate) async fn create(options: &Options) -> Result<Box<dyn Backend>, LoadEr
         .ok_or_else(|| LoadError::new("Mandatory option 'userquery' is missing"))?
         .to_owned();
     let config_options = options.clone();
-    let settings = tokio::task::spawn_blocking(move || ConnectionSettings::new(&config_options))
-        .await
-        .map_err(|_| LoadError::new(CONNECTION_ERROR))??;
+    let (settings, tls) =
+        tokio::task::spawn_blocking(move || ConnectionSettings::new(&config_options))
+            .await
+            .map_err(|_| LoadError::new(CONNECTION_ERROR))??;
     let client = settings
-        .connect()
+        .connect(tls)
         .await
         .ok_or_else(|| LoadError::new(CONNECTION_ERROR))?;
     Ok(Box::new(Postgres {
@@ -374,6 +386,21 @@ fn cell(row: &DataRow) -> Result<Option<&[u8]>, QueryError> {
 // parameters and results. RowDescription distinguishes tuple-bearing result
 // sets (including 0 rows) from commands that did not return rows.
 pub(crate) async fn query(
+    client: &mut PgWireClient,
+    sql: &str,
+    params: Vec<Option<Bytes>>,
+    strict: bool,
+    visit: impl FnMut(usize, Option<&[u8]>, u32),
+) -> Result<usize, QueryError> {
+    tokio::time::timeout(
+        BACKEND_TIMEOUT,
+        query_rows(client, sql, params, strict, visit),
+    )
+    .await
+    .map_err(|_| QueryError::Connection)?
+}
+
+async fn query_rows(
     client: &mut PgWireClient,
     sql: &str,
     params: Vec<Option<Bytes>>,
@@ -458,6 +485,14 @@ impl Postgres {
         let mut guard = self.client.lock().await;
         // Dropping a cancelled query closes its connection instead of letting
         // the next request read an outstanding query's messages.
+        if guard.is_none() {
+            *guard = Some(
+                self.settings
+                    .reconnect()
+                    .await
+                    .ok_or(QueryError::Connection)?,
+            );
+        }
         if let Some(mut conn) = guard.take() {
             let mut params = Vec::with_capacity(if access.is_some() { 2 } else { 1 });
             params.push(Some(Bytes::copy_from_slice(
@@ -487,7 +522,7 @@ impl Postgres {
         log(format_args!(
             "Noticed a postgres connection loss. Trying to reconnect ..."
         ));
-        *guard = self.settings.connect().await;
+        *guard = self.settings.reconnect().await;
         Err(QueryError::Connection)
     }
 }
@@ -566,5 +601,46 @@ impl Backend for Postgres {
                 Err(_) => BackendResult::Error,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{advance, pause, timeout},
+    };
+
+    #[tokio::test]
+    async fn stalled_postgres_query_returns_a_connection_error() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut config: Config = "sslmode=disable".parse().unwrap();
+        config
+            .host("127.0.0.1")
+            .user("user")
+            .port(listener.local_addr().unwrap().port());
+        let connect = PgWireClient::connect(Arc::new(config), DefaultStartupHandler::new(), None);
+        let startup = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let len = peer.read_u32().await.unwrap() as usize;
+            peer.read_exact(&mut vec![0; len - 4]).await.unwrap();
+            peer.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            peer
+        };
+        let (client, _peer) = tokio::join!(connect, startup);
+        let mut client = client.unwrap();
+        pause();
+        let check = timeout(
+            BACKEND_TIMEOUT + Duration::from_secs(1),
+            query(&mut client, "SELECT 1", Vec::new(), false, |_, _, _| {}),
+        );
+        tokio::pin!(check);
+        assert!(futures_util::poll!(&mut check).is_pending());
+        advance(BACKEND_TIMEOUT).await;
+        assert!(matches!(check.await.unwrap(), Err(QueryError::Connection)));
     }
 }

@@ -1,9 +1,10 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use rusqlite::{Batch, ToSql, fallible_iterator::FallibleIterator, types::ValueRef};
+use tokio::sync::Mutex;
 
 use super::sql::{self, Cells, Connector, require};
 use crate::{
@@ -121,13 +122,14 @@ impl Connector for Connection {
         username: &str,
         access: Option<i32>,
     ) -> Result<Cells, BackendError> {
-        let live = self.live.clone();
+        // Wait in the cancellable async queue rather than putting every
+        // request behind the single database on Tokio's blocking pool.
+        let mut live = self.live.clone().lock_owned().await;
         let source = self.source.clone();
         let max = self.lifetime;
         let username = username.to_owned();
         let sql = sql.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut live = live.lock().unwrap_or_else(|error| error.into_inner());
             if live
                 .as_ref()
                 .is_none_or(|(born, _)| max.is_some_and(|max| born.elapsed() >= max))
@@ -144,13 +146,9 @@ impl Connector for Connection {
     }
 
     async fn halt(&self, log: &Log) {
-        let live = self.live.clone();
+        let mut live = self.live.clone().lock_owned().await;
         let result = tokio::task::spawn_blocking(move || {
-            if let Some((_, conn)) = live
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take()
-            {
+            if let Some((_, conn)) = live.take() {
                 conn.close().map_err(|(_, err)| database_error(err))?;
             }
             Ok::<_, BackendError>(())
@@ -224,4 +222,57 @@ fn cell(value: ValueRef<'_>) -> Result<Option<String>, BackendError> {
         ValueRef::Integer(value) => value.to_string(),
         ValueRef::Real(value) => value.to_string(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_sqlite_waiter_never_executes_its_query_later() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let opened = open(":memory:").unwrap();
+                opened
+                    .1
+                    .execute("CREATE TABLE checks (name TEXT)", [])
+                    .unwrap();
+                let db = Connection {
+                    source: Arc::from(":memory:"),
+                    live: Arc::new(Mutex::new(Some(opened))),
+                    lifetime: None,
+                };
+                let busy = db.live.lock().await;
+                {
+                    let waiting = db.query(
+                        "INSERT INTO checks VALUES (?) RETURNING name",
+                        "cancelled",
+                        None,
+                    );
+                    tokio::pin!(waiting);
+                    assert!(futures_util::poll!(&mut waiting).is_pending());
+                }
+                drop(busy);
+
+                // Anything previously submitted to the only blocking
+                // worker would have run before this read.
+                let live = db.live.clone().lock_owned().await;
+                let rows = tokio::task::spawn_blocking(move || {
+                    live.as_ref()
+                        .unwrap()
+                        .1
+                        .query_row("SELECT count(*) FROM checks", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .unwrap()
+                })
+                .await
+                .unwrap();
+                assert_eq!(rows, 0);
+            });
+    }
 }

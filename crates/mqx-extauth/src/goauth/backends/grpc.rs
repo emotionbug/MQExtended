@@ -30,6 +30,7 @@ use tower_service::Service;
 use crate::{
     backend::LoadError,
     goauth::backend::{Backend, BackendError, Init, Log},
+    net::{BACKEND_TIMEOUT, TlsTime},
 };
 
 #[derive(Clone, PartialEq, Message)]
@@ -107,7 +108,10 @@ pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError
         }
     }
     let ca = option("grpc_ca_cert");
-    let mut endpoint = Endpoint::from_shared(format!("http://{address}")).map_err(load_error)?;
+    let mut endpoint = Endpoint::from_shared(format!("http://{address}"))
+        .map_err(load_error)?
+        .connect_timeout(BACKEND_TIMEOUT)
+        .timeout(BACKEND_TIMEOUT);
     let mut connector = Connector {
         tcp: HttpConnector::new(),
         tls: None,
@@ -136,7 +140,7 @@ pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError
     }
     // grpc.go: initClient. Only WithBlock waits for the transport to be ready.
     // grpc-go retries a failed connection until the dial context expires.
-    let timeout = timeout.wrapping_mul(1_000_000).max(0) as u64;
+    let timeout = timeout.saturating_mul(1_000_000).max(0) as u64;
     if timeout == 0 {
         return Err(LoadError::new("context deadline exceeded"));
     }
@@ -147,8 +151,7 @@ pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError
     } else {
         endpoint.connect_with_connector_lazy(connector)
     };
-    // grpc.go: GetName. Registration calls this without an RPC deadline, even
-    // with a nonblocking dial. A failed RPC does not fail registration.
+    // grpc.go: GetName can fail without failing backend registration.
     let name = rpc::<_, NameResponse>(channel.clone(), "/grpc.AuthService/GetName", Empty {})
         .await
         .map_or_else(|_| "gRPC".into(), |response| response.name);
@@ -195,11 +198,13 @@ async fn tls_config(ca: &str, cert: &str, key: &str, log: &Log) -> Result<TlsCon
             "append ca cert to pool error. Maybe the ca file (grpc_ca_cert) does not contain a valid x509 certificate",
         ));
     }
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(load_error)?
-            .with_root_certificates(roots);
+    let config = ClientConfig::builder_with_details(
+        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(TlsTime),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(load_error)?
+    .with_root_certificates(roots);
     let mut config = if !cert.is_empty() && !key.is_empty() {
         let load_error =
             |err: &dyn std::fmt::Display| LoadError::new(format!("load x509 keypair error: {err}"));
@@ -393,8 +398,19 @@ impl Client {
     }
 }
 
-// grpc/auth.proto: AuthService. No timeout metadata is sent (Go uses context.Background).
+// grpc/auth.proto: AuthService. Limit readiness and the entire unary RPC
+// locally; don't send timeout metadata (Go uses context.Background).
 async fn rpc<I, O>(channel: Channel, path: &'static str, request: I) -> Result<O, BackendError>
+where
+    I: Message + 'static,
+    O: Message + Default + 'static,
+{
+    tokio::time::timeout(BACKEND_TIMEOUT, unary(channel, path, request))
+        .await
+        .map_err(|_| BackendError::new("gRPC backend request timed out"))?
+}
+
+async fn unary<I, O>(channel: Channel, path: &'static str, request: I) -> Result<O, BackendError>
 where
     I: Message + 'static,
     O: Message + Default + 'static,

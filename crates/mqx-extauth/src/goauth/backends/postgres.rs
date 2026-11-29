@@ -20,6 +20,7 @@ use crate::{
     backend::LoadError,
     backends::databases::postgres::{QueryError, pg_roots, pg_tls_connector, query},
     goauth::backend::{Backend, BackendError, Init, Options},
+    net::BACKEND_TIMEOUT,
 };
 
 pub(super) struct Connection {
@@ -51,23 +52,23 @@ impl Settings {
         };
         let start =
             PgWireClient::connect(self.config.clone(), DefaultStartupHandler::new(), connector);
-        let client = match self.timeout {
-            Some(duration) => tokio::time::timeout(duration, start)
-                .await
-                .map_err(|err| BackendError::new(err.to_string()))?,
-            None => start.await,
-        }
-        .map_err(|err| BackendError::new(err.to_string()))?;
+        let client = tokio::time::timeout(self.timeout.unwrap_or(BACKEND_TIMEOUT), start)
+            .await
+            .map_err(|err| BackendError::new(err.to_string()))?
+            .map_err(|err| BackendError::new(err.to_string()))?;
         Ok((Instant::now(), client))
     }
 
     async fn ping(&self) -> Result<(Instant, PgWireClient), BackendError> {
         // db.go: OpenDatabase; lib/pq conn_go18.go: Ping sends a simple ';'.
         let (born, mut client) = self.open().await?;
-        client
-            .simple_query(DefaultSimpleQueryHandler::new(), ";")
-            .await
-            .map_err(|err| BackendError::new(err.to_string()))?;
+        tokio::time::timeout(
+            BACKEND_TIMEOUT,
+            client.simple_query(DefaultSimpleQueryHandler::new(), ";"),
+        )
+        .await
+        .map_err(|err| BackendError::new(err.to_string()))?
+        .map_err(|err| BackendError::new(err.to_string()))?;
         Ok((born, client))
     }
 }

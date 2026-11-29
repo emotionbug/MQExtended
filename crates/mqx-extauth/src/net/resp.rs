@@ -24,8 +24,7 @@ pub(crate) struct Connection {
 
 impl Connection {
     pub(crate) async fn connect(host: &str, port: u16) -> io::Result<Self> {
-        // be-redis.c: be_redis_reconnect uses a connect timeout, not a
-        // read/write timeout for AUTH, SELECT, or subsequent commands.
+        // be-redis.c: be_redis_reconnect uses a 2.5s connect timeout.
         Self::connect_with_timeout(host, port, Duration::from_millis(2500)).await
     }
 
@@ -45,13 +44,28 @@ impl Connection {
         &mut self,
         arguments: &[impl AsRef<[u8]>],
     ) -> io::Result<Option<Vec<u8>>> {
-        self.send(arguments).await?;
-        self.reply().await
+        // Hiredis's connect timeout does not cover AUTH, SELECT, or queries.
+        // A peer that stops replying must not leave the backend lock held.
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            self.send(arguments).await?;
+            self.reply().await
+        })
+        .await?;
+        self.recycle_buffer();
+        result
     }
 
     pub(crate) async fn command_value(&mut self, arguments: &[&[u8]]) -> io::Result<Value> {
         self.send(arguments).await?;
-        self.value().await
+        let result = self.value().await;
+        self.recycle_buffer();
+        result
+    }
+
+    fn recycle_buffer(&mut self) {
+        if self.buffer.capacity() > 64 * 1024 {
+            self.buffer = Vec::new();
+        }
     }
 
     async fn send(&mut self, arguments: &[impl AsRef<[u8]>]) -> io::Result<()> {
@@ -190,5 +204,58 @@ fn count(bytes: &[u8]) -> io::Result<Option<usize>> {
             .and_then(|num| num.parse().ok())
             .map(Some)
             .ok_or_else(protocol_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        net::TcpListener,
+        time::{advance, pause, timeout},
+    };
+
+    #[tokio::test]
+    async fn authplug_redis_without_a_reply_has_a_command_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, peer) =
+            tokio::join!(Connection::connect("127.0.0.1", port), listener.accept());
+        let mut client = client.unwrap();
+        let (mut peer, _) = peer.unwrap();
+        let command = timeout(Duration::from_secs(4), client.command(&[b"get", b"key"]));
+        let stalled = async {
+            let mut request = [0; 22];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"*2\r\n$3\r\nget\r\n$3\r\nkey\r\n");
+            pause();
+            advance(Duration::from_secs(3)).await;
+        };
+        let (reply, ()) = tokio::join!(command, stalled);
+        assert_eq!(reply.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn resp_releases_large_scratch_storage_without_losing_the_reply() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (client, peer) =
+            tokio::join!(Connection::connect("127.0.0.1", port), listener.accept());
+        let mut client = client.unwrap();
+        let (mut peer, _) = peer.unwrap();
+        let mut wire = vec![b'x'; 128 * 1024];
+        wire[0] = b'+';
+        wire.extend_from_slice(b"\r\n");
+        let remote = async {
+            let mut bytes = [0; 14];
+            peer.read_exact(&mut bytes).await.unwrap();
+            peer.write_all(&wire).await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(client.command_value(&[b"ping"]), remote);
+        assert_eq!(
+            reply.unwrap(),
+            Value::Simple(wire[1..wire.len() - 2].to_vec())
+        );
+        assert!(client.buffer.capacity() <= 64 * 1024);
     }
 }

@@ -1,8 +1,8 @@
-use std::{borrow::Cow, fmt::Write as _, time::Duration};
+use std::{borrow::Cow, fmt::Write as _};
 
-use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use ldap3::{Scope, SearchEntry};
 use mqx_auth::external::BoxFuture;
-use tokio::sync::Mutex;
+use url::Url;
 
 use super::sql::{option, require};
 use crate::{
@@ -11,11 +11,12 @@ use crate::{
         backend::{Backend, BackendError, Init, Log},
         topics,
     },
+    net::ldap::{Connection, Service},
 };
 
 struct Directory {
-    url: String,
-    service: Mutex<Ldap>,
+    url: Url,
+    service: Service,
     user_dn: String,
     group_dn: String,
     user_filter: String,
@@ -41,8 +42,9 @@ pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError
             "ldap_user_filter",
         ],
     )?;
-    let url = option(opts, "ldap_url", "ldap://localhost:389");
-    let mut service = connect(url).await.map_err(|err| {
+    let url = Url::parse(option(opts, "ldap_url", "ldap://localhost:389"))
+        .map_err(|err| LoadError::new(ldap3::LdapError::from(err).to_string()))?;
+    let mut service = Connection::open(&url).await.map_err(|err| {
         init.log.error(format_args!("LDAP connection error: {err}"));
         LoadError::new(err.to_string())
     })?;
@@ -65,8 +67,13 @@ pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError
         .cloned()
         .collect();
     Ok(Box::new(Directory {
-        url: url.to_owned(),
-        service: Mutex::new(service),
+        service: Service::new(
+            url.clone(),
+            &opts["ldap_bind_dn"],
+            &opts["ldap_bind_password"],
+            service,
+        ),
+        url,
         user_dn: opts["ldap_user_dn"].to_owned(),
         group_dn: option(opts, "ldap_group_dn", "").to_owned(),
         user_filter: opts["ldap_user_filter"].to_owned(),
@@ -79,30 +86,19 @@ pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError
     }))
 }
 
-async fn connect(url: &str) -> ldap3::result::Result<Ldap> {
-    let settings = LdapConnSettings::new().set_conn_timeout(Duration::from_secs(60));
-    let (conn, ldap) = LdapConnAsync::with_settings(settings, url).await?;
-    tokio::spawn(async move {
-        let _ = conn.drive().await;
-    });
-    Ok(ldap)
-}
-
-async fn bind(ldap: &mut Ldap, dn: &str, password: &str) -> Result<(), BackendError> {
+async fn bind(ldap: &mut Connection, dn: &str, password: &str) -> Result<(), BackendError> {
     // go-ldap bind.go: Bind denies an empty password before contacting LDAP.
     if password.is_empty() {
         return Err(BackendError::new(
             "LDAP Result Code 206 \"Empty password not allowed by the client\": ldap: empty password not allowed by the client",
         ));
     }
-    ldap.simple_bind(dn, password)
+    ldap.bind(dn, password)
         .await
-        .and_then(ldap3::LdapResult::success)
-        .map(|_| ())
         .map_err(|err| BackendError::new(err.to_string()))
 }
 
-async fn close(ldap: &mut Ldap, log: &Log, operation: &str) {
+async fn close(ldap: &mut Connection, log: &Log, operation: &str) {
     if let Err(err) = ldap.unbind().await {
         log.error(format_args!("LDAP {operation} error: {err}"));
     }
@@ -192,8 +188,6 @@ impl Directory {
             let filter = filter(format, username)?;
             let search = self
                 .service
-                .lock()
-                .await
                 .search(base, Scope::Subtree, &filter, attrs)
                 .await
                 .map_err(|err| BackendError::new(err.to_string()))?;
@@ -243,7 +237,7 @@ impl Backend for Directory {
                 return Ok(false);
             }
             let entry = SearchEntry::construct(entries.swap_remove(0));
-            let mut user = connect(&self.url).await.map_err(|err| {
+            let mut user = Connection::open(&self.url).await.map_err(|err| {
                 self.log
                     .error(format_args!("LDAP user connection error: {err}"));
                 BackendError::new(err.to_string())
@@ -347,6 +341,10 @@ impl Backend for Directory {
 
     // ldap.go: Halt.
     fn halt(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async { close(&mut *self.service.lock().await, &self.log, "cleanup").await })
+        Box::pin(async {
+            if let Err(err) = self.service.close().await {
+                self.log.error(format_args!("LDAP cleanup error: {err}"));
+            }
+        })
     }
 }
