@@ -58,6 +58,7 @@ fn bootstrap_allowed(config: &ServerConfig, envelope: &Path) -> io::Result<bool>
     }
     name.push(".mqx");
     let native_exists = exists(Path::new(&name))?;
+    let stage = mqx_broker::PersistentState::encrypted_bootstrap_path(Path::new(&name));
     name.push(".discarded");
     if exists(Path::new(&name))? {
         return Err(io::Error::new(
@@ -65,13 +66,25 @@ fn bootstrap_allowed(config: &ServerConfig, envelope: &Path) -> io::Result<bool>
             "discarded database in KMS storage directory",
         ));
     }
-    if !native_exists && fs::read_dir(store)?.next().transpose()?.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "initialize encrypted persistence in a dedicated empty directory",
-        ));
+    if !native_exists {
+        let mut empty = true;
+        for entry in fs::read_dir(store)? {
+            let entry = entry?;
+            if Some(entry.file_name().as_os_str()) != stage.file_name()
+                || !entry.file_type()?.is_file()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "initialize encrypted persistence in a dedicated empty directory",
+                ));
+            }
+            empty = false;
+        }
+        // An interrupted first start published the envelope before staging
+        // the initial snapshot. Never substitute a new key for that envelope.
+        return Ok(empty);
     }
-    Ok(!native_exists)
+    Ok(false)
 }
 
 pub(super) async fn unlock(config: &ServerConfig) -> Result<Option<DataKey>, ServerError> {
@@ -85,4 +98,33 @@ pub(super) async fn unlock(config: &ServerConfig) -> Result<Option<DataKey>, Ser
     };
     let create = bootstrap_allowed(config, &kms.envelope_file).map_err(fail)?;
     kms.unlock(create).await.map(Some).map_err(fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_standalone_initialization_requires_the_original_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("data");
+        fs::create_dir(&store).unwrap();
+        let mut config = ServerConfig::default();
+        config.persistence.location = Some(store.clone());
+        let envelope = dir.path().join("wrapped-key");
+        assert!(bootstrap_allowed(&config, &envelope).unwrap());
+        let native = config
+            .persistence
+            .mosquitto_path()
+            .with_added_extension("mqx");
+        let stage = mqx_broker::PersistentState::encrypted_bootstrap_path(&native);
+        fs::write(&stage, b"partial").unwrap();
+        assert!(!bootstrap_allowed(&config, &envelope).unwrap());
+        fs::write(store.join("unrelated"), b"operator data").unwrap();
+        assert_eq!(
+            bootstrap_allowed(&config, &envelope).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(stage).unwrap(), b"partial");
+    }
 }

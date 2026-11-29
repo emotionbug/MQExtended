@@ -137,7 +137,7 @@ pub(crate) fn validate_catalog<'a>(
     let mut names = std::collections::BTreeSet::new();
     let mut hosts = std::collections::BTreeSet::new();
     for binding in bindings {
-        if binding.domain_name.eq_ignore_ascii_case(default.host()) {
+        if dns_matches(default.host(), &binding.domain_name) {
             return Err("An AWS IoT domain cannot reuse the default endpoint hostname");
         }
         if !names.insert(&binding.configuration_name) || !hosts.insert(&binding.domain_name) {
@@ -188,7 +188,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     if !start
         .client_hello()
         .server_name()
-        .is_some_and(|host| host.eq_ignore_ascii_case(&binding.domain_name))
+        .is_some_and(|host| dns_matches(host, &binding.domain_name))
         || !broker.iot_domain_enabled(binding)
     {
         return Err(denied());
@@ -204,8 +204,14 @@ pub(crate) fn reserved(sni: Option<&str>, catalog: &[Binding]) -> bool {
     sni.is_some_and(|name| {
         catalog
             .iter()
-            .any(|binding| name.eq_ignore_ascii_case(&binding.domain_name))
+            .any(|binding| dns_matches(name, &binding.domain_name))
     })
+}
+
+fn dns_matches(host: &str, canonical: &str) -> bool {
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case(canonical)
 }
 
 pub(crate) async fn accept_unbound<S: AsyncRead + AsyncWrite + Unpin>(

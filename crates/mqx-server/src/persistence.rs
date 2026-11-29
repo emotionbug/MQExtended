@@ -45,15 +45,22 @@ impl Persistence {
             return Ok(());
         }
         let path = snapshot_path(fresh);
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(ServerError::File {
-                operation: "Unable to inspect reload persistence destination", path, source,
-            }),
-            Ok(_) => Err(ServerError::Arguments(
-                "Restart to load an existing persistence destination; refusing to overwrite it on reload.".into(),
-            )),
+        for path in [
+            PersistentState::encrypted_bootstrap_path(&path),
+            path,
+            fresh.mosquitto_path(),
+        ] {
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => return Err(ServerError::File {
+                    operation: "Unable to inspect reload persistence destination", path, source,
+                }),
+                Ok(_) => return Err(ServerError::Arguments(
+                    "Restart to load an existing persistence destination; refusing to overwrite it on reload.".into(),
+                )),
+            }
         }
+        Ok(())
     }
 
     pub(super) fn reload(&self, config: PersistenceConfig) {
@@ -106,8 +113,26 @@ impl Persistence {
                 log_restored(counts);
                 return Ok(());
             }
-            Load::Missing if self.key.is_some() => return Ok(()),
             Load::Missing => {
+                if let Some(key) = self.key.clone() {
+                    return file_job(SAVE_FAILED, native.clone(), move || {
+                        PersistentState::initialize_encrypted_snapshot(&native, &key)
+                    })
+                    .await;
+                }
+                let stage = PersistentState::encrypted_bootstrap_path(&native);
+                if database_metadata(&stage)
+                    .map_err(|source| ServerError::File {
+                        operation: RESTORE_FAILED,
+                        path: stage,
+                        source,
+                    })?
+                    .is_some()
+                {
+                    return Err(ServerError::Arguments(
+                        "Encrypted persistence initialization requires storage_kms.".into(),
+                    ));
+                }
                 // A crash after discard but before the next save must not
                 // revive data consumed since the original import.
                 let discarded = discarded_path(&native);
@@ -601,6 +626,10 @@ mod tests {
         assert!(live.check_reload(&next).is_err());
         assert_eq!(fs::read(&other).unwrap(), prior);
         fs::remove_file(other).unwrap();
+        let legacy = next.mosquitto_path();
+        fs::write(&legacy, b"database awaiting import").unwrap();
+        assert!(live.check_reload(&next).is_err());
+        fs::remove_file(legacy).unwrap();
         live.check_reload(&next).unwrap();
         live.reload(next.clone());
         PersistentState::default()
@@ -617,9 +646,29 @@ mod tests {
         let broker = Broker::new(mqx_broker::BrokerConfig::default());
         let key = DataKey::new(&[3; 32]);
         let persistence = Persistence::new(config.persistence.clone(), Some(key.clone()));
+        let stage = PersistentState::encrypted_bootstrap_path(&native);
+        fs::write(&stage, b"interrupted initialization").unwrap();
+        let plain = Persistence::new(config.persistence.clone(), None);
+        assert!(plain.restore(&broker, &config).await.is_err());
+        assert_eq!(fs::read(&stage).unwrap(), b"interrupted initialization");
         persistence.restore(&broker, &config).await.unwrap();
-        assert!(persistence.backup(&broker, false).await.unwrap().is_some());
-        let encrypted = fs::read(&native).unwrap();
+        assert!(!stage.exists());
+        // No autosave or graceful shutdown yet: a crash here must not let the
+        // next process use an unrelated key or downgrade to plaintext.
+        assert!(
+            PersistentState::read_encrypted_snapshot(&native, &key)
+                .unwrap()
+                .is_some()
+        );
+        let first = fs::read(&native).unwrap();
+        assert_eq!(
+            PersistentState::initialize_encrypted_snapshot(&native, &DataKey::new(&[9; 32]))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&native).unwrap(), first);
+        let encrypted = first;
         persistence.restore(&broker, &config).await.unwrap();
 
         let plaintext_path = dir.path().join("plaintext.mqx");

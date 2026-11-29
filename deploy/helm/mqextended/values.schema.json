@@ -50,7 +50,12 @@
         "queue_qos0_messages": { "type": "boolean" },
         "retain_available": { "type": "boolean" },
         "retain_expiry_interval": { "type": "integer", "minimum": 0 },
-        "retain_max_age": { "type": "string", "pattern": "^(never|0|[0-9]+[shdwmy])$" },
+        "retain_max_age": {
+          "oneOf": [
+            { "type": "string", "pattern": "^(never|0|[0-9]+[shdwmy])$" },
+            { "type": "integer", "enum": [0] }
+          ]
+        },
         "sys_interval": { "type": "integer", "minimum": 0 },
         "upgrade_outgoing_qos": { "type": "boolean" }
       }

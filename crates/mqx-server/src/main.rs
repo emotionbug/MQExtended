@@ -496,6 +496,7 @@ fn reload_config(
     path: &Path,
     cli: &Cli,
     bound: &ServerConfig,
+    bound_encrypted_cluster_dir: Option<&Path>,
     persistence: Option<&Persistence>,
 ) -> Result<ServerConfig, ServerError> {
     let mut fresh = ServerConfig::load_for_reload(path)?.with_command_line_ports(&cli.ports);
@@ -505,8 +506,19 @@ fn reload_config(
     }
     if bound.storage_kms != fresh.storage_kms
         || (bound.storage_kms.is_some()
-            && (bound.persistence.enabled != fresh.persistence.enabled
-                || bound.persistence.mosquitto_path() != fresh.persistence.mosquitto_path()))
+            && match (
+                bound_encrypted_cluster_dir,
+                fresh
+                    .cluster
+                    .as_ref()
+                    .map(|cluster| cluster.data_dir.as_path()),
+            ) {
+                (None, None) => {
+                    bound.persistence.enabled != fresh.persistence.enabled
+                        || bound.persistence.mosquitto_path() != fresh.persistence.mosquitto_path()
+                }
+                (old, new) => old != new,
+            })
     {
         return Err(ServerError::Arguments(
             "Changing storage_kms or its persistence path requires a restart.".into(),
@@ -525,7 +537,8 @@ fn reload_config(
             "Changing listeners or per_listener_settings requires a restart.".into(),
         )
     };
-    if bound.per_listener_settings != fresh.per_listener_settings
+    if bound.local_only != fresh.local_only
+        || bound.per_listener_settings != fresh.per_listener_settings
         || bound.listeners.len() != fresh.listeners.len()
     {
         return Err(changed_layout());
@@ -536,8 +549,12 @@ fn reload_config(
         let offset = fresh.listeners[i..]
             .iter()
             .position(|l| {
-                (l.port, &l.host, &l.unix_socket_path, l.protocol)
-                    == (old.port, &old.host, &old.unix_socket_path, old.protocol)
+                l.port == old.port
+                    && l.host == old.host
+                    && l.unix_socket_path == old.unix_socket_path
+                    && l.protocol == old.protocol
+                    && l.socket_domain == old.socket_domain
+                    && l.bind_interface == old.bind_interface
             })
             .ok_or_else(changed_layout)?;
         fresh.listeners.swap(i, i + offset);
@@ -642,6 +659,10 @@ async fn serve_broker(
     };
     let storage_key = storage_key::unlock(&config).await?;
     let cluster = config.cluster.take();
+    let encrypted_cluster_dir = cluster
+        .as_ref()
+        .filter(|_| config.storage_kms.is_some())
+        .map(|cluster| cluster.data_dir.clone());
     let cluster_identity = cluster
         .as_ref()
         .map(|cluster| (cluster.node_id, cluster.state_format));
@@ -912,7 +933,13 @@ async fn serve_broker(
             },
             async |certificates: &mut CertificateReloader| {
                 if let Some(path) = &cli.file {
-                    match reload_config(path, cli, &config, persistence.as_deref()) {
+                    match reload_config(
+                        path,
+                        cli,
+                        &config,
+                        encrypted_cluster_dir.as_deref(),
+                        persistence.as_deref(),
+                    ) {
                         Ok(mut fresh) => {
                             let reloaded_limits = broker_config(&fresh).reloadable_limits();
                             let unapplied = startup_only_changes(&config, &fresh);

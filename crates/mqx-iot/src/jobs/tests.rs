@@ -801,3 +801,117 @@ fn create_job_and_common_tags_use_botocore_wire_shapes() {
     assert_eq!(store.tags(&update, ARN).status, 200);
     assert_eq!(tags(&mut store), json!([]));
 }
+
+#[test]
+fn deleting_a_thing_completes_its_pending_executions_without_reusing_them() {
+    let mut store = crate::Store::default();
+    let mut emitted = Vec::new();
+    let control = |method: &str, path: &str, body: &[u8]| {
+        let mut request = req(CONTROL, "GET", "/jobs", body);
+        request.path = path[1..].split('/').map(str::to_owned).collect();
+        request.action = crate::route_for_service(method, &request.path, CONTROL)
+            .unwrap()
+            .into();
+        request
+    };
+    let mut create = control("POST", "/things/demo", b"{}");
+    create.nonce = [1; 16];
+    assert_eq!(store.apply(&create, &mut emitted).status, 200);
+    let configure = control(
+        "PATCH",
+        "/event-configurations",
+        br#"{"eventConfigurations":{"JOB":{"Enabled":true},"JOB_EXECUTION":{"Enabled":true}}}"#,
+    );
+    assert_eq!(store.apply(&configure, &mut emitted).status, 200);
+    for id in ["rolling", "waiting"] {
+        let job = req(CONTROL, "PUT", &format!("/jobs/{id}"), CREATE_INSTALL);
+        assert_eq!(store.apply(&job, &mut emitted).status, 200);
+    }
+    let start = req(DATA, "PUT", "/things/demo/jobs/$next", b"{}");
+    assert_eq!(
+        payload(&store.apply(&start, &mut emitted).body)["execution"]["jobId"],
+        "rolling"
+    );
+    emitted.clear();
+
+    let mut delete = control("DELETE", "/things/demo", b"");
+    delete.query.insert("expectedVersion".into(), "2".into());
+    let before = rmp_serde::to_vec_named(&store).unwrap();
+    assert_eq!(store.apply(&delete, &mut emitted).status, 409);
+    assert!(emitted.is_empty());
+    assert_eq!(rmp_serde::to_vec_named(&store).unwrap(), before);
+
+    delete.query.clear();
+    delete.now += 1;
+    delete.nonce = [2; 16];
+    assert_eq!(store.apply(&delete, &mut emitted).status, 200);
+    assert_eq!(
+        emitted.iter().map(|e| e.topic.as_str()).collect::<Vec<_>>(),
+        [
+            "$aws/events/jobExecution/rolling/removed",
+            "$aws/events/job/rolling/completed",
+            "$aws/events/jobExecution/waiting/removed",
+            "$aws/events/job/waiting/completed",
+        ]
+    );
+    assert_eq!(payload(&emitted[0].payload)["status"], "REMOVED");
+    assert_eq!(
+        payload(&emitted[1].payload)["jobProcessDetails"]["numberOfRemovedThings"],
+        1
+    );
+    emitted.clear();
+    assert_eq!(store.apply(&delete, &mut emitted).status, 200);
+    assert!(emitted.is_empty());
+
+    let mut restored: crate::Store =
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(&store).unwrap()).unwrap();
+    create.nonce = [3; 16];
+    assert_eq!(restored.apply(&create, &mut emitted).status, 200);
+    let history = req(CONTROL, "GET", "/jobs/rolling/things", b"");
+    let response = restored.apply(&history, &mut emitted);
+    assert_eq!(
+        payload(&response.body)["executionSummaries"][0]["jobExecutionSummary"]["status"],
+        "REMOVED"
+    );
+    let queue = req(DATA, "GET", "/things/demo/jobs", b"");
+    assert_eq!(
+        payload(&restored.apply(&queue, &mut emitted).body),
+        json!({"inProgressJobs": [], "queuedJobs": []})
+    );
+    let old = req(DATA, "GET", "/things/demo/jobs/rolling", b"");
+    assert_eq!(restored.apply(&old, &mut emitted).status, 404);
+    assert!(emitted.is_empty());
+}
+
+#[test]
+fn paginated_jobs_resume_after_the_row_that_supplied_the_cursor_is_deleted() {
+    let mut store = Store::default();
+    let mut emitted = Vec::new();
+    for id in ["c", "a", "b"] {
+        ok(
+            &mut store,
+            req(CONTROL, "PUT", &format!("/jobs/{id}"), CREATE_INSTALL),
+            &mut emitted,
+        );
+    }
+    let mut list = req(CONTROL, "GET", "/things/demo/jobs", b"");
+    list.query.insert("maxResults".into(), "1".into());
+    list.query.insert("status".into(), "QUEUED".into());
+    let page = ok(&mut store, list.clone(), &mut emitted);
+    assert_eq!(page["executionSummaries"][0]["jobId"], "a");
+    list.query.insert(
+        "nextToken".into(),
+        page["nextToken"].as_str().unwrap().into(),
+    );
+
+    let mut delete = req(CONTROL, "DELETE", "/jobs/a", b"");
+    delete.query.insert("force".into(), "true".into());
+    ok(&mut store, delete, &mut emitted);
+    list.query.insert("maxResults".into(), "2".into());
+    let tail = ok(&mut store, list, &mut emitted);
+    let rows = tail["executionSummaries"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["jobId"], "b");
+    assert_eq!(rows[1]["jobId"], "c");
+    assert!(tail.get("nextToken").is_none());
+}

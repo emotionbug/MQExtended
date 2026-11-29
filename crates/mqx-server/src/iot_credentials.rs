@@ -39,7 +39,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::{
     ListenerProtocol, ServerError, TlsConfig,
-    iot_endpoint::parse_authority,
+    iot_endpoint::{https_authority_matches, parse_authority},
     tls::{ListenerAcceptor, acceptor_for},
 };
 
@@ -245,7 +245,7 @@ impl State {
             || !host
                 .next()
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|host| host.eq_ignore_ascii_case(self.address.as_str()))
+                .is_some_and(|host| https_authority_matches(host, self.address.as_str()))
             || host.next().is_some()
             || !request.body().is_end_stream()
             || headers.keys().any(|header| {

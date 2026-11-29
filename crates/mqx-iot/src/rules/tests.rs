@@ -494,3 +494,30 @@ fn oversized_projection_rejects_eligible_effects_without_partial_routing() {
     assert!(!store.evaluate("src", &body, context("", 0), &mut events, &mut work));
     assert!(events.is_empty() && work.is_empty());
 }
+
+#[test]
+fn regex_search_budget_is_shared_and_rolls_back_prior_rule_effects() {
+    let mut store = Store::default();
+    assert_eq!(
+        create(&mut store, "A_emit", config("SELECT * FROM 'src'", "dst")).status,
+        200
+    );
+    let guard = "SELECT * FROM 'src' WHERE regexp_matches(s, pattern)";
+    assert_eq!(
+        create(&mut store, "B_guard", config(guard, "dst")).status,
+        200
+    );
+    let body =
+        serde_json::to_vec(&json!({"s": "x".repeat(70_000), "pattern": "a".repeat(96)})).unwrap();
+    let (mut events, mut work) = run(&store, "src", &body);
+    assert_eq!(events.len(), 1);
+    let previous = events.clone();
+
+    assert_eq!(
+        create(&mut store, "C_guard", config(guard, "dst")).status,
+        200
+    );
+    assert!(!store.evaluate("src", &body, context("", 0), &mut events, &mut work));
+    assert_eq!(events, previous);
+    assert!(work.is_empty());
+}

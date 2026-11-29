@@ -383,7 +383,7 @@ impl Document {
             || self.resources.values().any(
                 |r| matches!(r, Resource::Policy(p) if !role.policies.contains(&p.policy_name)),
             )
-            || matches!(&thing.thing_name, Text::Literal(name) if !valid_name(name, 128) || !name.starts_with(&role.thing_name_prefix))
+            || matches!(&thing.thing_name, Text::Literal(name) if !crate::registry::valid_name(name) || !name.starts_with(&role.thing_name_prefix))
         {
             return Err(denied());
         }
@@ -410,7 +410,7 @@ impl Document {
         let (thing, cert) = self.resources()?;
         let eval = |text, limit| self.evaluate(text, values, certificate, limit);
         let name = eval(&thing.thing_name, 128)?;
-        if !valid_name(&name, 128)
+        if !crate::registry::valid_name(&name)
             || !name.starts_with(&role.thing_name_prefix)
             || name.starts_with(super::CLIENT_PREFIX)
         {

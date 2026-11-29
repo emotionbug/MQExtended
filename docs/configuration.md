@@ -28,6 +28,10 @@ listeners, uses the broker's local-only defaults. An explicit listener with no
 JSON file. Strings do not require special treatment for spaces: for example,
 `"acl_file": "/etc/mqextended/site west.acl"`.
 
+SIGHUP cannot change which addresses a listener binds. Restart to switch
+between explicit listeners and the local-only defaults, or to change
+`socket_domain` or `bind_interface`.
+
 ## Root settings
 
 Use `listeners`, `plugins`, and `bridges` for arrays of declarations. Use a
@@ -104,6 +108,8 @@ Precreate the storage directory and a separate private envelope directory (mode 
 To restrict a KMS grant further, require `kms:EncryptionContext:purpose` to equal `mqextended-storage-at-rest-v1` and `kms:EncryptionContext:store` to equal that node's absolute `envelope_file`. Use distinct envelope paths when sharing a KMS principal across stores. Credentials need not be able to create, rotate or delete KMS keys.
 
 On first start the broker durably saves only the KMS-wrapped data key in `envelope_file`. On restart KMS must unwrap it before the service can run. Back up that file with the encrypted storage and restore it to the **same absolute path**: the encryption context includes the path. Do not delete the envelope, change its KMS key ARN or lose permission to decrypt it. Deleting the KMS key can make backups permanently unreadable. Removing `storage_kms` does not decrypt an existing store.
+
+Before accepting clients, a new standalone broker writes an authenticated empty snapshot; it does not wait for the first autosave to record the encryption mode. If initialization is interrupted after staging begins, restart with the original envelope. On reload, the broker refuses to switch to a destination containing an existing native or Mosquitto database; restart to load that database instead.
 
 The broker keeps the unwrapped data key in process memory while it is running. Revoking KMS access prevents a subsequent start; it does not erase an already running broker's key. Bind credential/key changes by restarting. Authenticated encryption detects modification, not replacement with an older complete backup. Protect backup versions, envelope files and credentials against rollback independently.
 

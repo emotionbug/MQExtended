@@ -6,6 +6,7 @@ mod tests;
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -93,7 +94,10 @@ impl<'a> Payload<'a> {
 
     fn json(&self) -> Option<&Value> {
         self.json
-            .get_or_init(|| serde_json::from_slice(self.raw).ok())
+            .get_or_init(|| {
+                self.charge(self.raw.len())?;
+                serde_json::from_slice(self.raw).ok()
+            })
             .as_ref()
     }
 }
@@ -379,12 +383,18 @@ impl Expr {
                 input.payload.charge(name.len())?;
                 Cow::Borrowed(input.payload.json()?.get(name)?)
             }
-            Self::Member(expr, name) => take_member(expr.eval(input)?, name, None)?,
+            Self::Member(expr, name) => {
+                let target = expr.eval(input)?;
+                input.payload.charge(name.len())?;
+                take_member(target, name, None)?
+            }
             Self::Get(expr, key) => {
                 let target = expr.eval(input)?;
                 let key = key.eval(input)?;
                 if target.is_object() {
-                    take_member(target, key.as_str()?, None)?
+                    let name = key.as_str()?;
+                    input.payload.charge(name.len())?;
+                    take_member(target, name, None)?
                 } else {
                     let index = usize::try_from(coerce_int(&key)?).ok()?;
                     if let Value::String(text) = target.as_ref() {
@@ -505,10 +515,7 @@ impl Op {
                 Some(Value::Bool(false))
             }
             Self::Gt | Self::Ge | Self::Lt | Self::Le => {
-                let ordering = match (integer(left, version), integer(right, version)) {
-                    (Some(left), Some(right)) => left.cmp(&right),
-                    _ => decimal(left)?.partial_cmp(&decimal(right)?)?,
-                };
+                let ordering = numeric_order(left, right)?;
                 Some(Value::Bool(match self {
                     Self::Gt => ordering.is_gt(),
                     Self::Ge => !ordering.is_lt(),
@@ -621,7 +628,7 @@ fn decimal(value: &Value) -> Option<f64> {
         return None;
     }
     let unsigned = value.strip_prefix('-').unwrap_or(value);
-    let len = number_len(unsigned.as_bytes(), false)?;
+    let len = number_len(unsigned.as_bytes())?;
     if len == 0 || len != unsigned.len() {
         return None;
     }
@@ -629,15 +636,30 @@ fn decimal(value: &Value) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+fn numeric_order(left: &Value, right: &Value) -> Option<Ordering> {
+    match (json_integer(left), json_integer(right)) {
+        (Some(left), Some(right)) => Some(left.cmp(&right)),
+        (Some(left), None) => Some(integer_decimal_order(left, decimal(right)?)),
+        (None, Some(right)) => Some(integer_decimal_order(right, decimal(left)?).reverse()),
+        (None, None) => decimal(left)?.partial_cmp(&decimal(right)?),
+    }
+}
+
+fn integer_decimal_order(integer: i128, decimal: f64) -> Ordering {
+    // The JSON integer is at most 64 bits. Compare in integer space so adjacent
+    // integers stay distinct even if they round to the same binary64 value.
+    let truncated = decimal as i128;
+    integer.cmp(&truncated).then_with(|| {
+        (truncated as f64)
+            .partial_cmp(&decimal)
+            .expect("finite decimal")
+    })
+}
+
 fn equal(left: &Value, right: &Value, payload: &Payload<'_>) -> Option<bool> {
     payload.charge(8)?;
     Some(match (left, right) {
-        (Value::Number(a), Value::Number(b)) => match (json_integer(left), json_integer(right)) {
-            (Some(left), Some(right)) => left == right,
-            (Some(left), None) => b.as_f64().and_then(whole) == Some(left),
-            (None, Some(right)) => a.as_f64().and_then(whole) == Some(right),
-            (None, None) => a.as_f64() == b.as_f64(),
-        },
+        (Value::Number(_), Value::Number(_)) => numeric_order(left, right)?.is_eq(),
         (Value::String(left), Value::String(right)) => {
             if left.len() == right.len() {
                 payload.charge(left.len())?;
@@ -1153,7 +1175,7 @@ fn reserved(word: &str) -> bool {
     .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
-fn number_len(bytes: &[u8], plus_exponent: bool) -> Option<usize> {
+fn number_len(bytes: &[u8]) -> Option<usize> {
     let mut len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if len == 0 {
         return Some(0);
@@ -1167,7 +1189,7 @@ fn number_len(bytes: &[u8], plus_exponent: bool) -> Option<usize> {
     }
     if matches!(bytes.get(len), Some(b'e' | b'E')) {
         len += 1;
-        if bytes.get(len) == Some(&b'-') || (plus_exponent && bytes.get(len) == Some(&b'+')) {
+        if matches!(bytes.get(len), Some(b'-' | b'+')) {
             len += 1;
         }
         let digits = bytes[len..]
@@ -1220,7 +1242,7 @@ fn next_token(source: &str) -> Result<(Token<'_>, &str), &'static str> {
             (Token::String(text, '"'), index + 1)
         }
         b'0'..=b'9' => {
-            let len = number_len(bytes, true).ok_or("invalid SQL number literal")?;
+            let len = number_len(bytes).ok_or("invalid SQL number literal")?;
             (Token::Number(&source[..len]), len)
         }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => {

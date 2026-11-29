@@ -34,6 +34,7 @@ use self::{
 };
 use crate::{
     CertIdentity, IotEndpoint, ListenerConfig, ListenerProtocol, ServerError,
+    iot_endpoint::https_authority_matches,
     listener::AuthorizerIdentity,
     tls::{self, ListenerAcceptor},
     transport::{ConnectionStream, Negotiated, NegotiationError},
@@ -132,7 +133,7 @@ impl Client {
         let event = authorizers::event(
             &definition,
             credentials.token.map(str::to_owned),
-            credentials.signature,
+            credentials.signature.as_deref(),
             Some(Tls {
                 server_name: connection.server_name.clone(),
             }),
@@ -342,12 +343,12 @@ async fn negotiate(
     let (_, negotiated) = stream.get_ref();
     let host = authority
         .parse::<hyper::http::uri::Authority>()
-        .ok()
-        .map(|host| host.host().to_owned())
-        .ok_or(NegotiationError::IotAuthorizerUnavailable)?;
+        .map_err(|_| NegotiationError::IotAuthorizerUnavailable)?;
+    let host = host.host();
+    let host = host.strip_suffix('.').unwrap_or(host);
     let sni = negotiated
         .server_name()
-        .filter(|sni| sni.eq_ignore_ascii_case(&host))
+        .filter(|sni| sni.eq_ignore_ascii_case(host))
         .ok_or(NegotiationError::IotAuthorizerUnavailable)?
         .to_owned();
     let mqtt_alpn = negotiated.alpn_protocol() == Some(b"mqtt");
@@ -368,7 +369,7 @@ async fn negotiate(
             if !headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-                .is_some_and(|(_, value)| value.trim_ascii().eq_ignore_ascii_case(authority))
+                .is_some_and(|(_, value)| https_authority_matches(value.trim_ascii(), authority))
             {
                 return None;
             }
@@ -478,7 +479,16 @@ impl IotAuthenticator for Device {
                     return None;
                 }
                 let definition = self.client.resolve(broker, &mqtt_input).ok()?;
-                let context = self.http.as_ref().map(|http| http.context(&definition));
+                let context = if let Some(http) = &self.http {
+                    // The selected authorizer may use a different token key
+                    // than the default inspected above.
+                    if http.credentials(&definition)?.token.is_some() {
+                        return None;
+                    }
+                    Some(http.context(&definition))
+                } else {
+                    None
+                };
                 (
                     &mqtt_input,
                     definition,
@@ -494,7 +504,7 @@ impl IotAuthenticator for Device {
             let event = authorizers::event(
                 &definition,
                 credentials.token.map(str::to_owned),
-                credentials.signature,
+                credentials.signature.as_deref(),
                 Some(Tls {
                     server_name: Some(self.sni.clone()),
                 }),

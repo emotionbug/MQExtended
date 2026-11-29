@@ -179,6 +179,25 @@ fn installed_certificate_must_cover_dns_and_authorize_server_tls() {
     assert!(validate_certificate(cert.der(), WSS_HOST).is_err());
 }
 
+#[test]
+fn default_or_unbound_authority_cannot_alias_a_managed_hostname() {
+    let binding = Binding {
+        configuration_name: "data".into(),
+        domain_name: HTTP_HOST.into(),
+        server_certificate_arn: CERT_ARN.into(),
+        protocol: Protocol::Https,
+        authentication: Authentication::AwsSigv4,
+        security_policy: TLS_POLICY.into(),
+    };
+    let catalog = [binding];
+    for authority in ["api.fixture.test:443", "API.FIXTURE.TEST.:8443"] {
+        assert!(validate_catalog(&catalog, authority).is_err());
+    }
+    assert!(validate_catalog(&catalog, "other.fixture.test:443").is_ok());
+    assert!(reserved(Some("API.FIXTURE.TEST."), &catalog));
+    assert!(!reserved(Some("other.fixture.test."), &catalog));
+}
+
 async fn exercise() {
     let sockets: [_; 5] =
         std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());

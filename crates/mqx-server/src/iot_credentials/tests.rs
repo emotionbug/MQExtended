@@ -631,3 +631,31 @@ fn sts_rejects_caller_shaped_origins_before_loading_explicit_environment() {
         );
     }
 }
+
+#[test]
+fn credentials_host_accepts_the_default_https_port_spelling() {
+    let implicit = "credentials.example.test";
+    let explicit = "credentials.example.test:443";
+    let dedicated = "credentials.example.test:9444";
+    assert!(https_authority_matches(
+        "CREDENTIALS.example.test:443",
+        implicit
+    ));
+    assert!(https_authority_matches(
+        "credentials.example.test",
+        explicit
+    ));
+    assert!(https_authority_matches(
+        "credentials.example.test:9444",
+        dedicated
+    ));
+    assert!(!https_authority_matches(
+        "credentials.example.test",
+        dedicated
+    ));
+    assert!(!https_authority_matches(
+        "credentials.example.test:9444:443",
+        dedicated
+    ));
+    assert!(!https_authority_matches("other.example.test:443", implicit));
+}

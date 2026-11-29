@@ -138,6 +138,11 @@ impl Wal {
                 let (id, bytes) = record?;
                 bytes.open(id.0, key)?.payload()?;
             }
+        } else if let Some(record) = log.read(0, u64::MAX).next() {
+            // This also fences key removal if the storage mode marker was
+            // lost. A valid store never mixes plaintext and encrypted entries.
+            let (_, bytes) = record?;
+            bytes.logical_len(false)?;
         }
         Ok(Self {
             inner: Arc::new(RwLock::new(Some(Inner {
@@ -869,6 +874,10 @@ mod tests {
                 .any(|part| part == ENCRYPTED_ENTRY);
         }
         assert!(has_ciphertext);
+        let error = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, 2, None)
+            .err()
+            .expect("a WAL-only backup must not be opened as plaintext");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         let error = open(DataKey::new(&[8; 32]))
             .err()
             .expect("wrong WAL key must fail");

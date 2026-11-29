@@ -92,6 +92,32 @@ fn json_requires_an_object_typed_values_and_unique_known_keys() {
 }
 
 #[test]
+fn storage_kms_optional_fields_must_be_omitted_not_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid = json!({
+        "persistence": true,
+        "storage_kms": {
+            "region": "us-east-1",
+            "key_arn": "arn:aws:kms:us-east-1:123456789012:key/01234567-89ab-cdef-0123-456789abcdef",
+            "origin": "https://127.0.0.1:9443",
+            "envelope_file": dir.path().join("standalone.json"),
+            "credentials": {
+                "access_key_id_env": "MQX_KMS_ACCESS_KEY_ID",
+                "secret_access_key_env": "MQX_KMS_SECRET_ACCESS_KEY",
+            },
+        },
+    });
+    assert!(parse(&valid).storage_kms.is_some());
+
+    let mut null_ca = valid.clone();
+    null_ca["storage_kms"]["ca_file"] = Value::Null;
+    reject(&null_ca);
+    let mut null_token = valid;
+    null_token["storage_kms"]["credentials"]["session_token_env"] = Value::Null;
+    reject(&null_token);
+}
+
+#[test]
 fn rejects_invalid_global_and_listener_values() {
     for input in [
         json!({"user":""}),

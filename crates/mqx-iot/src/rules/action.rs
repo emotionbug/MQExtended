@@ -169,7 +169,7 @@ impl Action {
                         confirmation.as_str().unwrap(),
                     )
                 {
-                    return Err("confirmationUrl must be a URL prefix on the same origin");
+                    return Err("confirmationUrl must cover the action URL on the same origin");
                 }
             } else if !templates.is_empty() {
                 return Err("a dynamic HTTP action URL requires confirmationUrl");
@@ -364,7 +364,8 @@ fn valid_target(field: &str, value: &str) -> bool {
                 name(resource, 64)
             }
         }),
-        "url" | "confirmationUrl" => https_uri(value).is_some(),
+        "url" => https_uri(value).is_some(),
+        "confirmationUrl" => crate::destinations::confirmation_uri(value).is_some(),
         _ => unreachable!(),
     }
 }
@@ -581,9 +582,8 @@ fn queue_url(value: &str) -> bool {
 }
 
 fn confirmation_matches(url: &str, confirmation: &str) -> bool {
-    url.starts_with(confirmation)
-        && https_uri(url).and_then(|uri| uri.authority().cloned())
-            == https_uri(confirmation).and_then(|uri| uri.authority().cloned())
+    crate::destinations::confirmation_uri(confirmation)
+        .is_some_and(|base| crate::destinations::within_scope(url, &base))
 }
 
 #[cfg(test)]

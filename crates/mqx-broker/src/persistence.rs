@@ -264,14 +264,30 @@ impl PersistentState {
     /// libcommon/file_common.c: mosquitto_write_file preserves the previous
     /// database until the replacement has been written and synced.
     pub fn write_snapshot(&self, path: &Path) -> io::Result<()> {
-        self.write_snapshot_with_key(path, None)
+        self.write_snapshot_with_key(path, None, false)
     }
 
     pub fn write_encrypted_snapshot(&self, path: &Path, key: &DataKey) -> io::Result<()> {
-        self.write_snapshot_with_key(path, Some(key))
+        self.write_snapshot_with_key(path, Some(key), false)
     }
 
-    fn write_snapshot_with_key(&self, path: &Path, key: Option<&DataKey>) -> io::Result<()> {
+    /// Reserved for the uncommitted, empty first image; never used for autosave.
+    pub fn encrypted_bootstrap_path(path: &Path) -> std::path::PathBuf {
+        path.with_added_extension("kms-init")
+    }
+
+    /// Establish the key and storage mode before admitting traffic. Never
+    /// replace a snapshot another process installed during initialization.
+    pub fn initialize_encrypted_snapshot(path: &Path, key: &DataKey) -> io::Result<()> {
+        Self::default().write_snapshot_with_key(path, Some(key), true)
+    }
+
+    fn write_snapshot_with_key(
+        &self,
+        path: &Path,
+        key: Option<&DataKey>,
+        initialize: bool,
+    ) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -279,18 +295,27 @@ impl PersistentState {
         // libcommon/file_common.c: mosquitto_write_file unlinks a fixed
         // staging name before opening it, since it may alias the live image.
         // Exclusive creation prevents following a newly appeared symlink.
-        let mut name = path
-            .file_name()
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .to_os_string();
-        name.push(".new");
-        match std::fs::remove_file(parent.join(&name)) {
+        #[cfg(unix)]
+        let directory = File::open(parent)?;
+        let staging = if initialize {
+            // Serialize initializers, including recovery of an interrupted
+            // first write. An old .kms-init cannot contain committed MQTT data.
+            #[cfg(unix)]
+            directory.try_lock()?;
+            if path.try_exists()? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Self::encrypted_bootstrap_path(path)
+        } else {
+            path.with_added_extension("new")
+        };
+        match std::fs::remove_file(&staging) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
         let mut temporary = tempfile::Builder::new()
-            .prefix(&name)
+            .prefix(staging.file_name().ok_or(io::ErrorKind::InvalidInput)?)
             .rand_bytes(0)
             .tempfile_in(parent)?;
         #[cfg(unix)]
@@ -316,11 +341,11 @@ impl PersistentState {
         writer.flush()?;
         drop(writer);
         temporary.as_file().sync_all()?;
-        // Open the directory before replacement so a failed open leaves the
-        // old image intact, and a later rename of the directory cannot redirect sync.
-        #[cfg(unix)]
-        let directory = File::open(parent)?;
-        temporary.persist(path)?;
+        if initialize {
+            temporary.persist_noclobber(path)?;
+        } else {
+            temporary.persist(path)?;
+        }
         #[cfg(unix)]
         directory.sync_all()?;
         Ok(())

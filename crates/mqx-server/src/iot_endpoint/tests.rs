@@ -133,6 +133,7 @@ fn credential_provider_discovery_uses_only_its_configured_authority() {
 
 struct Client {
     addr: SocketAddr,
+    authority: String,
     tls: TlsConnector,
     credential: sigv4::Credential,
 }
@@ -148,7 +149,7 @@ impl Client {
         let request = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, self.addr.to_string())
+            .header(header::HOST, &self.authority)
             .body(Full::new(Bytes::from_static(payload)))
             .unwrap();
         let (mut parts, body) = request.into_parts();
@@ -207,7 +208,7 @@ async fn signed_https_checks_scope_before_committing_to_broker() {
     };
     let config = dir.path().join("iot.json");
     fs::write(&config, json!({
-        "endpoint_address": addr.to_string(), "bind": addr,
+        "endpoint_address": "localhost:443", "bind": addr,
         "certfile": "server.pem", "keyfile": "server.key",
         "region": "us-east-1", "account": "123456789012",
         "credentials": [{
@@ -257,20 +258,29 @@ async fn signed_https_checks_scope_before_committing_to_broker() {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let client = Client {
+    let mut client = Client {
         addr,
+        authority: "localhost:8443".into(),
         tls: TlsConnector::from(Arc::new(tls)),
         credential,
     };
 
     let endpoint = "/endpoint?endpointType=iot%3AData-ATS";
+    assert_eq!(
+        client
+            .send(client.signed(Method::GET, endpoint, "iot", b""))
+            .await
+            .0,
+        403
+    );
+    client.authority = "localhost".into();
     let (status, body) = client
         .send(client.signed(Method::GET, endpoint, "iot", b""))
         .await;
     assert_eq!(status, 200);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        json!({"endpointAddress": addr.to_string()})
+        json!({"endpointAddress": "localhost:443"})
     );
     let jobs_endpoint = client.signed(Method::GET, "/endpoint?endpointType=iot%3AJobs", "iot", b"");
     assert_eq!(client.send(jobs_endpoint).await.0, 200);

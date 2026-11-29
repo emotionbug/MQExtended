@@ -57,6 +57,45 @@ fn math_uses_aws_argument_order_radical_domain_and_logarithm_bases() {
 }
 
 #[test]
+fn numeric_comparisons_preserve_integers_beyond_binary64_precision() {
+    let sql = "SELECT i > d AS greater, d < i AS less, i = d AS same_rounded, d = n AS equal, \
+        -1 > -1.25 AS signed, 1 < 1.25 AS fractional, sqrt('1e+2') AS root";
+    let body = br#"{"i":18014398509481985,"d":18014398509481984.0,"n":18014398509481984}"#;
+    for version in [Version::V1, Version::V2] {
+        assert_projection(
+            sql,
+            version,
+            body,
+            json!({
+                "greater":true, "less":true, "same_rounded":false, "equal":true,
+                "signed":true, "fractional":true,
+                "root":if matches!(version, Version::V1) { json!(10.0) } else { json!(10) }
+            }),
+        );
+    }
+}
+
+#[test]
+fn dynamic_object_keys_count_against_the_shared_work_budget() {
+    let key = "x".repeat(60_000);
+    let raw = serde_json::to_vec(&json!({"obj": {(key.clone()): 1}, "key": key})).unwrap();
+    let payload = Payload::new(&raw);
+    let input = Input {
+        payload: &payload,
+        topic: "",
+        account: "123456789012",
+        client_id: "device",
+        now: 0,
+        version: Version::V2,
+    };
+    let query = Query::parse("SELECT * WHERE get(obj, key) = 0", Version::V2).unwrap();
+    for _ in 0..150 {
+        assert!(matches!(query.project(&input), Ok(None)));
+    }
+    assert!(payload.limit_exceeded());
+}
+
+#[test]
 fn regex_uses_search_and_expands_captures_from_the_original_message() {
     let sql = "SELECT regexp_matches(1234, '23') AS found, regexp_matches('zz', 'a') AS absent, \
         regexp_substr(s, pattern) AS first, regexp_replace(s, '(a)(.)', '$2/$1') AS swapped, \

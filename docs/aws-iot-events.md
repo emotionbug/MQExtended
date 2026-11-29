@@ -21,13 +21,13 @@ aws iot describe-event-configurations \
 | `THING_GROUP_MEMBERSHIP` | `thingGroupMembership/thingGroup/{group}/thing/{thing}/{added,removed}` |
 | `THING_GROUP_HIERARCHY` | `thingGroupHierarchy/thingGroup/{parent}/childThingGroup/{child}/{added,removed}` |
 | `JOB` | `job/{jobId}/{completed,canceled,deleted}` |
-| `JOB_EXECUTION` | `jobExecution/{jobId}/{succeeded,failed,rejected,canceled,deleted}` |
+| `JOB_EXECUTION` | `jobExecution/{jobId}/{succeeded,failed,rejected,canceled,removed,deleted}` |
 
 To receive events, connect via the AWS IoT MQTT listener and allow `iot:Subscribe` for the event filter and `iot:Receive` for the corresponding topics. Events are non-retained JSON published at QoS 1. Deduplicate by `eventId`; it is stable when the same command is replayed.
 
 Registry payload timestamps are in Unix milliseconds. Resource and relationship IDs match between add and remove events for the same resource or relationship. Type deprecation and undeprecation produce type update events. Tag edits, no-ops, rejected operations, and rolled-back provisioning mutations do not produce registry events.
 
-Jobs monitoring events describe committed job or execution transitions. They are separate from the device's private Jobs replies and notifications under `$aws/things/`. The local Jobs service does not emit progress, timed-out, or removed monitoring events for transitions it does not perform.
+Jobs monitoring events describe committed job or execution transitions. They are separate from the device's private Jobs replies and notifications under `$aws/things/`. Deleting a thing marks its pending executions as `REMOVED` and completes any uncanceled job with no pending executions left. A newly registered thing with the same name does not inherit those executions.
 
 `POLICY`, `CERTIFICATE`, and `CA_CERTIFICATE` are not configurable through this API. Enabling any of them rejects the entire update; they always read as disabled here.
 

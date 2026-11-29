@@ -11,7 +11,7 @@ use hyper::{
         uri::{Authority, Parts, PathAndQuery, Scheme},
     },
 };
-use mqx_iot::sigv4::sign;
+use mqx_iot::{destinations, sigv4::sign};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
@@ -239,9 +239,9 @@ pub(super) fn request(
             Resource::Webhook { url, target },
         ) => {
             if enable_batching
-                || confirmation_url.as_deref().is_some_and(|prefix| {
-                    prefix.len() < "https://".len() + binding.authority.as_str().len()
-                        || !url.starts_with(prefix)
+                || confirmation_url.as_deref().is_some_and(|confirmation| {
+                    !destinations::confirmation_uri(confirmation)
+                        .is_some_and(|base| destinations::within_scope(url, &base))
                 })
             {
                 return Err(DeliveryError::Action);

@@ -544,9 +544,15 @@ impl Store {
             event
                 .principal_id
                 .and_then(|name| lookup(Target::PrincipalId, name)),
-            self.levels
-                .get(&Target::SourceIp)
-                .and_then(|entries| entries.get(&event.source_ip?.to_string()).copied()),
+            self.levels.get(&Target::SourceIp).and_then(|entries| {
+                let ip = event.source_ip?;
+                // Match IPv4 clients identically on native IPv4 and dual-stack sockets.
+                let alternate = match ip {
+                    IpAddr::V4(ip) => Some(IpAddr::V6(ip.to_ipv6_mapped())),
+                    IpAddr::V6(ip) => ip.to_ipv4_mapped().map(IpAddr::V4),
+                };
+                ip_level(entries, ip).max(alternate.and_then(|ip| ip_level(entries, ip)))
+            }),
             self.levels.get(&Target::ThingGroup).and_then(groups),
         ]
         .into_iter()
@@ -583,6 +589,17 @@ impl Store {
             destination_generation: Some(options.generation),
         })
     }
+}
+
+fn ip_level(entries: &BTreeMap<String, Level>, ip: IpAddr) -> Option<Level> {
+    use std::io::Write as _;
+
+    let mut buffer = [0_u8; 39]; // Eight groups of four hex digits plus seven colons.
+    let mut remaining = buffer.as_mut_slice();
+    write!(remaining, "{ip}").expect("IP address fits in the buffer");
+    let length = 39 - remaining.len();
+    let key = std::str::from_utf8(&buffer[..length]).expect("IP address is ASCII");
+    entries.get(key).copied()
 }
 
 fn invalid(message: &'static str) -> Response {

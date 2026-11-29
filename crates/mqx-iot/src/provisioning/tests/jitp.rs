@@ -323,6 +323,122 @@ fn named_jitp_enforces_type_role_and_current_enabled_version() {
 }
 
 #[test]
+fn reenrolling_the_same_certificate_creates_a_new_thing_identity() {
+    let service = roles_only();
+    let mut store = registry_with_sensor_type();
+    let (ca, ca_key) = certificate(&name("JITP issuer"), None);
+    let ca_id = certificate_id(&ca.to_der().unwrap());
+    let config = json!({"roleArn": ROLE, "templateBody": template_body(&[]).to_string()});
+    value(authorized_ca(
+        &mut store,
+        &service,
+        register_ca(&ca, config),
+    ));
+    policy(&mut store, "factory-policy");
+    let der = leaf(&ca, &ca_key, THING, true, false);
+    let id = certificate_id(&der);
+    let path = &["certificates", id.as_str()];
+    let mut events = Vec::new();
+
+    let attempt = Attempt::new(&ca_id, &der, Some(&service));
+    let persisted = rmp_serde::to_vec(&attempt).unwrap();
+    let legacy = rmp_serde::to_vec(&(&ca_id, &der, Some(service.roles()))).unwrap();
+    let legacy: Attempt = rmp_serde::from_slice(&legacy).unwrap();
+    assert!(legacy.nonce.is_none());
+    let mut replica: crate::Store = rmp_serde::from_slice(&snapshot(&store)).unwrap();
+    assert!(store.apply_jitr(attempt, None, NOW, (REGION, ACCOUNT), &mut events));
+    assert!(replica.apply_jitr(
+        rmp_serde::from_slice(&persisted).unwrap(),
+        None,
+        NOW,
+        (REGION, ACCOUNT),
+        &mut events,
+    ));
+    let first = store.registry.thing_id(THING).unwrap().to_owned();
+    assert_eq!(replica.registry.thing_id(THING), Some(first.as_str()));
+
+    let delete_thing = request("DeleteThing", &["things", THING], Value::Null);
+    assert_eq!(
+        store.apply(&delete_thing, &mut events),
+        Response::empty(200)
+    );
+    let mut deactivate = request("UpdateCertificate", path, Value::Null);
+    deactivate
+        .query
+        .insert("newStatus".into(), "INACTIVE".into());
+    assert_eq!(store.apply(&deactivate, &mut events), Response::empty(200));
+    let mut delete_cert = request("DeleteCertificate", path, Value::Null);
+    delete_cert
+        .query
+        .insert("forceDelete".into(), "true".into());
+    assert_eq!(store.apply(&delete_cert, &mut events), Response::empty(200));
+
+    let retry = Attempt::new(&ca_id, &der, Some(&service));
+    assert!(store.apply_jitr(retry, None, NOW, (REGION, ACCOUNT), &mut events));
+    assert_ne!(store.registry.thing_id(THING), Some(first.as_str()));
+}
+
+#[test]
+fn inline_jitp_accepts_exact_existing_resource_names_with_punctuation() {
+    let role = "arn:aws:iam::123456789012:role/factory.enrollment";
+    let thing = "factory:sensor";
+    let group = "factory:group";
+    let thing_type = "factory:type";
+    let policy_name = "factory+policy";
+    let settings = serde_json::from_value(json!({
+        "roles": {(role): {
+            "thing_name_prefix": "factory:", "thing_types": [thing_type],
+            "thing_groups": [group], "policies": [policy_name],
+        }},
+    }))
+    .unwrap();
+    let service = Service::new(None, settings, ACCOUNT).unwrap();
+    let mut store = crate::Store::default();
+    let mut events = Vec::new();
+    for (action, collection, name) in [
+        ("CreateThingType", "thing-types", thing_type),
+        ("CreateThingGroup", "thing-groups", group),
+    ] {
+        value(store.apply(
+            &request(action, &[collection, name], json!({})),
+            &mut events,
+        ));
+    }
+    policy(&mut store, policy_name);
+    let mut body = template_body(&[group]);
+    body["Resources"]["thing"]["Properties"]["ThingTypeName"] = json!(thing_type);
+    body["Resources"]["policy"]["Properties"]["PolicyName"] = json!(policy_name);
+    let config = json!({"roleArn": role, "templateBody": body.to_string()});
+    let (ca, ca_key) = certificate(&name("JITP issuer"), None);
+    let ca_id = certificate_id(&ca.to_der().unwrap());
+    value(authorized_ca(
+        &mut store,
+        &service,
+        register_ca(&ca, config),
+    ));
+    let der = leaf(&ca, &ca_key, thing, true, false);
+    let attempt = Attempt::new(&ca_id, &der, Some(&service));
+    assert!(store.apply_jitr(attempt, None, NOW, (REGION, ACCOUNT), &mut events));
+    let described = request("DescribeThing", &["things", thing], Value::Null);
+    assert_eq!(
+        value(store.apply(&described, &mut events))["thingTypeName"],
+        thing_type
+    );
+    assert_eq!(store.registry.thing_groups(thing), [group]);
+    let id = certificate_id(&der);
+    let target = arn(REGION, ACCOUNT, "cert", &id);
+    let attached = request(
+        "ListAttachedPolicies",
+        &["attached-policies", &target],
+        Value::Null,
+    );
+    assert_eq!(
+        value(store.apply(&attached, &mut events))["policies"][0]["policyName"],
+        policy_name
+    );
+}
+
+#[test]
 fn inline_jitp_rejects_partial_privilege_and_preserves_manual_registration() {
     let service = roles_only();
     let mut store = registry_with_sensor_type();

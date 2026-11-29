@@ -212,6 +212,44 @@ fn policy_versions_and_attachments_survive_snapshot_round_trips() {
 }
 
 #[test]
+fn policy_modification_dates_do_not_roll_back_between_requests() {
+    let mut store = Store::default();
+    assert_eq!(create(&mut store, "p", ALLOW_ALL).status, 200);
+    let mut version = req(
+        "POST",
+        &["policies", "p", "version"],
+        json!({"policyDocument": DENY_ALL}),
+    );
+    version.now += 10;
+    let modified = version.now;
+    assert_eq!(data(&request(&mut store, &version))["policyVersionId"], "2");
+    version.now -= 1;
+    assert_eq!(data(&request(&mut store, &version))["policyVersionId"], "3");
+    let policy = req("GET", &["policies", "p"], Value::Null);
+    assert_eq!(
+        data(&request(&mut store, &policy))["lastModifiedDate"],
+        modified
+    );
+
+    let set_default = req("PATCH", &["policies", "p", "version", "2"], Value::Null);
+    assert_eq!(request(&mut store, &set_default), Response::empty(200));
+    for id in ["1", "2"] {
+        let response = apply(
+            &mut store,
+            "GET",
+            &["policies", "p", "version", id],
+            Value::Null,
+        );
+        assert_eq!(data(&response)["lastModifiedDate"], modified);
+    }
+    let delete = req("DELETE", &["policies", "p", "version", "1"], Value::Null);
+    assert_eq!(request(&mut store, &delete), Response::empty(200));
+    let policy = data(&request(&mut store, &policy));
+    assert_eq!(policy["lastModifiedDate"], modified);
+    assert_eq!(policy["defaultVersionId"], "2");
+}
+
+#[test]
 fn policy_version_limit_does_not_reuse_ids() {
     let mut store = Store::default();
     assert_eq!(create(&mut store, "p", ALLOW_ALL).status, 200);

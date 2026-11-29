@@ -658,7 +658,8 @@ impl Binding {
                 .await
                 .map_err(|_| DeliveryError::Exchange)?;
             let status = response.status();
-            let accepted = if self.selector().0 == Service::Lambda {
+            let service = self.selector().0;
+            let accepted = if service == Service::Lambda {
                 status == hyper::StatusCode::ACCEPTED
             } else {
                 status.is_success()
@@ -679,7 +680,7 @@ impl Binding {
                 || matches!(status.as_u16(), 408 | 425 | 429)
                 || self.signing.is_some()
                     && status.as_u16() == 400
-                    && aws_retryable(response).await;
+                    && aws_retryable(service, response).await;
             Err(DeliveryError::Status {
                 status: status.as_u16(),
                 retryable,
@@ -707,7 +708,7 @@ fn tls(ca_file: Option<&Path>) -> Result<SslConnector, DeliveryError> {
     create().map_err(|_| DeliveryError::Configuration("unable to configure connector TLS trust"))
 }
 
-async fn aws_retryable(response: hyper::Response<hyper::body::Incoming>) -> bool {
+async fn aws_retryable(service: Service, response: hyper::Response<hyper::body::Incoming>) -> bool {
     if ["x-amzn-errortype", "x-amzn-query-error"]
         .iter()
         .any(|name| {
@@ -720,22 +721,54 @@ async fn aws_retryable(response: hyper::Response<hyper::body::Incoming>) -> bool
     {
         return true;
     }
-    // AWS JSON 1.0 can communicate the error code in __type instead of a header.
-    #[derive(Deserialize)]
-    struct ErrorBody<'a> {
-        #[serde(rename = "__type")]
-        error_type: Option<&'a str>,
-    }
     let Ok(body) = Limited::new(response.into_body(), 16 * 1024)
         .collect()
         .await
     else {
         return false;
     };
-    serde_json::from_slice::<ErrorBody<'_>>(&body.to_bytes())
+    let body = body.to_bytes();
+    if matches!(
+        service,
+        Service::Sns | Service::Extended(Kind::CloudwatchMetric | Kind::CloudwatchAlarm)
+    ) && query_retryable(&body)
+    {
+        return true;
+    }
+    // AWS JSON 1.0 can communicate the error code in __type instead of a header.
+    #[derive(Deserialize)]
+    struct ErrorBody<'a> {
+        #[serde(rename = "__type")]
+        error_type: Option<&'a str>,
+    }
+    serde_json::from_slice::<ErrorBody<'_>>(&body)
         .ok()
         .and_then(|error| error.error_type)
         .is_some_and(aws_retryable_code)
+}
+
+fn query_retryable(body: &[u8]) -> bool {
+    let Ok(xml) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let Ok(document) = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 64,
+            entity_resolver: None,
+        },
+    ) else {
+        return false;
+    };
+    let root = document.root_element();
+    root.has_tag_name("ErrorResponse")
+        && root
+            .children()
+            .find(|node| node.has_tag_name("Error"))
+            .and_then(|error| error.children().find(|node| node.has_tag_name("Code")))
+            .and_then(|code| code.text())
+            .is_some_and(aws_retryable_code)
 }
 
 fn aws_retryable_code(value: &str) -> bool {
@@ -753,6 +786,7 @@ fn aws_retryable_code(value: &str) -> bool {
             | "TransactionConflictException"
             | "ExecutionLimitExceeded"
             | "KmsThrottlingException"
+            | "KMSThrottling"
             | "KMSThrottlingException"
     )
 }

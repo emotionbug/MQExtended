@@ -210,6 +210,21 @@ pub(crate) fn throttled() -> Response {
 }
 
 pub(crate) fn publish(request: Request) -> Result<Message, Response> {
+    if request.query.keys().any(|name| {
+        !matches!(
+            name.as_str(),
+            "qos"
+                | "retain"
+                | "messageExpiry"
+                | "contentType"
+                | "responseTopic"
+                | "x-amz-mqtt5-payload-format-indicator"
+                | "x-amz-mqtt5-correlation-data"
+                | "x-amz-mqtt5-user-properties"
+        )
+    }) {
+        return Err(invalid("Unsupported Publish parameter"));
+    }
     let topic = request.path.get(1..).unwrap_or_default().join("/");
     if aws_topic(&topic) && !valid_ingest(&topic) {
         return Err(forbidden("This MQTT topic is owned by AWS IoT"));
@@ -432,6 +447,9 @@ pub(crate) fn get_retained(
     retained: &Retained,
     max_age: Option<Duration>,
 ) -> Response {
+    if !request.query.is_empty() || !request.body.is_empty() {
+        return invalid("GetRetainedMessage does not take query parameters or a body");
+    }
     let topic = request.path.get(1..).unwrap_or_default().join("/");
     if !mqtt_string(&topic) || validate_topic_name(&topic).is_err() {
         return invalid("Invalid MQTT topic");
@@ -480,6 +498,14 @@ pub(crate) fn list_retained(
     retained: &Retained,
     max_age: Option<Duration>,
 ) -> Response {
+    if !request.body.is_empty()
+        || request
+            .query
+            .keys()
+            .any(|name| !matches!(name.as_str(), "maxResults" | "nextToken"))
+    {
+        return invalid("Unsupported ListRetainedMessages request");
+    }
     let limit = match request.query.get("maxResults") {
         Some(value) => match value
             .parse::<usize>()

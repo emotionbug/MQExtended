@@ -1631,6 +1631,11 @@ async fn standalone_iot_snapshot_keeps_shadow_and_retained_state() {
         request.query.insert("retain".into(), "true".into());
         assert_eq!(first.iot_request(request).await.unwrap().status, 200);
     }
+    // Unknown fields must not silently change how (or how long) a message is retained.
+    let mut invalid = iot_request("Publish", &["topics", "telemetry/a"], b"replacement");
+    invalid.query.insert("retain".into(), "true".into());
+    invalid.query.insert("messageExpirY".into(), "15".into());
+    assert_eq!(first.iot_request(invalid).await.unwrap().status, 400);
     let (changes, image) = first.persistence_snapshot(false).unwrap();
     assert!(changes >= 3);
     let dir = tempfile::tempdir().unwrap();

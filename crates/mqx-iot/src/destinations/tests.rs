@@ -217,6 +217,35 @@ fn list_pagination_and_unsupported_configurations() {
 }
 
 #[test]
+fn rule_creation_uses_the_same_origin_and_path_scope_as_dispatch() {
+    let mut store = crate::Store::default();
+    let mut events = Vec::new();
+    let confirmation = "https://hooks.example.test:443/rules/";
+    for (name, url, status) in [
+        ("base", "https://hooks.example.test/rules", 200),
+        (
+            "child",
+            "https://hooks.example.test/rules/data?source=rule",
+            200,
+        ),
+        ("neighbor", "https://hooks.example.test/rules-v2", 400),
+    ] {
+        let r = req(
+            "CreateTopicRule",
+            &["rules", name],
+            &serde_json::to_vec(&json!({
+                "sql": "SELECT * FROM 'demo/event'",
+                "actions": [{"http": {"url": url, "confirmationUrl": confirmation}}],
+            }))
+            .unwrap(),
+            10,
+            1,
+        );
+        assert_eq!(store.apply(&r, &mut events).status, status);
+    }
+}
+
+#[test]
 fn store_stamps_current_generation_and_rejects_stale_and_manual_bypass() {
     let mut store = crate::Store::default();
     let mut events = Vec::new();

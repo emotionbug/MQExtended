@@ -559,3 +559,53 @@ fn list_names_uses_a_scoped_cursor_and_omits_classic_and_deleted_shadows() {
         json!({"results":[],"timestamp":5})
     );
 }
+
+#[test]
+fn shadow_writes_reclaim_expired_tombstones_in_bounded_batches_after_restore() {
+    let mut store = Store::default();
+    for i in 0..MAX_EXPIRATIONS_PER_WRITE + 2 {
+        let path = format!("/things/old{i:03}/shadow");
+        let mut update = request("POST", &path, 1);
+        update.body = br#"{"state":{}}"#.into();
+        assert_eq!(apply(&mut store, &update).0.status, 200);
+        assert_eq!(
+            apply(&mut store, &request("DELETE", &path, 2)).0.status,
+            200
+        );
+    }
+    let path = "/things/recreated/shadow";
+    let mut update = request("POST", path, 3);
+    update.body = br#"{"state":{}}"#.into();
+    assert_eq!(apply(&mut store, &update).0.status, 200);
+    assert_eq!(apply(&mut store, &request("DELETE", path, 4)).0.status, 200);
+    update.now = 5;
+    assert_eq!(doc(&apply(&mut store, &update).0.body)["version"], 2);
+
+    let bytes = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(store.tombstones, restored.tombstones);
+    assert_eq!(restored.tombstones.len(), MAX_EXPIRATIONS_PER_WRITE + 2);
+    let boundary = 2 + VERSION_LIFETIME;
+    update.now = boundary - 1;
+    assert_eq!(apply(&mut restored, &update).0.status, 200);
+    update.now = boundary;
+    update.body = br#"{"state":{},"version":1}"#.into();
+    assert_eq!(apply(&mut restored, &update).0.status, 409);
+    assert_eq!(restored.tombstones.len(), MAX_EXPIRATIONS_PER_WRITE + 2);
+
+    update.body = br#"{"state":{}}"#.into();
+    assert_eq!(apply(&mut restored, &update).0.status, 200);
+    assert_eq!(restored.tombstones.len(), 2);
+    assert!(restored.shadows(&update, "old000").is_none());
+    assert!(restored.shadows(&update, "old065").is_some());
+    update.now = boundary + 2;
+    assert_eq!(apply(&mut restored, &update).0.status, 200);
+    assert!(restored.tombstones.is_empty());
+    assert!(restored.shadows(&update, "old065").is_none());
+    assert_eq!(
+        doc(&apply(&mut restored, &request("GET", path, update.now))
+            .0
+            .body)["version"],
+        5
+    );
+}

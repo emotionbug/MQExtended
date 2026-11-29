@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import secrets
+import signal
 import socket
 import ssl
 import subprocess
@@ -175,6 +176,22 @@ def exercise(root, server, cluster):
     payload = b'sensitive-retained-payload:' + secrets.token_hex(48).encode()
     with broker(work, env) as p:
         mqtt_session(p, listen, topic, payload, True)
+        if not cluster:
+            # Publish is acknowledged but there has been no autosave or shutdown.
+            # The storage mode must already be durable across an abrupt stop.
+            assert (data / 'mosquitto.db.mqx').is_file()
+        else:
+            other = work / 'other-data'
+            changed = {**config, 'cluster': {**config['cluster'], 'data_dir': str(other)}}
+            path.write_text(json.dumps(changed))
+            p.send_signal(signal.SIGHUP)
+            end = time.monotonic() + 5
+            while 'Changing storage_kms or its persistence path requires a restart' not in (work / 'server.log').read_text():
+                if time.monotonic() >= end:
+                    raise AssertionError((work / 'server.log').read_text())
+                time.sleep(.05)
+            assert not other.exists()
+            path.write_text(json.dumps(config))
     assert envelope.is_file() and envelope.stat().st_mode & 0o777 == 0o600
     wrapped = json.loads(envelope.read_bytes())['ciphertext_blob']
     owner, material = server.keys[wrapped]

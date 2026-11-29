@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use mqx_iot::authorizers::{
     Definition, Http, NAME_FIELD, PUBLISH_HEADER_FIELDS, PUBLISH_QUERY_FIELDS, SIGNATURE_FIELD,
@@ -23,8 +23,8 @@ impl Query {
                     return None;
                 }
                 let (key, value) = component.split_once('=')?;
-                let key = decode(key)?;
-                let value = decode(value)?;
+                let key = decode(key)?.into_owned();
+                let value = decode(value)?.into_owned();
                 if key.is_empty()
                     || key.len() > 256
                     || key.chars().any(char::is_control)
@@ -68,7 +68,7 @@ impl Query {
     }
 }
 
-fn decode(value: &str) -> Option<String> {
+fn decode(value: &str) -> Option<Cow<'_, str>> {
     for (i, bytes) in value.as_bytes().iter().enumerate() {
         if *bytes == b'%'
             && !value
@@ -79,10 +79,7 @@ fn decode(value: &str) -> Option<String> {
             return None;
         }
     }
-    percent_decode_str(value)
-        .decode_utf8()
-        .ok()
-        .map(std::borrow::Cow::into_owned)
+    percent_decode_str(value).decode_utf8().ok()
 }
 
 pub(super) fn aws_field(name: &str) -> bool {
@@ -116,7 +113,7 @@ pub(super) struct Input {
 
 pub(super) struct Credentials<'a> {
     pub(super) token: Option<&'a str>,
-    pub(super) signature: Option<&'a str>,
+    pub(super) signature: Option<Cow<'a, str>>,
 }
 
 impl Input {
@@ -184,7 +181,12 @@ impl Input {
         } else {
             None
         };
-        let signature = self.field(SIGNATURE_FIELD)?;
+        let signature = match self.field(SIGNATURE_FIELD)? {
+            // AWS browser clients URL-encode the signature even in a header.
+            // Query fields have already been decoded; never decode them twice.
+            Some(raw) if self.headers.contains_key(SIGNATURE_FIELD) => Some(decode(raw)?),
+            value => value.map(Cow::Borrowed),
+        };
         Some(Credentials { token, signature })
     }
 

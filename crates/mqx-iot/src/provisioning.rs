@@ -95,13 +95,18 @@ impl Service {
             || roles.len() > MAX_ROLES
             || roles.iter().any(|(arn, role)| {
                 !local_role(arn, account)
-                    || !valid_name(&role.thing_name_prefix, 100)
+                    || role.thing_name_prefix.len() > 100
+                    || !crate::registry::valid_name(&role.thing_name_prefix)
                     || role.thing_name_prefix.starts_with(CLIENT_PREFIX)
-                    || [&role.policies, &role.thing_groups, &role.thing_types]
+                    || role.policies.len() > 16
+                    || !role
+                        .policies
                         .iter()
-                        .any(|list| {
-                            list.len() > 16 || list.iter().any(|name| !valid_name(name, 128))
-                        })
+                        .all(|name| crate::policy::policy_name(name))
+                    || [&role.thing_groups, &role.thing_types].iter().any(|list| {
+                        list.len() > 16
+                            || !list.iter().all(|name| crate::registry::valid_name(name))
+                    })
             })
             || register_thing_role
                 .as_ref()
@@ -330,6 +335,19 @@ pub(super) struct Store {
     expiry: BTreeSet<(u64, Expiry)>,
 }
 
+impl Store {
+    pub(super) fn remove_pending_certificate(&mut self, cert_id: &str) {
+        self.pending.retain(|client, pending| {
+            if pending.cert_id != cert_id {
+                return true;
+            }
+            self.expiry
+                .remove(&(pending.expires, Expiry::Pending(client.clone())));
+            false
+        });
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Expiry {
     Pending(Arc<str>),
@@ -337,12 +355,12 @@ enum Expiry {
 }
 
 fn local_role(arn: &str, account: &str) -> bool {
-    arn.strip_prefix("arn:aws:iam::")
-        .and_then(|arn| arn.strip_prefix(account))
-        .and_then(|arn| arn.strip_prefix(":role/"))
-        .is_some_and(|path| {
-            path.len() <= 128 && path.split('/').all(|segment| valid_name(segment, 64))
-        })
+    crate::role_aliases::valid_role_arn(arn)
+        && arn
+            .strip_prefix("arn:aws:iam::")
+            .and_then(|arn| arn.strip_prefix(account))
+            .and_then(|arn| arn.strip_prefix(":role/"))
+            .is_some_and(|path| path.len() <= 128)
 }
 
 // Secrets cannot be serialized, cloned or formatted. They exist only in the
@@ -482,6 +500,7 @@ impl crate::Store {
             ca_id,
             leaf_der,
             roles,
+            nonce,
         }: Attempt,
         now: u64,
         (region, account): (&str, &str),
@@ -531,8 +550,12 @@ impl crate::Store {
         {
             return false;
         }
-        let mut identity = [0; 16];
-        hex::decode_to_slice(&id[..32], &mut identity).expect("SHA-256 certificate ID");
+        let identity = nonce.unwrap_or_else(|| {
+            // Keep the original identity when replaying an older command.
+            let mut identity = [0; 16];
+            hex::decode_to_slice(&id[..32], &mut identity).expect("SHA-256 certificate ID");
+            identity
+        });
         let context = Request {
             action: String::new(),
             path: Vec::new(),

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -17,16 +17,55 @@ const SHADOW_LIMIT: usize = 8 * 1024;
 // The 8 KiB quota is for desired + reported, not the envelope or whitespace.
 const PAYLOAD_LIMIT: usize = 128 * 1024;
 const VERSION_LIFETIME: u64 = 48 * 60 * 60;
+const MAX_EXPIRATIONS_PER_WRITE: usize = 64;
 const MAX_DEPTH: usize = 6;
 const MAX_PAGE: usize = 100;
 
 type Object = Map<String, Value>;
 type Things = BTreeMap<String, BTreeMap<String, Record>>;
+type Accounts = BTreeMap<String, BTreeMap<String, Things>>;
+type Tombstone = (u64, String, String, String, String);
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "SnapshotStore")]
 pub(super) struct Store {
     // Partition by account and region; string keys work in both JSON and MessagePack.
-    accounts: BTreeMap<String, BTreeMap<String, Things>>,
+    accounts: Accounts,
+    #[serde(skip)]
+    tombstones: BTreeSet<Tombstone>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotStore {
+    accounts: Accounts,
+}
+
+impl From<SnapshotStore> for Store {
+    fn from(SnapshotStore { accounts }: SnapshotStore) -> Self {
+        // Rebuild the derived index without changing the stored snapshot format.
+        let mut tombstones = BTreeSet::new();
+        for (account, regions) in &accounts {
+            for (region, things) in regions {
+                for (thing, shadows) in things {
+                    for (name, record) in shadows {
+                        if let Record::Deleted { at, .. } = record {
+                            tombstones.insert((
+                                *at,
+                                account.clone(),
+                                region.clone(),
+                                thing.clone(),
+                                name.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            accounts,
+            tombstones,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +154,16 @@ struct Target<'a> {
 impl<'a> Target<'a> {
     fn key(self) -> &'a str {
         self.name.unwrap_or("")
+    }
+
+    fn tombstone(self, r: &Request, at: u64) -> Tombstone {
+        (
+            at,
+            r.account.clone(),
+            r.region.clone(),
+            self.thing.to_owned(),
+            self.key().to_owned(),
+        )
     }
 
     fn topic(self, suffix: &str) -> String {
@@ -568,12 +617,40 @@ impl Store {
         })();
         match result {
             Ok(body) => {
+                if r.action != GET {
+                    self.expire_tombstones(r.now);
+                }
                 if r.mqtt && r.action != UPDATE {
                     target.emit(events, accepted, body.clone());
                 }
                 reply(200, body)
             }
             Err(err) => reject(err, token, events),
+        }
+    }
+
+    fn expire_tombstones(&mut self, now: u64) {
+        for _ in 0..MAX_EXPIRATIONS_PER_WRITE {
+            let Some((at, ..)) = self.tombstones.first() else {
+                break;
+            };
+            if now.saturating_sub(*at) < VERSION_LIFETIME {
+                break;
+            }
+            let (_, account, region, thing, name) = self.tombstones.pop_first().unwrap();
+            let regions = self.accounts.get_mut(&account).expect("indexed account");
+            let things = regions.get_mut(&region).expect("indexed region");
+            let shadows = things.get_mut(&thing).expect("indexed thing");
+            shadows.remove(&name);
+            if shadows.is_empty() {
+                things.remove(&thing);
+                if things.is_empty() {
+                    regions.remove(&region);
+                    if regions.is_empty() {
+                        self.accounts.remove(&account);
+                    }
+                }
+            }
         }
     }
 
@@ -684,6 +761,10 @@ impl Store {
                 client_token: token,
             }),
         );
+        if let Some(Record::Deleted { at, .. }) = record {
+            let tombstone = target.tombstone(r, *at);
+            self.tombstones.remove(&tombstone);
+        }
         self.accounts
             .entry(r.account.clone())
             .or_default()
@@ -715,6 +796,7 @@ impl Store {
         let version = doc.version;
         Failure::version(expected, version)?;
         *record = Record::Deleted { version, at: r.now };
+        self.tombstones.insert(target.tombstone(r, r.now));
         Ok(serialize(&Envelope {
             data: Deleted { version },
             timestamp: r.now,

@@ -357,6 +357,38 @@ fn effective_levels_honor_resource_overrides_and_global_disable() {
 }
 
 #[test]
+fn source_ip_overrides_match_ipv4_peers_on_both_socket_families() {
+    let sink = sink();
+    for configured in ["192.0.2.10", "::ffff:c000:20a"] {
+        let mut store = Store::default();
+        assert_eq!(
+            apply(&mut store, initial(Level::Disabled), Some(&sink)).status,
+            200
+        );
+        assert_eq!(
+            apply(
+                &mut store,
+                change("SOURCE_IP", configured, Level::Info),
+                Some(&sink)
+            )
+            .status,
+            200
+        );
+        for (peer, expected) in [
+            ("192.0.2.10", true),
+            ("::ffff:192.0.2.10", true),
+            ("::192.0.2.10", false),
+        ] {
+            let event = Event {
+                source_ip: Some(peer.parse().unwrap()),
+                ..event(EventKind::Publish)
+            };
+            assert_eq!(store.record(ACCOUNT, event, |_| None).is_some(), expected);
+        }
+    }
+}
+
+#[test]
 fn logging_configuration_and_bounded_outbox_survive_snapshot_round_trip() {
     let mut store = crate::Store::default();
     let sink = sink();

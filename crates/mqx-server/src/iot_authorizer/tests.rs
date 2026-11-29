@@ -178,11 +178,17 @@ impl Fixture {
         }
     }
 
-    async fn socket(&self, websocket: bool, alpn: Option<&[u8]>) -> (TlsStream<TcpStream>, String) {
+    async fn socket(
+        &self,
+        websocket: bool,
+        alpn: Option<&[u8]>,
+        advertised_authority: Option<&str>,
+    ) -> TlsStream<TcpStream> {
         let incoming = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = incoming.local_addr().unwrap();
-        let authority = format!("localhost:{}", addr.port());
-        let host = authority.clone();
+        let host = advertised_authority
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("localhost:{}", addr.port()));
         let acceptor = acceptor_with_alpn(self.acceptor.clone(), websocket);
         let client = self.client.clone();
         let broker = self.broker.clone();
@@ -203,7 +209,7 @@ impl Fixture {
         });
         let mut config = self.client_tls.clone();
         config.alpn_protocols = alpn.map(|value| vec![value.to_vec()]).unwrap_or_default();
-        (tls_client(config, addr).await, authority)
+        tls_client(config, addr).await
     }
 
     fn auth_query(&self) -> String {
@@ -314,7 +320,7 @@ async fn attempt(
     id: &str,
     query: &str,
 ) -> (TlsStream<TcpStream>, mqtt::ReasonCode) {
-    let (mut stream, _) = fixture.socket(false, Some(b"mqtt")).await;
+    let mut stream = fixture.socket(false, Some(b"mqtt"), None).await;
     write_packet(
         &mut stream,
         connect_packet(
@@ -365,7 +371,7 @@ async fn closed(stream: &mut TlsStream<TcpStream>) {
 async fn signed_lambda_envelope_drives_mqtt_authorization_revocation_and_expiry() {
     let fixture = Fixture::start().await;
     let query = fixture.auth_query();
-    let (mut no_alpn, _) = fixture.socket(false, None).await;
+    let mut no_alpn = fixture.socket(false, None, None).await;
     closed(&mut no_alpn).await;
     let tampered = format!(
         "token=replaced&x-amz-customauthorizer-signature={}",
@@ -458,9 +464,9 @@ async fn signed_lambda_envelope_drives_mqtt_authorization_revocation_and_expiry(
 #[tokio::test]
 async fn websocket_and_http_share_authorizer_but_not_unrelated_credentials() {
     let fixture = Fixture::start().await;
-    let (mut stream, authority) = fixture.socket(true, None).await;
+    let mut stream = fixture.socket(true, None, Some("localhost.:443")).await;
     let upgrade = format!(
-        "GET /mqtt?{} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: mqtt\r\nSec-WebSocket-Version: 13\r\nCookie: secret-browser-cookie\r\n\r\n",
+        "GET /mqtt?{} HTTP/1.1\r\nHost: localhost.\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: mqtt\r\nSec-WebSocket-Version: 13\r\nCookie: secret-browser-cookie\r\n\r\n",
         fixture.auth_query()
     );
     stream.write_all(upgrade.as_bytes()).await.unwrap();
@@ -552,4 +558,68 @@ async fn websocket_and_http_share_authorizer_but_not_unrelated_credentials() {
         403
     );
     assert_eq!(fixture.events.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn http_authorizer_accepts_a_url_encoded_signature_header() {
+    let fixture = Fixture::start().await;
+    let uri = Uri::from_static("/topics/fixture/allowed");
+    let connection = HttpConnection::new(Some("localhost")).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("token", TOKEN.parse().unwrap());
+    headers.insert(
+        authorizers::SIGNATURE_FIELD,
+        utf8_percent_encode(&fixture.signed_token, NON_ALPHANUMERIC)
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let reply = fixture
+        .client
+        .publish_http(
+            &fixture.broker,
+            request("Publish", &["topics", "fixture", "allowed"], b"data"),
+            &uri,
+            &headers,
+            &connection,
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    let events = fixture.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["token"], TOKEN);
+    assert_eq!(events[0]["signatureVerified"], true);
+}
+
+#[tokio::test]
+async fn explicitly_selected_mqtt_authorizer_rejects_an_upgrade_token_without_a_default() {
+    let fixture = Fixture::start().await;
+    let cleared = fixture
+        .broker
+        .iot_request(request(
+            "ClearDefaultAuthorizer",
+            &["default-authorizer"],
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cleared.status, 200);
+    let device = Device {
+        client: fixture.client.clone(),
+        id: [3; 16],
+        sni: "localhost".into(),
+        mqtt_alpn: true,
+        http: Input::http(None, std::iter::once(("token", TOKEN.as_bytes()))),
+    };
+    let username = format!(
+        "valid?{}&x-amz-customauthorizer-name=signed",
+        fixture.auth_query()
+    );
+    assert!(
+        device
+            .authenticate(&fixture.broker, Some(&username), None, Some("allowed"))
+            .await
+            .is_none()
+    );
+    assert!(fixture.events.lock().unwrap().is_empty());
 }

@@ -40,6 +40,7 @@ struct ConfigFields {
     key_arn: String,
     region: String,
     origin: String,
+    #[serde(default, deserialize_with = "present")]
     ca_file: Option<PathBuf>,
     envelope_file: PathBuf,
     #[serde(deserialize_with = "deserialize_object")]
@@ -51,6 +52,7 @@ struct ConfigFields {
 struct Credentials {
     access_key_id_env: String,
     secret_access_key_env: String,
+    #[serde(default, deserialize_with = "present")]
     session_token_env: Option<String>,
 }
 
@@ -66,6 +68,13 @@ impl<'de> Deserialize<'de> for Config {
             credentials: fields.credentials,
         })
     }
+}
+
+// Omission selects the default; an explicit value must have the declared type.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(

@@ -315,6 +315,38 @@ fn csr_has_no_private_key_and_expiry_removes_pending_certificates() {
 }
 
 #[test]
+fn deleting_a_pending_certificate_releases_its_ownership_token_and_expiry() {
+    let service = service();
+    let mut store = crate::Store::default();
+    value(admin(&mut store, &service, create(template(), true)));
+    let owner = bootstrap(&mut store, &service);
+    let issued = value(device(
+        &mut store,
+        &service,
+        &owner,
+        ISSUE,
+        Value::Null,
+        NOW,
+    ));
+    let id = issued["certificateId"].as_str().unwrap();
+    let delete = request("DeleteCertificate", &["certificates", id], Value::Null);
+    assert_eq!(store.apply(&delete, &mut Vec::new()), Response::empty(200));
+    assert!(store.certificates.certificate_arn(id).is_none());
+    let body = json!({
+        "certificateOwnershipToken": issued["certificateOwnershipToken"],
+        "parameters": {"Serial": "A"},
+    });
+    assert_eq!(
+        device(&mut store, &service, &owner, REGISTER, body, NOW).status,
+        403
+    );
+    let mut restored: crate::Store =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&store).unwrap()).unwrap();
+    assert!(restored.fleet_expire(NOW + CLAIM_TTL));
+    assert_eq!(restored.fleet_next_expiry(), None);
+}
+
+#[test]
 fn template_roles_default_versions_and_restricted_fields() {
     let service = service();
     let mut store = crate::Store::default();

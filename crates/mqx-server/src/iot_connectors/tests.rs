@@ -287,6 +287,41 @@ async fn aws_operations_deliver_real_wire_requests_only_to_the_loopback_capture(
 }
 
 #[tokio::test]
+async fn sns_query_throttling_is_retryable_but_validation_errors_are_permanent() {
+    let capture = Capture::new(&["sns.us-east-1.amazonaws.com"]).await;
+    let connectors =
+        Connectors::new(config(json!([capture.aws_binding(
+            json!({"service":"sns","role_arn":ROLE,"topic_arn":TOPIC})
+        ),])))
+        .unwrap();
+    let action = json!({"sns":{"targetArn":TOPIC,"roleArn":ROLE}});
+    for (body, retryable) in [
+        (
+            br#"<ErrorResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/"><Error><Code>KMSThrottling</Code><Message>Retry later</Message></Error></ErrorResponse>"#.as_slice(),
+            true,
+        ),
+        (
+            br#"<ErrorResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/"><Error><Code>InvalidParameter</Code><Message>Invalid message</Message></Error></ErrorResponse>"#.as_slice(),
+            false,
+        ),
+    ] {
+        let (result, request) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                connectors.deliver(dispatch(action.clone(), b"sample")),
+                capture.reply(StatusCode::BAD_REQUEST, None, body),
+            )
+        })
+        .await
+        .unwrap();
+        signed(&request, "sns");
+        assert!(matches!(
+            result,
+            Err(DeliveryError::Status { status: 400, retryable: actual }) if actual == retryable
+        ));
+    }
+}
+
+#[tokio::test]
 async fn approved_webhook_keeps_exact_target_and_does_not_follow_redirects() {
     let capture = Capture::new(&["127.0.0.1"]).await;
     let redirect_target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -416,6 +451,11 @@ async fn http_gate_and_leaf_pin_are_checked_before_sending_http_bytes() {
         .digest(MessageDigest::sha256())
         .unwrap();
     let pin: [u8; 32] = digest.as_ref().try_into().unwrap();
+    let confirmation = format!(
+        "https://{}/webhook/",
+        capture.listener.local_addr().unwrap()
+    );
+    let action = json!({"http":{"url":url,"confirmationUrl":confirmation}});
     for (candidate, pin_matches) in [([0_u8; 32], false), (pin, true)] {
         let ran = AtomicBool::new(false);
         let gate = || {
@@ -424,11 +464,7 @@ async fn http_gate_and_leaf_pin_are_checked_before_sending_http_bytes() {
         };
         let (result, read) = tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(
-                connectors.deliver_guarded(
-                    dispatch(json!({"http":{"url":url}}), b"{}"),
-                    gate,
-                    Some(candidate)
-                ),
+                connectors.deliver_guarded(dispatch(action.clone(), b"{}"), gate, Some(candidate)),
                 async {
                     let mut remote = capture.stream().await;
                     Pin::new(&mut remote).accept().await.unwrap();
@@ -446,6 +482,16 @@ async fn http_gate_and_leaf_pin_are_checked_before_sending_http_bytes() {
             assert!(matches!(result, Err(DeliveryError::Verify)));
         }
     }
+    let (result, request) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            connectors.deliver_guarded(dispatch(action, b"{}"), || true, Some(pin)),
+            capture.take(StatusCode::OK, None),
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(request.parts.uri.path(), "/webhook");
 }
 
 #[tokio::test]

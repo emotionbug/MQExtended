@@ -360,6 +360,79 @@ async fn invalid_credentials_on_sighup_stop_the_broker() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sighup_rejects_changes_to_listener_bind_scope() {
+    use std::{fs, net::TcpListener, time::Duration};
+
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use tokio::{net::UnixDatagram, time::timeout};
+
+    let pin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = pin.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("broker.json");
+    let log = dir.path().join("broker.log");
+    let notify_path = dir.path().join("notify");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    let mut options = json!({
+        "user": "root",
+        "listeners": [
+            {"port": port},
+            {"port": 9883, "host": "127.0.0.1", "protocol": "http_api"},
+        ],
+        "log_dest": [{"file": log}],
+    });
+    fs::write(&config, options.to_string()).unwrap();
+    drop(pin);
+    let mut child = tokio::process::Command::new(BIN)
+        .arg("-c")
+        .arg(&config)
+        .arg("-p")
+        .arg(port.to_string())
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_raw(child.id().unwrap() as i32);
+    wait_ready(&notify).await;
+
+    options["listeners"][0]["socket_domain"] = json!("ipv4");
+    let mut local_only = options.clone();
+    local_only["listeners"] = json!([]);
+    for (attempt, options) in [options, local_only].into_iter().enumerate() {
+        fs::write(&config, options.to_string()).unwrap();
+        kill(pid, Signal::SIGHUP).unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let log = fs::read_to_string(&log).unwrap();
+                if log
+                    .matches("Changing listeners or per_listener_settings requires a restart.")
+                    .count()
+                    > attempt
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the listener bind change was not rejected");
+    }
+    kill(pid, Signal::SIGTERM).unwrap();
+    assert!(
+        timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn password_file_reloads_without_sighup_and_keeps_last_valid_policy() {
     use std::{fs, net::TcpListener, time::Duration};
     use tokio::{

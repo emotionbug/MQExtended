@@ -545,6 +545,23 @@ pub(crate) fn parse_authority(value: &str) -> Option<Authority> {
         .then_some(authority)
 }
 
+/// Compare HTTPS routing authorities, not SigV4 inputs. The signature must
+/// still verify against the original wire Host, without rewriting its bytes.
+pub(crate) fn https_authority_matches(received: &str, expected: &str) -> bool {
+    fn parts(authority: &str) -> Option<(&str, u16)> {
+        if !authority.ends_with(']')
+            && let Some((host, port)) = authority.rsplit_once(':')
+        {
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            return Some((host, port.parse().ok()?));
+        }
+        Some((authority, 443))
+    }
+    matches!((parts(received), parts(expected)), (Some((a, p)), Some((b, q))) if p == q && a.eq_ignore_ascii_case(b))
+}
+
 /// SigV4 authenticator for an explicitly configured, dedicated AWS IoT WSS listener.
 #[derive(Clone)]
 pub struct IotWebsocketAuth(Arc<Namespace>);
@@ -578,9 +595,9 @@ impl IotWebsocketAuth {
         }
         if request_headers.contains_key(header::AUTHORIZATION)
             || !request_headers.get(header::HOST).is_some_and(|host| {
-                host.as_bytes()
-                    .trim_ascii()
-                    .eq_ignore_ascii_case(expected_authority.as_bytes())
+                host.to_str().is_ok_and(|host| {
+                    https_authority_matches(host.trim_ascii(), expected_authority)
+                })
             })
         {
             return None;
@@ -868,10 +885,10 @@ impl Namespace {
         let hosts = headers.get_all(header::HOST);
         let mut hosts = hosts.iter();
         let authority = domain.map_or(self.address.as_str(), |domain| domain.authority.as_str());
-        if !hosts
-            .next()
-            .is_some_and(|host| host.as_bytes().eq_ignore_ascii_case(authority.as_bytes()))
-            || hosts.next().is_some()
+        if !hosts.next().is_some_and(|host| {
+            host.to_str()
+                .is_ok_and(|host| https_authority_matches(host, authority))
+        }) || hosts.next().is_some()
             || uri.scheme().is_some()
             || uri.authority().is_some()
         {

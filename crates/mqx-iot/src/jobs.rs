@@ -162,6 +162,42 @@ impl Store {
         result.unwrap_or_else(|err| err.response(r, token.as_deref()))
     }
 
+    pub(super) fn remove_thing(
+        &mut self,
+        r: &Request,
+        thing: &str,
+        thing_id: &str,
+        config: &crate::events::Store,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(tenant) = self.tenant_mut(r) else {
+            return;
+        };
+        let mut publications = Publications::new(config, r, events);
+        for (id, job) in &mut tenant.jobs {
+            let Some(exec) = job
+                .executions
+                .get_mut(thing)
+                .filter(|exec| exec.thing_id == thing_id && exec.status.pending())
+            else {
+                continue;
+            };
+            // There is no longer a device queue for this immutable thing ID.
+            // Keep the terminal history visible through ListJobExecutionsForJob.
+            exec.transition(
+                Status::Removed,
+                exec.version.saturating_add(1),
+                None,
+                r.now,
+                false,
+            );
+            publications.execution_terminal(id, thing, exec);
+            if job.touch(r.now) {
+                publications.job(id, job, JobOperation::Completed);
+            }
+        }
+    }
+
     fn tenant(&self, r: &Request) -> Option<&Tenant> {
         self.regions.get(&r.region)?.get(&r.account)
     }

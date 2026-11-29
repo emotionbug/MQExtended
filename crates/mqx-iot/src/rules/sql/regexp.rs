@@ -107,6 +107,10 @@ impl Call {
             Operation::Replace => {
                 let replacement = self.replacement.as_ref()?.eval(input)?;
                 let replacement = string(&replacement, input)?;
+                if replacement.len() > MAX_REPLACEMENT {
+                    return None;
+                }
+                input.payload.charge(replacement.len())?;
                 let parts = replacement_parts(&replacement, regex.captures_len())?;
                 let mut matches = regex.captures_iter(&text);
                 let Some(mut caps) = matches.next() else {
@@ -153,9 +157,6 @@ impl<'a> Part<'a> {
 }
 
 fn replacement_parts(mut text: &str, groups: usize) -> Option<Vec<Part<'_>>> {
-    if text.len() > MAX_REPLACEMENT {
-        return None;
-    }
     let mut parts = Vec::new();
     while let Some(at) = text.find(['$', '\\']) {
         if at != 0 {

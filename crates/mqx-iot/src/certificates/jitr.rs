@@ -33,6 +33,8 @@ pub struct Attempt {
     pub leaf_der: Vec<u8>,
     #[serde(default)]
     pub(crate) roles: Option<Roles>,
+    #[serde(default)]
+    pub(crate) nonce: Option<[u8; 16]>,
 }
 
 impl Attempt {
@@ -41,6 +43,7 @@ impl Attempt {
             ca_id: ca_id.into(),
             leaf_der: leaf_der.into(),
             roles: provisioning.map(|service| service.roles().clone()),
+            nonce: provisioning.map(|_| uuid::Uuid::new_v4().into_bytes()),
         }
     }
 }

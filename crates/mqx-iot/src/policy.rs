@@ -134,7 +134,7 @@ fn is_group(resource: &str) -> bool {
     })
 }
 
-fn policy_name(name: &str) -> bool {
+pub(super) fn policy_name(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name
             .bytes()
@@ -420,9 +420,10 @@ impl Store {
         );
         policy.versions.insert(id, version);
         policy.last_version = id;
-        policy.modified = r.now;
         if default {
             policy.set_default(id, r.now);
+        } else {
+            policy.modified = policy.modified.max(r.now);
         }
         Ok(response)
     }
@@ -463,7 +464,7 @@ impl Store {
                     return Err(conflict("Cannot delete the default policy version"));
                 }
                 policy.versions.remove(&id_num);
-                policy.modified = r.now;
+                policy.modified = policy.modified.max(r.now);
                 Ok(Response::empty(200))
             }
             _ => Err(invalid("Unknown policy version operation")),
@@ -565,13 +566,14 @@ impl Store {
 impl Policy {
     fn set_default(&mut self, id: u64, now: u64) {
         if self.default != id {
+            let modified = self.modified.max(now);
             for changed in [self.default, id] {
                 if let Some(version) = self.versions.get_mut(&changed) {
-                    version.modified = now;
+                    version.modified = version.modified.max(modified);
                 }
             }
             self.default = id;
-            self.modified = now;
+            self.modified = modified;
         }
     }
 }

@@ -654,17 +654,35 @@ impl Store {
                     );
                 }
                 let arn = arn.to_owned();
+                let fleet_pending = self.certificates.pending_arn(&arn);
                 let response = self.certificates.apply(r, events);
                 if response.status == 200 {
                     self.policy.remove_target(&arn);
+                    if fleet_pending {
+                        self.provisioning.remove_pending_certificate(name());
+                    }
                 }
                 response
             }
             "DeleteThing" | "DeleteThingGroup" => {
+                let thing_id = if r.action == "DeleteThing" {
+                    self.registry.thing_id(name()).map(str::to_owned)
+                } else {
+                    None
+                };
                 let response = self.registry.apply(r, &self.event_configurations, events);
                 if response.status == 200 {
                     if r.action == "DeleteThing" {
                         self.attachments.remove_thing(name());
+                        if let Some(id) = thing_id {
+                            self.jobs.remove_thing(
+                                r,
+                                name(),
+                                &id,
+                                &self.event_configurations,
+                                events,
+                            );
+                        }
                     } else {
                         self.policy.remove_target(&resource(
                             "DeleteThingGroup",

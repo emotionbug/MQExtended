@@ -99,6 +99,7 @@ async fn logging_uses_exact_operator_grants_and_delivers_committed_mqtt_metadata
     let tls = TlsConnector::from(Arc::new(tls));
     let make_client = |access: &str| Client {
         addr,
+        authority: addr.to_string(),
         tls: tls.clone(),
         credential: sigv4::Credential {
             access_key: access.into(),
