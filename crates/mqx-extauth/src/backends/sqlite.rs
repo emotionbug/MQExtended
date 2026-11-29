@@ -6,6 +6,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, types::ValueRef};
 use tokio::sync::Mutex;
 
 use crate::backend::{Backend, BackendResult, GetUser, LoadError, Options};
+use crate::net::BACKEND_TIMEOUT;
 
 struct Sqlite(MutexConnection);
 
@@ -99,7 +100,11 @@ impl Backend for Sqlite {
 
     fn getuser<'a>(&'a self, username: &'a str, _: &[u8], _: &str) -> BoxFuture<'a, GetUser> {
         Box::pin(async move {
-            let state = self.0.clone().lock_owned().await;
+            let Ok(state) =
+                tokio::time::timeout(BACKEND_TIMEOUT, self.0.clone().lock_owned()).await
+            else {
+                return GetUser::result(BackendResult::Error);
+            };
             let username = super::c_str(username).to_owned();
             tokio::task::spawn_blocking(move || query_user(&state.0, &state.1, &username))
                 .await

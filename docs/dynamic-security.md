@@ -43,5 +43,5 @@ The policy is replicated state. Every `mosquitto_ctrl` change goes through the l
 ## Differences from the C plugin
 
 - JSON key order and whitespace in the saved policy and in responses can differ; the content is the same. In the policy file, when an object repeats a key or uses the same key with different capitalisation, the first occurrence is used, as in Mosquitto. This is not the duplicate-key rule for the broker configuration.
-- `getClient` reports the connections of the node that answers.
+- `getClient` and verbose `listClients` report the connections of the node that answers. That node picks the clients of a verbose page from its policy when the request arrives; a client that another administrator's concurrent change moves onto the page shows no connections in that response.
 - The per-command audit log lines are not reproduced.

@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 
 use super::{
     AclType, Client, DEFAULT_ACL_TYPES, DynamicSecurity, EncodedPassword, Group, Membership,
-    PRIORITY_MAX, Role, Text, array, c_string, has_membership, insert_membership, integer, item,
-    memberships_json, parse_json, string,
+    PRIORITY_MAX, Role, Text, array, c_string, index_client_groups, index_role_owners,
+    insert_membership, integer, item, memberships_json, parse_json, reclaim_after_removal,
+    sort_memberships, string,
 };
 
 const UNKNOWN: &str = "Unknown command";
@@ -175,6 +176,42 @@ struct Change {
 type Reply = Result<Option<(&'static str, Value)>, &'static str>;
 
 impl DynamicSecurity {
+    /// Usernames whose live connections `request` can report. `None` means
+    /// a client-set edit in the batch can change a verbose list's page, so
+    /// every connection is needed.
+    /// A verbose list's connection rows are sampled against the receiving
+    /// policy; a concurrent client edit can move an unsampled name onto the page.
+    pub fn connection_usernames<'a>(
+        &'a self,
+        request: &'a DynsecRequest,
+    ) -> Option<BTreeSet<&'a str>> {
+        let mut usernames = BTreeSet::new();
+        let mut changes_clients = None;
+        for command in &request.commands {
+            let Ok(body) = &command.body else {
+                continue;
+            };
+            if command.name.eq_ignore_ascii_case("getClient") {
+                // Another command can create this user before the query.
+                if let Ok(name) = username(body) {
+                    usernames.insert(name);
+                }
+            } else if command.name.eq_ignore_ascii_case("listClients") && verbose(body) {
+                if *changes_clients.get_or_insert_with(|| {
+                    request.commands.iter().any(|command| {
+                        command.body.is_ok()
+                            && (command.name.eq_ignore_ascii_case("createClient")
+                                || command.name.eq_ignore_ascii_case("deleteClient"))
+                    })
+                }) {
+                    return None;
+                }
+                usernames.extend(list_page(&self.clients, body).map(|(name, _)| name.as_str()));
+            }
+        }
+        Some(usernames)
+    }
+
     /// `control.c: dynsec__handle_command`; `config.c: dynsec__config_batch_save`.
     pub fn apply(&mut self, request: DynsecRequest) -> DynsecResult {
         let mut responses = Vec::with_capacity(request.commands.len());
@@ -263,7 +300,9 @@ impl DynamicSecurity {
             "deleteclient" => {
                 // clients.c: dynsec_clients__process_delete does not validate UTF-8.
                 let name = string(body, "username").ok_or("Invalid/missing username")?;
-                self.clients.remove(name).ok_or("Client not found")?;
+                let client = self.clients.remove(name).ok_or("Client not found")?;
+                index_client_groups(&mut self.groups, name, &client.groups, &[]);
+                index_role_owners(&mut self.roles, name, &client.roles, &[], false);
                 change.kick(name);
             }
             "getclient" => {
@@ -329,9 +368,7 @@ impl DynamicSecurity {
                 let username = username(body)?;
                 let role = role_name(body)?;
                 let client = self.clients.get_mut(username).ok_or("Client not found")?;
-                if !self.roles.contains_key(role) {
-                    return Err("Role not found");
-                }
+                let role_state = self.roles.get_mut(role).ok_or("Role not found")?;
                 if name.eq_ignore_ascii_case("addclientrole") {
                     if !insert_membership(
                         &mut client.roles,
@@ -340,8 +377,10 @@ impl DynamicSecurity {
                     ) {
                         return Err(INTERNAL_ERROR);
                     }
+                    role_state.clients.insert(username.to_owned());
                 } else {
                     remove_membership(&mut client.roles, role);
+                    role_state.clients.remove(username);
                 }
                 change.kick(username);
             }
@@ -352,25 +391,27 @@ impl DynamicSecurity {
                 if self.anonymous_group.as_deref() == Some(group) {
                     return Err("Deleting the anonymous group is forbidden");
                 }
-                self.groups.remove(group).ok_or("Group not found")?;
-                self.kick_group(group, change);
-                for client in self.clients.values_mut() {
+                let removed = self.groups.remove(group).ok_or("Group not found")?;
+                index_role_owners(&mut self.roles, group, &removed.roles, &[], true);
+                for (username, _) in removed.members {
+                    change.kick(&username);
+                    let client = self.clients.get_mut(&username).expect("indexed client");
                     remove_membership(&mut client.groups, group);
                 }
             }
             "getgroup" => {
                 let name = group_name(body)?;
-                let group = self.groups.get_key_value(name).ok_or("Group not found")?;
+                let group = self.groups.get(name).ok_or("Group not found")?;
                 return Ok(Some((
                     "getGroup",
-                    json!({"group": self.groups_json(std::iter::once(group), false).pop().unwrap()}),
+                    json!({"group": group.json(name, false)}),
                 )));
             }
             "listgroups" => {
                 return Ok(Some((
                     "listGroups",
                     list(&self.groups, "groups", body, |page| {
-                        self.groups_json(page, false)
+                        page.map(|(name, group)| group.json(name, false)).collect()
                     }),
                 )));
             }
@@ -394,30 +435,31 @@ impl DynamicSecurity {
                 // groups.c: both operations kick even if the membership edit fails.
                 change.kick(username);
                 let client = self.clients.get_mut(username).ok_or("Client not found")?;
-                if !self.groups.contains_key(group) {
-                    return Err("Group not found");
-                }
+                let group_state = self.groups.get_mut(group).ok_or("Group not found")?;
                 if name.eq_ignore_ascii_case("addgroupclient") {
-                    if !insert_membership(&mut client.groups, group, priority(body)) {
+                    let priority = priority(body);
+                    if !insert_membership(&mut client.groups, group, priority) {
                         return Err("Client is already in this group");
                     }
+                    group_state.members.insert(username.to_owned(), priority);
                 } else {
                     remove_membership(&mut client.groups, group);
+                    group_state.members.remove(username);
                 }
             }
             "addgrouprole" | "removegrouprole" => {
                 let group = group_name(body)?;
                 let role = role_name(body)?;
                 let group_state = self.groups.get_mut(group).ok_or("Group not found")?;
-                if !self.roles.contains_key(role) {
-                    return Err("Role not found");
-                }
+                let role_state = self.roles.get_mut(role).ok_or("Role not found")?;
                 if name.eq_ignore_ascii_case("addgrouprole") {
                     if !insert_membership(&mut group_state.roles, role, priority(body)) {
                         return Err("Group is already in this role");
                     }
+                    role_state.groups.insert(group.to_owned());
                 } else {
                     remove_membership(&mut group_state.roles, role);
+                    role_state.groups.remove(group);
                 }
                 self.kick_group(group, change);
             }
@@ -425,12 +467,14 @@ impl DynamicSecurity {
             "modifyrole" => self.modify_role(body, change)?,
             "deleterole" => {
                 let role = role_name(body)?;
-                self.roles.remove(role).ok_or("Role not found")?;
-                self.kick_role(role, change);
-                for client in self.clients.values_mut() {
+                let removed = self.roles.remove(role).ok_or("Role not found")?;
+                self.kick_role(&removed, change);
+                for username in removed.clients {
+                    let client = self.clients.get_mut(&username).expect("indexed client");
                     remove_membership(&mut client.roles, role);
                 }
-                for group in self.groups.values_mut() {
+                for groupname in removed.groups {
+                    let group = self.groups.get_mut(&groupname).expect("indexed group");
                     remove_membership(&mut group.roles, role);
                 }
             }
@@ -484,20 +528,24 @@ impl DynamicSecurity {
         }
         let roles = self.command_roles(body, ROLES_INVALID)?.unwrap_or_default();
         let mut groups = Vec::new();
+        let mut seen = BTreeSet::new();
         for group in array(body, "groups").unwrap_or_default() {
             if let Some(name) = string(group, "groupname") {
                 if !self.groups.contains_key(name) {
                     return Err("Group not found");
                 }
-                if !insert_membership(
-                    &mut groups,
-                    name,
-                    integer(group, "priority", -1).min(PRIORITY_MAX),
-                ) {
+                if !seen.insert(name) {
                     return Err(INTERNAL_ERROR);
                 }
+                groups.push(Membership {
+                    name: name.to_owned(),
+                    priority: integer(group, "priority", -1).min(PRIORITY_MAX),
+                });
             }
         }
+        sort_memberships(&mut groups);
+        index_role_owners(&mut self.roles, name, &[], &roles, false);
+        index_client_groups(&mut self.groups, name, &[], &groups);
         self.clients.insert(
             name.into(),
             Client {
@@ -526,6 +574,7 @@ impl DynamicSecurity {
         let groups = array(body, "groups")
             .map(|members| {
                 let mut result = Vec::new();
+                let mut seen = BTreeSet::new();
                 for member in members.iter().filter(|member| member.is_object()) {
                     let group = string(member, "groupname")
                         .ok_or("'groups' contains an object with an invalid 'groupname'")?;
@@ -534,12 +583,14 @@ impl DynamicSecurity {
                             "'groups' contains an object with a 'groupname' that does not exist",
                         );
                     }
-                    insert_membership(
-                        &mut result,
-                        group,
-                        integer(member, "priority", -1).min(PRIORITY_MAX),
-                    );
+                    if seen.insert(group) {
+                        result.push(Membership {
+                            name: group.to_owned(),
+                            priority: integer(member, "priority", -1).min(PRIORITY_MAX),
+                        });
+                    }
                 }
+                sort_memberships(&mut result);
                 Ok(result)
             })
             .transpose()?;
@@ -552,9 +603,11 @@ impl DynamicSecurity {
         }
         client.text.update(body);
         if let Some(roles) = roles {
+            index_role_owners(&mut self.roles, name, &client.roles, &roles, false);
             client.roles = roles;
         }
         if let Some(groups) = groups {
+            index_client_groups(&mut self.groups, name, &client.groups, &groups);
             client.groups = groups;
         }
         change.kick(name);
@@ -577,7 +630,15 @@ impl DynamicSecurity {
         let roles = self
             .command_roles(body, INTERNAL_ERROR)?
             .unwrap_or_default();
-        self.groups.insert(name.into(), Group { text, roles });
+        index_role_owners(&mut self.roles, name, &[], &roles, true);
+        self.groups.insert(
+            name.into(),
+            Group {
+                text,
+                roles,
+                ..Group::default()
+            },
+        );
         Ok(())
     }
 
@@ -600,17 +661,22 @@ impl DynamicSecurity {
                 members.push((username, priority(member)));
             }
             self.kick_group(name, change);
-            for client in self.clients.values_mut() {
+            let group = self.groups.get_mut(name).expect("checked group");
+            for (username, _) in std::mem::take(&mut group.members) {
+                let client = self.clients.get_mut(&username).expect("indexed client");
                 remove_membership(&mut client.groups, name);
             }
             for (username, priority) in members {
                 let client = self.clients.get_mut(username).expect("checked client");
-                insert_membership(&mut client.groups, name, priority);
+                if insert_membership(&mut client.groups, name, priority) {
+                    group.members.insert(username.to_owned(), priority);
+                }
             }
         }
         let group = self.groups.get_mut(name).expect("checked group");
         group.text.update(body);
         if let Some(roles) = roles {
+            index_role_owners(&mut self.roles, name, &group.roles, &roles, true);
             group.roles = roles;
         }
         self.kick_group(name, change);
@@ -640,6 +706,7 @@ impl DynamicSecurity {
                 text,
                 allow_wildcards,
                 acls: Role::load_acls(body).unwrap_or_default(),
+                ..Role::default()
             },
         );
         Ok(())
@@ -659,7 +726,7 @@ impl DynamicSecurity {
             kick = true;
         }
         if kick {
-            self.kick_role(name, change);
+            self.kick_role(&self.roles[name], change);
         }
         Ok(())
     }
@@ -687,13 +754,13 @@ impl DynamicSecurity {
         } else {
             let index = role
                 .acls
+                .entries
                 .iter()
                 .position(|acl| acl.kind == kind && acl.topic == topic)
                 .ok_or("ACL not found")?;
             role.acls.remove(index);
-            reclaim_after_removal(&mut role.acls);
         }
-        self.kick_role(name, change);
+        self.kick_role(&self.roles[name], change);
         Ok(())
     }
 
@@ -708,17 +775,20 @@ impl DynamicSecurity {
             return Ok(None);
         };
         let mut memberships = Vec::new();
+        let mut seen = BTreeSet::new();
         for member in roles.as_array().ok_or(invalid)? {
             let role = string(member, "rolename").ok_or(invalid)?;
             if !self.roles.contains_key(role) {
                 return Err("Role not found");
             }
-            insert_membership(
-                &mut memberships,
-                role,
-                integer(member, "priority", -1).min(PRIORITY_MAX),
-            );
+            if seen.insert(role) {
+                memberships.push(Membership {
+                    name: role.to_owned(),
+                    priority: integer(member, "priority", -1).min(PRIORITY_MAX),
+                });
+            }
         }
+        sort_memberships(&mut memberships);
         Ok(Some(memberships))
     }
 
@@ -727,32 +797,25 @@ impl DynamicSecurity {
     fn kick_group(&self, group: &str, change: &mut Change) {
         if self.anonymous_group.as_deref() == Some(group) {
             change.kicks.insert(None);
-        } else {
-            for (username, client) in &self.clients {
-                if has_membership(&client.groups, group) {
-                    change.kick(username);
-                }
+        } else if let Some(group) = self.groups.get(group) {
+            for username in group.members.keys() {
+                change.kick(username);
             }
         }
     }
 
-    fn kick_role(&self, role: &str, change: &mut Change) {
-        let group_has_role = |name| {
-            self.groups
-                .get(name)
-                .is_some_and(|group| has_membership(&group.roles, role))
-        };
-        if self.anonymous_group.as_deref().is_some_and(group_has_role) {
-            change.kicks.insert(None);
+    fn kick_role(&self, role: &Role, change: &mut Change) {
+        for username in &role.clients {
+            change.kick(username);
         }
-        for (username, client) in &self.clients {
-            if has_membership(&client.roles, role)
-                || client
-                    .groups
-                    .iter()
-                    .any(|member| group_has_role(&member.name))
-            {
-                change.kick(username);
+        for name in &role.groups {
+            if self.anonymous_group.as_deref() == Some(name.as_str()) {
+                change.kicks.insert(None);
+            }
+            if let Some(group) = self.groups.get(name) {
+                for username in group.members.keys() {
+                    change.kick(username);
+                }
             }
         }
     }
@@ -761,14 +824,6 @@ impl DynamicSecurity {
 fn remove_membership(memberships: &mut Vec<Membership>, name: &str) {
     memberships.retain(|member| member.name != name);
     reclaim_after_removal(memberships);
-}
-
-fn reclaim_after_removal<T>(entries: &mut Vec<T>) {
-    // The C role and ACL lists free removed nodes. Keep spare room for
-    // small edits without retaining the largest past version of the policy.
-    if entries.capacity() > (4 * entries.len()).max(16) {
-        entries.shrink_to(2 * entries.len());
-    }
 }
 
 impl Change {
@@ -886,17 +941,15 @@ fn client_response<'a>(
 
 type ListPage<'a, T> = std::iter::Take<std::iter::Skip<btree_map::Iter<'a, String, T>>>;
 
+fn verbose(body: &Value) -> bool {
+    item(body, "verbose")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 // clients.c/groups.c/roles.c: dynsec_*__process_list. count=0 still emits the
 // first item at offset because Mosquitto counts down after appending it.
-fn list<'a, T>(
-    entries: &'a BTreeMap<String, T>,
-    key: &str,
-    body: &Value,
-    render: impl FnOnce(ListPage<'a, T>) -> Vec<Value>,
-) -> Value {
-    let verbose = item(body, "verbose")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+fn list_page<'a, T>(entries: &'a BTreeMap<String, T>, body: &Value) -> ListPage<'a, T> {
     let offset = integer(body, "offset", 0).max(0) as usize;
     let count = integer(body, "count", -1);
     let limit = if count < 0 {
@@ -904,8 +957,17 @@ fn list<'a, T>(
     } else {
         count.max(1) as usize
     };
-    let page = entries.iter().skip(offset).take(limit);
-    let rows = if verbose {
+    entries.iter().skip(offset).take(limit)
+}
+
+fn list<'a, T>(
+    entries: &'a BTreeMap<String, T>,
+    key: &str,
+    body: &Value,
+    render: impl FnOnce(ListPage<'a, T>) -> Vec<Value>,
+) -> Value {
+    let page = list_page(entries, body);
+    let rows = if verbose(body) {
         render(page)
     } else {
         page.map(|(name, _)| json!(name)).collect()
@@ -916,6 +978,83 @@ fn list<'a, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_connection_selection_preserves_point_page_and_mixed_batch_replies() {
+        let state = DynamicSecurity::parse(
+            br#"{"clients":[{"username":"amy"},{"username":"bob"},{"username":"zed"}]}"#,
+        )
+        .unwrap();
+        let connections: Vec<_> = ["amy", "bob", "zed", "new", "unrelated"]
+            .into_iter()
+            .map(|name| (name.to_owned(), format!("{name}-connection"), None))
+            .collect();
+        for (commands, expected) in [
+            (
+                json!([{"command": "getClient", "username": "bob"}]),
+                Some(&["bob"][..]),
+            ),
+            (
+                json!([{"command": "getClient", "username": "unrelated"}]),
+                Some(&["unrelated"][..]),
+            ),
+            (
+                json!([{"command": "getClient", "username": "bob", "correlationData": false}]),
+                Some(&[][..]),
+            ),
+            (
+                json!([{"command": "listClients", "count": 0, "offset": 1, "verbose": true}]),
+                Some(&["bob"][..]),
+            ),
+            (
+                json!([{"command": "listClients", "count": 1, "offset": 1}]),
+                Some(&[][..]),
+            ),
+            (
+                json!([
+                    {"command": "listClients", "count": 1, "offset": 1, "verbose": true},
+                    {"command": "GETCLIENT", "username": "zed"}
+                ]),
+                Some(&["bob", "zed"][..]),
+            ),
+            (
+                json!([
+                    {"command": "createClient", "username": "new"},
+                    {"command": "getClient", "username": "new"}
+                ]),
+                Some(&["new"][..]),
+            ),
+            (
+                json!([
+                    {"command": "DELETECLIENT", "username": "amy"},
+                    {"command": "listClients", "count": 1, "verbose": true}
+                ]),
+                None,
+            ),
+        ] {
+            let payload = json!({"commands": commands});
+            let request = DynsecRequest::prepare(payload.to_string().as_bytes()).unwrap();
+            let usernames = state.connection_usernames(&request);
+            assert_eq!(
+                usernames,
+                expected.map(|names| names.iter().copied().collect())
+            );
+            let selected = connections
+                .iter()
+                .filter(|(name, _, _)| {
+                    usernames
+                        .as_ref()
+                        .is_none_or(|names| names.contains(name.as_str()))
+                })
+                .cloned()
+                .collect();
+            let full = state
+                .clone()
+                .apply(request.clone().with_connections(connections.clone()));
+            let filtered = state.clone().apply(request.with_connections(selected));
+            assert_eq!(full.response, filtered.response, "{payload}");
+        }
+    }
 
     #[test]
     fn dynamic_policy_removal_reclaims_vectors_and_lists_only_live_rules() {
@@ -963,6 +1102,199 @@ mod tests {
             assert_eq!(memberships[0].name, "live");
             assert!(memberships.capacity() <= 16);
         }
-        assert!(state.roles["policy"].acls.capacity() <= 16);
+        assert!(state.roles["policy"].acls.entries.capacity() <= 16);
+    }
+
+    #[test]
+    fn dynamic_policy_indexes_match_legacy_compact_snapshot_and_follow_edits() {
+        use crate::Access::{Subscribe, Unsubscribe};
+
+        let source = json!({
+            "clients": [
+                {"username": "amy"},
+                {"username": "zed", "roles": [{"rolename": "main"}]},
+                {"username": "guest"},
+                {"username": "idle"}
+            ],
+            "groups": [
+                {"groupname": "active", "roles": [{"rolename": "main"}],
+                 "clients": [{"username": "amy", "priority": 4}]},
+                {"groupname": "open", "roles": [{"rolename": "main"}],
+                 "clients": [{"username": "guest"}]}
+            ],
+            "roles": [{"rolename": "main", "acls": [
+                {"acltype": "subscribePattern", "topic": "#", "priority": 2, "allow": true},
+                {"acltype": "subscribePattern", "topic": "+", "priority": 2, "allow": false},
+                {"acltype": "subscribeLiteral", "topic": "exact", "allow": false},
+                {"acltype": "subscribeLiteral", "topic": "exact", "priority": 99, "allow": true},
+                {"acltype": "unsubscribeLiteral", "topic": "exact", "allow": true}
+            ]}],
+            "anonymousGroup": "open"
+        });
+        let original = DynamicSecurity::parse(source.to_string().as_bytes()).unwrap();
+        let legacy_groups: BTreeMap<_, _> = original
+            .groups
+            .iter()
+            .map(|(name, group)| (name, (&group.text, &group.roles)))
+            .collect();
+        let legacy_roles: BTreeMap<_, _> = original
+            .roles
+            .iter()
+            .map(|(name, role)| (name, (&role.text, role.allow_wildcards, &role.acls.entries)))
+            .collect();
+        let legacy = rmp_serde::to_vec(&(
+            &original.clients,
+            legacy_groups,
+            legacy_roles,
+            &original.anonymous_group,
+            original.defaults,
+            original.change_index,
+        ))
+        .unwrap();
+        assert_eq!(rmp_serde::to_vec(&original).unwrap(), legacy);
+        let mut state: DynamicSecurity = rmp_serde::from_slice(&legacy).unwrap();
+        assert_eq!(state.to_json().unwrap(), original.to_json().unwrap());
+        assert_eq!(
+            state.groups["active"].members,
+            BTreeMap::from([("amy".into(), 4)])
+        );
+        assert_eq!(state.roles["main"].clients, BTreeSet::from(["zed".into()]));
+        assert_eq!(
+            state.roles["main"].groups,
+            BTreeSet::from(["active".into(), "open".into()])
+        );
+        for username in [Some("amy"), Some("zed"), Some("guest"), None] {
+            for (topic, access, expected) in [
+                ("exact", Subscribe, Some(false)),  // literal beats the pattern
+                ("exact", Unsubscribe, Some(true)), // separate literal ACL type
+                ("other", Subscribe, Some(true)),   // equal priority: input order
+            ] {
+                assert_eq!(original.authorize("c", username, topic, access), expected);
+                assert_eq!(state.authorize("c", username, topic, access), expected);
+            }
+        }
+
+        let run = |state: &mut DynamicSecurity, command: Value, kicks: &[Option<&str>]| {
+            let request = json!({"commands": [command]});
+            let request = DynsecRequest::prepare(request.to_string().as_bytes()).unwrap();
+            let result = state.apply(request);
+            let reply: Value = serde_json::from_slice(&result.response).unwrap();
+            assert!(reply["responses"][0].get("error").is_none(), "{reply}");
+            assert_eq!(
+                result
+                    .kicks
+                    .iter()
+                    .map(Option::as_deref)
+                    .collect::<Vec<_>>(),
+                kicks
+            );
+            reply["responses"][0]["data"].clone()
+        };
+        run(
+            &mut state,
+            json!({"command": "removeRoleACL", "rolename": "main",
+            "acltype": "subscribeLiteral", "topic": "exact"}),
+            &[None, Some("amy"), Some("guest"), Some("zed")],
+        );
+        assert_eq!(
+            state.authorize("c", Some("amy"), "exact", Subscribe),
+            Some(true)
+        );
+        assert_eq!(
+            state.authorize("c", Some("amy"), "exact", Unsubscribe),
+            Some(true)
+        );
+        run(
+            &mut state,
+            json!({"command": "addRoleACL", "rolename": "main",
+            "acltype": "subscribeLiteral", "topic": "new", "allow": false}),
+            &[None, Some("amy"), Some("guest"), Some("zed")],
+        );
+        assert_eq!(
+            state.authorize("c", Some("amy"), "new", Subscribe),
+            Some(false)
+        );
+
+        run(
+            &mut state,
+            json!({"command": "modifyGroup", "groupname": "active",
+            "clients": [{"username": "idle", "priority": 3}, {"username": "idle", "priority": 9}]}),
+            &[Some("amy"), Some("idle")],
+        );
+        assert_eq!(
+            state.groups["active"].members,
+            BTreeMap::from([("idle".into(), 3)])
+        );
+        run(
+            &mut state,
+            json!({"command": "modifyClient", "username": "zed",
+            "roles": [], "groups": [{"groupname": "active"}]}),
+            &[Some("zed")],
+        );
+        assert!(state.roles["main"].clients.is_empty());
+        let group = run(
+            &mut state,
+            json!({"command": "getGroup", "groupname": "active"}),
+            &[],
+        );
+        assert_eq!(
+            group["group"]["clients"],
+            json!([{"username": "idle"}, {"username": "zed"}])
+        );
+
+        run(
+            &mut state,
+            json!({"command": "removeGroupRole", "groupname": "open", "rolename": "main"}),
+            &[None],
+        );
+        run(
+            &mut state,
+            json!({"command": "addGroupRole", "groupname": "open", "rolename": "main"}),
+            &[None],
+        );
+        run(
+            &mut state,
+            json!({"command": "removeGroupClient", "groupname": "open", "username": "guest"}),
+            &[Some("guest")],
+        );
+        run(
+            &mut state,
+            json!({"command": "addGroupClient", "groupname": "open", "username": "amy"}),
+            &[Some("amy")],
+        );
+        run(
+            &mut state,
+            json!({"command": "addClientRole", "username": "guest", "rolename": "main"}),
+            &[Some("guest")],
+        );
+        run(
+            &mut state,
+            json!({"command": "removeClientRole", "username": "guest", "rolename": "main"}),
+            &[Some("guest")],
+        );
+        run(
+            &mut state,
+            json!({"command": "createClient", "username": "new", "roles": [{"rolename": "main"}],
+            "groups": [{"groupname": "open"}]}),
+            &[],
+        );
+        run(
+            &mut state,
+            json!({"command": "deleteClient", "username": "new"}),
+            &[Some("new")],
+        );
+        run(
+            &mut state,
+            json!({"command": "deleteGroup", "groupname": "active"}),
+            &[Some("idle"), Some("zed")],
+        );
+        assert!(state.clients["idle"].groups.is_empty());
+        assert!(state.clients["zed"].groups.is_empty());
+        run(
+            &mut state,
+            json!({"command": "deleteRole", "rolename": "main"}),
+            &[None, Some("amy")],
+        );
+        assert!(state.groups["open"].roles.is_empty());
     }
 }

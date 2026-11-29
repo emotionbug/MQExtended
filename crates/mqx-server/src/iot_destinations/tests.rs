@@ -156,6 +156,66 @@ fn create_body(url: &str) -> Bytes {
     )
 }
 
+#[test]
+fn managed_scope_index_matches_segment_boundaries_and_origin_aliases() {
+    let load = |urls: &[&str]| {
+        let bindings: Vec<_> = urls
+            .iter()
+            .map(|url| json!({"confirmation_url":url, "certificate_sha256":"00".repeat(32)}))
+            .collect();
+        Destinations::from_config(
+            Some(serde_json::from_value(json!({"bindings": bindings})).unwrap()),
+            Path::new("."),
+            &BROKER_HOST.parse().unwrap(),
+        )
+    };
+    let config = load(&[
+        "https://hooks.example.test/owned-z",
+        "https://hooks.example.test:8443/",
+        "https://hooks.example.test:443/owned/",
+        "https://other.example.test/owned/",
+    ])
+    .unwrap();
+    assert_eq!(config.scopes.len(), config.bindings.len());
+    for url in [
+        "https://hooks.example.test/owned?reading=1",
+        DATA,
+        "https://hooks.example.test/owned-z",
+        "https://hooks.example.test/owned-zz/data",
+        "https://hooks.example.test/owned%2Fdata",
+        "https://hooks.example.test/other",
+        "https://hooks.example.test:8443/other",
+        "https://other.example.test/owned",
+        "https://more.example.test/owned",
+    ] {
+        let expected = config
+            .bindings
+            .values()
+            .any(|binding| destinations::within_scope(url, &binding.uri));
+        let action = Dispatch {
+            rule: "test".into(),
+            action: json!({"http":{"url":url}}),
+            payload: Vec::new(),
+            processed_at_ms: 0,
+            destination_generation: None,
+        };
+        assert_eq!(
+            matches!(config.delivery(&action), Delivery::Denied),
+            expected,
+            "{url}"
+        );
+    }
+    assert!(
+        load(&[
+            "https://hooks.example.test/owned-z",
+            "https://hooks.example.test/owned/data",
+            "https://hooks.example.test/owned",
+        ])
+        .is_err()
+    );
+    assert!(load(&[URL, "https://hooks.example.test:443/owned/"]).is_err());
+}
+
 #[tokio::test]
 async fn signed_sdk_lifecycle_uses_real_pinned_tls_and_fences_stale_dispatches() {
     let dir = tempfile::tempdir().unwrap();

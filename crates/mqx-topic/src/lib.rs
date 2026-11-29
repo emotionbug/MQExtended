@@ -39,15 +39,6 @@ pub enum TopicError {
 #[error("invalid topic or subscription for matching")]
 pub struct MatchError;
 
-/// Bytes up to (not including) the first NUL, mirroring C string semantics.
-fn c_bytes(s: &str) -> &[u8] {
-    let b = s.as_bytes();
-    match b.iter().position(|&c| c == 0) {
-        Some(end) => &b[..end],
-        None => b,
-    }
-}
-
 /// Validates a topic used for PUBLISH (`mosquitto_pub_topic_check`).
 pub fn validate_topic_name(topic: &str) -> Result<(), TopicError> {
     validated_topic_name(topic).map(|_| ())
@@ -74,19 +65,28 @@ fn validated_topic_name(topic: &str) -> Result<&str, TopicError> {
 /// Validates a topic filter used for SUBSCRIBE or in ACLs
 /// (`mosquitto_sub_topic_check`).
 pub fn validate_topic_filter(filter: &str) -> Result<(), TopicError> {
-    let bytes = c_bytes(filter);
-    let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
+    validated_topic_filter(filter).map(|_| ())
+}
+
+fn validated_topic_filter(filter: &str) -> Result<&str, TopicError> {
+    let bytes = filter.as_bytes();
+    let mut end = bytes.len();
+    let next = |i: usize| bytes.get(i + 1).copied().unwrap_or(0);
     let mut prev = 0u8;
     let mut levels = 0usize;
     for (i, &c) in bytes.iter().enumerate() {
         match c {
+            0 => {
+                end = i;
+                break;
+            }
             b'+' => {
-                if (prev != 0 && prev != b'/') || (at(i + 1) != 0 && at(i + 1) != b'/') {
+                if !matches!(prev, 0 | b'/') || !matches!(next(i), 0 | b'/') {
                     return Err(TopicError::InvalidWildcard);
                 }
             }
             b'#' => {
-                if (prev != 0 && prev != b'/') || at(i + 1) != 0 {
+                if !matches!(prev, 0 | b'/') || next(i) != 0 {
                     return Err(TopicError::InvalidWildcard);
                 }
             }
@@ -95,7 +95,8 @@ pub fn validate_topic_filter(filter: &str) -> Result<(), TopicError> {
         }
         prev = c;
     }
-    check_len_and_levels(bytes.len(), levels)
+    check_len_and_levels(end, levels)?;
+    Ok(&filter[..end])
 }
 
 fn check_len_and_levels(len: usize, levels: usize) -> Result<(), TopicError> {
@@ -116,7 +117,7 @@ fn check_len_and_levels(len: usize, levels: usize) -> Result<(), TopicError> {
 /// Filters starting with `$` only match topics starting with `$` and vice
 /// versa, so `#` never matches `$SYS/...`.
 pub fn matches(filter: &str, topic: &str) -> Result<bool, MatchError> {
-    topic_matches_sub(c_bytes(filter), c_bytes(topic), None, None, false)
+    topic_matches_sub(filter.as_bytes(), topic.as_bytes(), None, None, false)
 }
 
 /// [`matches`] with ACL pattern substitution of whole `%c` (client id) and
@@ -129,18 +130,18 @@ pub fn matches_with_pattern(
     username: Option<&str>,
 ) -> Result<bool, MatchError> {
     topic_matches_sub(
-        c_bytes(filter),
-        c_bytes(topic),
-        client_id.map(c_bytes),
-        username.map(c_bytes),
+        filter.as_bytes(),
+        topic.as_bytes(),
+        client_id.map(str::as_bytes),
+        username.map(str::as_bytes),
         true,
     )
 }
 
 /// Port of `topic_matches_sub` from `libcommon/topic_common.c`. `si`/`ti`
-/// replace the C `sub`/`topic` pointers; reading past the end yields 0 like
-/// the C terminator. `last` replaces `lastchar` (index of the previously
-/// consumed filter byte).
+/// replace the C `sub`/`topic` pointers; a slice end is an implicit terminator.
+/// Stop at either kind of terminator without prescanning any input for NUL.
+/// `last` is the index of the previously consumed filter byte.
 fn topic_matches_sub(
     sub: &[u8],
     topic: &[u8],
@@ -151,7 +152,7 @@ fn topic_matches_sub(
     let s = |i: usize| sub.get(i).copied().unwrap_or(0);
     let t = |i: usize| topic.get(i).copied().unwrap_or(0);
 
-    if sub.is_empty() || topic.is_empty() {
+    if s(0) == 0 || t(0) == 0 {
         return Err(MatchError);
     }
     if (s(0) == b'$' && t(0) != b'$') || (t(0) == b'$' && s(0) != b'$') {
@@ -177,20 +178,20 @@ fn topic_matches_sub(
             } else {
                 username
             };
-            let substitute = match substitute {
-                Some(p) if !p.is_empty() => p,
-                _ => return Ok(false),
-            };
+            let p = |i: usize| substitute.and_then(|p| p.get(i)).copied().unwrap_or(0);
+            if p(0) == 0 {
+                return Ok(false);
+            }
             si += 2;
             let mut pi = 0usize;
-            while pi < substitute.len() && t(ti) != 0 && t(ti) != b'/' {
-                if substitute[pi] != t(ti) {
+            while p(pi) != 0 && t(ti) != 0 && t(ti) != b'/' {
+                if p(pi) != t(ti) {
                     return Ok(false);
                 }
                 pi += 1;
                 ti += 1;
             }
-            if pi < substitute.len() {
+            if p(pi) != 0 {
                 // Substituted level is longer than the topic level.
                 return Ok(false);
             }
@@ -286,6 +287,41 @@ fn topic_matches_sub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topic_matching_stops_at_c_terminators_without_prescanning() {
+        for (filter, topic, client, user, expected) in [
+            ("a/#", "a", "c", "u", Ok(true)),
+            ("+/x", "/x", "c", "u", Ok(true)),
+            ("$SYS/#", "a", "c", "u", Ok(false)),
+            ("a/#/bad", "no_match", "c", "u", Err(MatchError)),
+            ("a/+", "a/+", "c", "u", Err(MatchError)),
+            ("a/%c/#", "a/dev", "dev", "u", Ok(true)),
+            ("a/%u", "a/名", "c", "名", Ok(true)),
+            ("a/%u", "a/", "c", "", Ok(false)),
+            ("%c", "a", "a/b", "u", Ok(false)),
+            ("#", "", "c", "u", Err(MatchError)),
+            ("", "x", "c", "u", Err(MatchError)),
+        ] {
+            let filter_c = format!("{filter}\0#/");
+            let topic_c = format!("{topic}\0+");
+            let client_c = format!("{client}\0more");
+            let user_c = format!("{user}\0more");
+            assert_eq!(matches(&filter_c, &topic_c), matches(filter, topic));
+            assert_eq!(
+                matches_with_pattern(filter, topic, Some(client), Some(user)),
+                expected
+            );
+            assert_eq!(
+                matches_with_pattern(&filter_c, &topic_c, Some(&client_c), Some(&user_c)),
+                expected
+            );
+            assert_eq!(
+                validate_topic_filter(&filter_c),
+                validate_topic_filter(filter)
+            );
+        }
+    }
 
     #[test]
     fn topic_name_rules() {

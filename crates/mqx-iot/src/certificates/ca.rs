@@ -12,6 +12,7 @@ use super::{
 
 // AWS IoT limits authorities with the same subject within an account.
 const MAX_SAME_SUBJECT: usize = 10;
+const MAX_AUTHORITIES: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -51,9 +52,7 @@ struct Authority {
     version: u64,
     validity: Validity,
     tags: BTreeMap<String, String>,
-    #[serde(default)]
     auto_registration: bool,
-    #[serde(default)]
     registration_config: Option<RegistrationConfig>,
 }
 
@@ -233,10 +232,7 @@ impl Store {
             "ListCACertificates" => self.authorities.list(r),
             "DeleteCACertificate" => {
                 let id = request_id(r)?;
-                let has_children = self
-                    .certificates
-                    .values()
-                    .any(|cert| cert.in_scope(r) && cert.issuer_id.as_deref() == Some(id));
+                let has_children = self.issuer_certificates(r, id).is_some();
                 self.authorities.delete(r, id, has_children)
             }
             "RegisterCertificate" => {
@@ -334,6 +330,13 @@ impl Authorities {
         let tags = validate_tags(body.tags)?;
         if let Some(existing) = self.rows.get(&authority.id) {
             return Err(super::already_registered(&authority.id, &existing.arn));
+        }
+        if self.rows.len() >= MAX_AUTHORITIES {
+            return Err(Response::error(
+                410,
+                "LimitExceededException",
+                "The CA certificate quota is exhausted",
+            ));
         }
         let subject_hash = authority.certificate.subject_name_hash();
         let ids = self.by_subject.entry(subject_hash).or_default();

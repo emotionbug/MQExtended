@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt::Display,
     fs,
     future::{Future, pending},
@@ -241,7 +242,7 @@ struct LiveTls {
 #[derive(PartialEq, Eq)]
 struct CertificateFingerprint {
     files: [Option<CertificateFileMetadata>; 5],
-    ca_entries: Vec<(u32, u32, Option<CertificateFileMetadata>)>,
+    ca_entries: HashMap<(u32, u32), Option<CertificateFileMetadata>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -283,10 +284,17 @@ fn certificate_fingerprint(tls: &crate::TlsConfig) -> CertificateFingerprint {
             .capath
             .as_deref()
             .and_then(|directory| tls::capath_entries(directory).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(hash, index, path)| (hash, index, certificate_file_metadata(&path)))
-            .collect(),
+            .and_then(|entries| {
+                entries
+                    .map(|entry| {
+                        entry.map(|(hash, index, path)| {
+                            ((hash, index), certificate_file_metadata(&path))
+                        })
+                    })
+                    .collect::<Result<_, _>>()
+                    .ok()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -497,7 +505,7 @@ impl Server {
                 let (region, account) = endpoint.namespace();
                 let binding = iot_domains::listener_binding(listener, &region, &account)?
                     .ok_or_else(invalid)?;
-                if !endpoint.domain_catalog().contains(&binding) {
+                if !endpoint.has_domain_binding(&binding) {
                     return Err(invalid());
                 }
                 Some(binding)
@@ -1337,18 +1345,10 @@ fn descriptor_budgets(
             let available = usize::try_from(soft)
                 .unwrap_or(usize::MAX)
                 .saturating_sub(open);
-            let reserve = (available / 2).min(4096);
-            // Keep the control-plane listener reachable at full MQTT load;
-            // an HTTP static response may also own a second descriptor.
-            let http = if listeners
+            let has_http = listeners
                 .iter()
-                .any(|l| l.options.config.protocol == ListenerProtocol::HttpApi)
-            {
-                (reserve / 4).min(64)
-            } else {
-                0
-            };
-            let mqtt = available.saturating_sub(reserve + http);
+                .any(|l| l.options.config.protocol == ListenerProtocol::HttpApi);
+            let (mqtt, http) = split_descriptor_budget(available, has_http);
             let budget =
                 |count: usize| Some(Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS))));
             return (budget(mqtt), budget(http));
@@ -1357,6 +1357,19 @@ fn descriptor_budgets(
     #[cfg(not(unix))]
     let _ = listeners;
     (None, None)
+}
+
+#[cfg(unix)]
+fn split_descriptor_budget(available: usize, has_http: bool) -> (usize, usize) {
+    let reserve = (available / 2).min(4096);
+    // Leave slots for MQTT, HTTP and a static file even when dividing the
+    // reserve would otherwise round the HTTP budget down to zero.
+    let http = if has_http && available >= 3 {
+        (reserve / 4).clamp(1, 64)
+    } else {
+        0
+    };
+    (available.saturating_sub(reserve + http), http)
 }
 
 async fn listener_addresses(
@@ -1647,6 +1660,46 @@ mod tests {
         assert!(poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx).is_pending())).await);
         drop(first);
         assert_eq!(serving.await.unwrap().1, Some(second.local_addr().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_budget_keeps_http_available_with_three_free_descriptors() {
+        assert_eq!(split_descriptor_budget(3, true), (1, 1));
+        assert_eq!(split_descriptor_budget(3, false), (2, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capath_fingerprints_track_hashed_entries_and_replaced_link_targets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capath = dir.path().join("capath");
+        let target = dir.path().join("authority");
+        fs::create_dir(&capath).unwrap();
+        fs::write(&target, b"old").unwrap();
+        symlink(&target, capath.join("cafebeef.0")).unwrap();
+        fs::write(capath.join("cafebeef.1"), b"certificate").unwrap();
+        fs::write(capath.join("cafebeef.01"), b"not an indexed certificate").unwrap();
+        let tls = crate::TlsConfig {
+            capath: Some(capath),
+            ..Default::default()
+        };
+        let before = certificate_fingerprint(&tls);
+        assert_eq!(before.ca_entries.len(), 2);
+        assert!(before.ca_entries[&(0xcafe_beef, 0)].is_some());
+        assert!(before.ca_entries[&(0xcafe_beef, 1)].is_some());
+        assert!(before == certificate_fingerprint(&tls));
+
+        // Same byte count, but a new inode outside the watched directory.
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"new").unwrap();
+        fs::rename(replacement, target).unwrap();
+        let after = certificate_fingerprint(&tls);
+        assert!(before.files == after.files);
+        assert!(before.ca_entries[&(0xcafe_beef, 1)] == after.ca_entries[&(0xcafe_beef, 1)]);
+        assert!(before.ca_entries[&(0xcafe_beef, 0)] != after.ca_entries[&(0xcafe_beef, 0)]);
     }
 
     #[tokio::test]

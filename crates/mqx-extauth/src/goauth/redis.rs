@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use crate::net::resp::{Connection, Value};
+use crate::net::{
+    BACKEND_TIMEOUT,
+    resp::{Connection, Value},
+};
 
 use super::backend::BackendError;
 
@@ -21,8 +24,10 @@ const MAX_IDLE_CONNECTIONS: usize = 64;
 pub(crate) struct Client {
     password: String,
     mode: Mode,
-    idle: Mutex<HashMap<Arc<str>, Connection>>,
+    idle: Mutex<Option<Idle>>,
 }
+
+type Idle = HashMap<Arc<str>, Connection>;
 
 enum Mode {
     Standalone {
@@ -40,17 +45,35 @@ type SlotRange = (RangeInclusive<u16>, Arc<str>);
 #[derive(Default)]
 struct Routes {
     ranges: Vec<SlotRange>,
+    by_start: Vec<usize>,
     moved: HashMap<u16, Arc<str>>,
 }
 
 impl Routes {
+    fn new(ranges: Vec<SlotRange>) -> Result<Self, BackendError> {
+        let mut by_start: Vec<_> = (0..ranges.len()).collect();
+        by_start.sort_unstable_by_key(|&index| *ranges[index].0.start());
+        if by_start
+            .windows(2)
+            .any(|pair| ranges[pair[0]].0.end() >= ranges[pair[1]].0.start())
+        {
+            return Err(BackendError::new("overlapping Redis CLUSTER SLOTS ranges"));
+        }
+        Ok(Self {
+            ranges,
+            by_start,
+            moved: HashMap::new(),
+        })
+    }
+
     fn address(&self, slot: Option<u16>) -> Option<&Arc<str>> {
         slot.and_then(|slot| {
             self.moved.get(&slot).or_else(|| {
-                self.ranges
-                    .iter()
-                    .find(|(range, _)| range.contains(&slot))
-                    .map(|(_, addr)| addr)
+                let index = self
+                    .by_start
+                    .partition_point(|&index| *self.ranges[index].0.start() <= slot);
+                let (range, addr) = &self.ranges[self.by_start[index.checked_sub(1)?]];
+                range.contains(&slot).then_some(addr)
             })
         })
         .or_else(|| self.ranges.first().map(|(_, addr)| addr))
@@ -65,7 +88,7 @@ impl Client {
                 address: address.into(),
                 db,
             },
-            idle: Mutex::default(),
+            idle: Mutex::new(Some(HashMap::new())),
         }
     }
 
@@ -76,7 +99,7 @@ impl Client {
                 seeds: addresses.into_iter().map(Arc::from).collect(),
                 routes: Mutex::default(),
             },
-            idle: Mutex::default(),
+            idle: Mutex::new(Some(HashMap::new())),
         }
     }
 
@@ -91,10 +114,12 @@ impl Client {
     }
 
     pub(crate) fn close(&self) {
-        self.idle
+        let idle = self
+            .idle
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .clear();
+            .take();
+        drop(idle);
     }
 
     // backends/redis.go: GetUser, GetSuperuser, CheckAcl and cache/cache.go:
@@ -163,6 +188,16 @@ impl Client {
         seeds: &[Arc<str>],
         routes: &Mutex<Routes>,
     ) -> Result<(), BackendError> {
+        tokio::time::timeout(BACKEND_TIMEOUT, self.load_routes(seeds, routes))
+            .await
+            .map_err(|_| BackendError::new("Redis cluster topology refresh timed out"))?
+    }
+
+    async fn load_routes(
+        &self,
+        seeds: &[Arc<str>],
+        routes: &Mutex<Routes>,
+    ) -> Result<(), BackendError> {
         let mut seen = HashSet::new();
         let mut candidates = Vec::new();
         let mut push = |address: &Arc<str>| {
@@ -187,12 +222,10 @@ impl Client {
                 .await
                 .and_then(checked)
                 .and_then(|reply| parse_slots(reply, address))
+                .and_then(Routes::new)
             {
-                Ok(ranges) => {
-                    *routes.lock().unwrap_or_else(|err| err.into_inner()) = Routes {
-                        ranges,
-                        moved: HashMap::new(),
-                    };
+                Ok(updated) => {
+                    *routes.lock().unwrap_or_else(|err| err.into_inner()) = updated;
                     return Ok(());
                 }
                 Err(err) => last = err,
@@ -211,6 +244,8 @@ impl Client {
             .idle
             .lock()
             .unwrap_or_else(|err| err.into_inner())
+            .as_mut()
+            .ok_or_else(|| BackendError::new("Redis client is closed"))?
             .remove(address);
         let reused = pooled.is_some();
         let mut connection = match pooled {
@@ -238,6 +273,9 @@ impl Client {
             Err(err) => return Err(redis_error(err)),
         };
         let mut idle = self.idle.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(idle) = idle.as_mut() else {
+            return Ok(value);
+        };
         // Redis can advertise different node addresses across every failover;
         // retain a bounded working set, not a socket for each old address.
         if idle.len() == MAX_IDLE_CONNECTIONS
@@ -349,6 +387,9 @@ fn parse_slots(reply: Value, origin: &str) -> Result<Vec<SlotRange>, BackendErro
     let Value::Array(ranges) = reply else {
         return Err(invalid());
     };
+    if ranges.len() > usize::from(SLOTS) {
+        return Err(invalid());
+    }
     let mut parsed = Vec::with_capacity(ranges.len());
     for range in ranges {
         let Value::Array(fields) = range else {
@@ -431,6 +472,30 @@ mod tests {
             redirect("ASK 42 127.0.0.1:9001", "127.0.0.1:8900"),
             Some((42, true, "127.0.0.1:9001".into()))
         );
+    }
+
+    #[test]
+    fn redis_slot_index_preserves_ranges_fallback_and_redirects() {
+        let mut routes = Routes::new(vec![
+            (64..=100, "original-first:1".into()),
+            (0..=10, "first-slot:1".into()),
+            (30..=61, "middle:1".into()),
+        ])
+        .unwrap();
+        routes.moved.insert(31, "moved:1".into());
+        for (slot, owner) in [
+            (None, "original-first:1"),
+            (Some(0), "first-slot:1"),
+            (Some(10), "first-slot:1"),
+            (Some(11), "original-first:1"),
+            (Some(30), "middle:1"),
+            (Some(31), "moved:1"),
+            (Some(62), "original-first:1"),
+            (Some(100), "original-first:1"),
+        ] {
+            assert_eq!(routes.address(slot).map(|addr| addr.as_ref()), Some(owner));
+        }
+        assert!(Routes::new(vec![(0..=3, "a:1".into()), (3..=6, "b:1".into())]).is_err());
     }
 
     #[tokio::test]
@@ -561,6 +626,7 @@ mod tests {
         }
         let (_, mut closed) = {
             let idle = client.idle.lock().unwrap();
+            let idle = idle.as_ref().unwrap();
             assert_eq!(idle.len(), MAX_IDLE_CONNECTIONS);
             peers
                 .into_iter()
@@ -568,5 +634,54 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(closed.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn closing_redis_prevents_returning_a_socket_to_the_idle_pool() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let client =
+            Client::standalone(listener.local_addr().unwrap().to_string(), String::new(), 0);
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut command = [0; 14];
+            socket.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, b"*1\r\n$4\r\nping\r\n");
+            client.close();
+            socket.write_all(b"+PONG\r\n").await.unwrap();
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (pong, ()) = tokio::join!(client.ping(), peer);
+        assert!(pong.is_ok());
+        assert!(client.ping().await.is_err());
+        assert!(client.idle.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn redis_topology_refresh_has_one_budget_across_candidates() {
+        let stalled = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let healthy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let seeds = [
+            Arc::<str>::from(stalled.local_addr().unwrap().to_string()),
+            Arc::<str>::from(healthy.local_addr().unwrap().to_string()),
+        ];
+        let client = Client::cluster(Vec::new(), String::new());
+        let routes = Mutex::new(Routes::default());
+        let peer = async {
+            let (mut socket, _) = stalled.accept().await.unwrap();
+            let mut bytes = [0; 28];
+            socket.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"*2\r\n$7\r\ncluster\r\n$5\r\nslots\r\n");
+            tokio::time::pause();
+            tokio::time::advance(BACKEND_TIMEOUT).await;
+            socket
+        };
+        let (result, _peer) = tokio::join!(client.refresh_routes(&seeds, &routes), peer);
+        assert_eq!(
+            result,
+            Err(BackendError::new(
+                "Redis cluster topology refresh timed out"
+            ))
+        );
+        assert!(routes.lock().unwrap().ranges.is_empty());
     }
 }

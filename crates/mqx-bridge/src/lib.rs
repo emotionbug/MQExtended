@@ -15,6 +15,7 @@ use mqx_codec::{
     self as legacy, LastWill, QoS,
     v5::{self, Packet, Property, Publish, PublishAck, ReasonCode as R},
 };
+use mqx_topic::{SubscriptionIndex, TopicError};
 use tokio::{
     net::TcpStream,
     sync::watch,
@@ -248,6 +249,8 @@ struct Peer<'a> {
     connected_at: Option<Instant>,
     receive_maximum: u16,
     send_maximum: Option<u16>,
+    inbound_remap: RemapIndex,
+    outbound_remap: RemapIndex,
 }
 
 enum End {
@@ -287,6 +290,8 @@ impl<'a> Peer<'a> {
                 config.receive_maximum
             },
             send_maximum: None,
+            inbound_remap: remap_index(config, true),
+            outbound_remap: remap_index(config, false),
         }
     }
 
@@ -780,7 +785,7 @@ impl<'a> Peer<'a> {
                     return Err(Error::ProtocolReason(R::QOS_NOT_SUPPORTED));
                 }
                 wire.resolve_alias(&mut publish)?;
-                remap(&mut publish.topic, config, true);
+                remap(&mut publish.topic, config, true, &self.inbound_remap);
                 if mqx_topic::validate_topic_name(&publish.topic).is_err() {
                     return Err(Error::ProtocolReason(R::MALFORMED_PACKET));
                 }
@@ -900,7 +905,7 @@ impl<'a> Peer<'a> {
     ) -> Result<(), Error> {
         let mid = match &mut packet {
             Packet::Publish(p) => {
-                remap(&mut p.topic, config, false);
+                remap(&mut p.topic, config, false, &self.outbound_remap);
                 p.retain &= self.retain;
                 tracing::debug!(
                     "Sending PUBLISH to {} (d{}, q{}, r{}, m{}, '{}', ... ({} bytes))",
@@ -1039,29 +1044,70 @@ fn ack(packet_id: legacy::PacketId, reason: R) -> PublishAck {
     }
 }
 
-// src/bridge_topic.c: bridge__remap_topic_in and lib/send_publish.c:
-// send__publish. Rules without prefixes do not participate in remapping.
-fn remap(topic: &mut String, config: &BridgeConfig, incoming: bool) {
-    for rule in &config.topics {
-        let (filter, strip, add) = if incoming && rule.incoming() {
-            (&rule.remote_filter, &rule.remote_prefix, &rule.local_prefix)
-        } else if !incoming && rule.outgoing() {
-            (&rule.local_filter, &rule.local_prefix, &rule.remote_prefix)
-        } else {
-            continue;
-        };
-        if (strip.is_some() || add.is_some()) && mqx_topic::matches(filter, topic).unwrap_or(false)
-        {
-            if let Some(prefix) = strip
-                && topic.starts_with(prefix)
-            {
-                topic.drain(..prefix.len());
-            }
-            if let Some(prefix) = add {
-                topic.insert_str(0, prefix);
-            }
-            return;
+type RemapIndex = Result<Option<Box<SubscriptionIndex<(), usize>>>, TopicError>;
+
+fn remap_filter(rule: &Topic, incoming: bool) -> Option<&str> {
+    if rule.local_prefix.is_none() && rule.remote_prefix.is_none() {
+        return None;
+    }
+    if incoming && rule.incoming() {
+        Some(&rule.remote_filter)
+    } else if !incoming && rule.outgoing() {
+        Some(&rule.local_filter)
+    } else {
+        None
+    }
+}
+
+fn remap_index(config: &BridgeConfig, incoming: bool) -> RemapIndex {
+    let mut index = None;
+    // For duplicate filters only the earliest rule can win.
+    for (order, rule) in config.topics.iter().enumerate().rev() {
+        if let Some(filter) = remap_filter(rule, incoming) {
+            index
+                .get_or_insert_with(Box::<SubscriptionIndex<_, _>>::default)
+                .insert(filter, (), order)?;
         }
+    }
+    Ok(index)
+}
+
+// src/bridge_topic.c: bridge__remap_topic_in and lib/send_publish.c:
+// send__publish. The first configured matching rule wins, not trie order.
+fn remap(topic: &mut String, config: &BridgeConfig, incoming: bool, index: &RemapIndex) {
+    let matched = match index {
+        Ok(None) => return,
+        Ok(Some(index)) => {
+            let mut first = usize::MAX;
+            index
+                .for_each_match(topic, |_, &order| first = first.min(order))
+                .ok()
+                .map(|()| config.topics.get(first))
+        }
+        Err(_) => None,
+    };
+    // The JSON loader validates filters and the codec validates topics, but
+    // callers of this crate can supply filters the trie cannot represent.
+    let Some(rule) = matched.unwrap_or_else(|| {
+        config.topics.iter().find(|rule| {
+            remap_filter(rule, incoming)
+                .is_some_and(|filter| mqx_topic::matches(filter, topic).unwrap_or(false))
+        })
+    }) else {
+        return;
+    };
+    let (strip, add) = if incoming {
+        (&rule.remote_prefix, &rule.local_prefix)
+    } else {
+        (&rule.local_prefix, &rule.remote_prefix)
+    };
+    let strip_len = strip
+        .as_deref()
+        .filter(|&prefix| topic.starts_with(prefix))
+        .map_or(0, str::len);
+    let prefix = add.as_deref().unwrap_or_default();
+    if strip_len != 0 || !prefix.is_empty() {
+        topic.replace_range(..strip_len, prefix);
     }
 }
 
@@ -1109,5 +1155,56 @@ fn reason_string(reason: u8) -> &'static str {
         0xa1 => "Subscription identifiers not supported",
         0xa2 => "Wildcard Subscriptions not supported",
         _ => "Unknown reason",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_remapping_preserves_configuration_order_and_wildcard_matches() {
+        let rule = |direction, pattern: &str, local: &str, remote: &str| Topic {
+            pattern: Some(pattern.into()),
+            direction,
+            qos: QoS::AtMostOnce,
+            local_prefix: (!local.is_empty()).then(|| local.into()),
+            remote_prefix: (!remote.is_empty()).then(|| remote.into()),
+            local_filter: format!("{local}{pattern}"),
+            remote_filter: format!("{remote}{pattern}"),
+        };
+        let mut config = BridgeConfig::new("remapper".into());
+        config.topics = vec![
+            rule(Direction::Both, "#", "", ""),
+            rule(Direction::Both, "site/#", "", "up/"),
+            rule(Direction::Out, "site/one", "", "later/"),
+            rule(Direction::Out, "site/#", "", "duplicate/"),
+            rule(Direction::In, "+/#", "local/", "online/"),
+            rule(Direction::Out, "$SYS/#", "", "dollar/"),
+        ];
+        let inbound = remap_index(&config, true);
+        let outbound = remap_index(&config, false);
+        assert!(matches!(inbound, Ok(Some(_))));
+        assert!(matches!(outbound, Ok(Some(_))));
+        for (input, incoming, expected) in [
+            ("site", false, "up/site"),
+            ("site/one", false, "up/site/one"),
+            ("site/", false, "up/site/"),
+            ("elsewhere", false, "elsewhere"),
+            ("up/site", true, "site"),
+            ("up/site/one", true, "site/one"),
+            ("online/", true, "local/"),
+            ("online/one/two", true, "local/one/two"),
+            ("$SYS/alive", false, "dollar/$SYS/alive"),
+            ("$SYS/alive", true, "$SYS/alive"),
+        ] {
+            let mut indexed = input.to_owned();
+            let index = if incoming { &inbound } else { &outbound };
+            remap(&mut indexed, &config, incoming, index);
+            assert_eq!(indexed, expected);
+            let mut linear = input.to_owned();
+            remap(&mut linear, &config, incoming, &Err(TopicError::Empty));
+            assert_eq!(indexed, linear);
+        }
     }
 }

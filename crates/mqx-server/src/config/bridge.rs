@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use mqx_bridge::{BridgeConfig, Direction, Protocol, Psk, Restart, Start, Topic};
 use mqx_codec::QoS;
 
@@ -15,8 +17,9 @@ pub(super) fn parse(value: Value<'_>, notices: &mut Vec<String>) -> ParseResult<
         match value.name {
             "name" => (),
             "topics" => {
+                let mut seen = std::array::from_fn(|_| HashSet::new());
                 for (index, json) in value.array()?.iter().enumerate() {
-                    topic(&mut bridge, Value::new("topic", json), notices)
+                    topic(&mut bridge, Value::new("topic", json), notices, &mut seen)
                         .map_err(|error| format!("topics[{index}]: {}", error.0))?;
                 }
             }
@@ -292,10 +295,14 @@ fn restart(value: Value<'_>, notices: &mut Vec<String>) -> ParseResult<Restart> 
     })
 }
 
-fn topic(
+type TopicKey<'a> = (u8, u8, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+type TopicIndex<'a> = [HashSet<TopicKey<'a>>; 4];
+
+fn topic<'a>(
     bridge: &mut BridgeConfig,
-    value: Value<'_>,
+    value: Value<'a>,
     notices: &mut Vec<String>,
+    seen: &mut TopicIndex<'a>,
 ) -> ParseResult<()> {
     let object = value.object()?;
     for name in object.keys() {
@@ -306,11 +313,11 @@ fn topic(
             return Err(format!("Unknown configuration variable '{name}'.").into());
         }
     }
-    let optional_text = |v: Value<'_>| -> ParseResult<Option<String>> {
+    let optional_text = |v: Value<'a>| -> ParseResult<Option<&'a str>> {
         if v.raw_text()?.is_empty() {
             Ok(None)
         } else {
-            v.string().map(Some)
+            v.text().map(Some)
         }
     };
     let pattern = optional_text(required(object, "pattern")?)?;
@@ -339,7 +346,7 @@ fn topic(
         .map(optional_text)
         .transpose()?
         .flatten();
-    for (prefix, which) in [(&local_prefix, "local"), (&remote_prefix, "remote")] {
+    for (prefix, which) in [(local_prefix, "local"), (remote_prefix, "remote")] {
         if let Some(prefix) = prefix
             && mqx_topic::validate_topic_name(prefix).is_err()
         {
@@ -349,27 +356,33 @@ fn topic(
     if pattern.is_none() && (local_prefix.is_none() || remote_prefix.is_none()) {
         return Err("Invalid bridge remapping.".into());
     }
-    // bridge_topic.c: bridge__find_topic compares fields only if both are non-NULL.
-    let equal = |a: &Option<String>, b: &Option<String>| a.is_none() || b.is_none() || a == b;
-    if bridge.topics.iter().any(|old| {
-        old.direction == direction
-            && old.qos == qos
-            && (old.pattern.is_none() || old.pattern == pattern)
-            && equal(&old.local_prefix, &local_prefix)
-            && equal(&old.remote_prefix, &remote_prefix)
+    // bridge_topic.c: bridge__find_topic lets a missing old pattern match
+    // any new one, and compares prefixes only when present in both topics.
+    // Index each old topic by its prefix presence mask, storing the
+    // projections for every subset so a duplicate check never scans topics.
+    let mask = usize::from(local_prefix.is_some()) | (usize::from(remote_prefix.is_some()) << 1);
+    let key = |pattern, subset: usize| {
+        (
+            direction as u8,
+            qos as u8,
+            pattern,
+            if subset & 1 != 0 { local_prefix } else { None },
+            if subset & 2 != 0 { remote_prefix } else { None },
+        )
+    };
+    if seen.iter().enumerate().any(|(old_mask, entries)| {
+        let shared = old_mask & mask;
+        entries.contains(&key(None, shared))
+            || (pattern.is_some() && entries.contains(&key(pattern, shared)))
     }) {
         notices.push(format!(
             "Duplicate bridge topic '{}', skipping",
-            pattern.as_deref().unwrap_or("\"\"")
+            pattern.unwrap_or("\"\"")
         ));
         return Ok(());
     }
-    let filter = |prefix: &Option<String>| -> ParseResult<String> {
-        let filter = format!(
-            "{}{}",
-            prefix.as_deref().unwrap_or(""),
-            pattern.as_deref().unwrap_or("")
-        );
+    let filter = |prefix: Option<&str>| -> ParseResult<String> {
+        let filter = format!("{}{}", prefix.unwrap_or(""), pattern.unwrap_or(""));
         if mqx_topic::validate_topic_filter(&filter).is_err() {
             return Err(
                 format!("Invalid bridge topic prefix and pattern combination '{filter}'.").into(),
@@ -377,14 +390,19 @@ fn topic(
         }
         Ok(filter)
     };
-    let local_filter = filter(&local_prefix)?;
-    let remote_filter = filter(&remote_prefix)?;
+    let local_filter = filter(local_prefix)?;
+    let remote_filter = filter(remote_prefix)?;
+    for subset in 0..seen.len() {
+        if subset & mask == subset {
+            seen[mask].insert(key(pattern, subset));
+        }
+    }
     bridge.topics.push(Topic {
-        pattern,
+        pattern: pattern.map(str::to_owned),
         direction,
         qos,
-        local_prefix,
-        remote_prefix,
+        local_prefix: local_prefix.map(str::to_owned),
+        remote_prefix: remote_prefix.map(str::to_owned),
         local_filter,
         remote_filter,
     });

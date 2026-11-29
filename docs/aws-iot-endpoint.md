@@ -99,7 +99,7 @@ Tagging at creation needs a separate `iot:TagResource` grant. For example, a key
 
 Billing groups are local registry records, not AWS Cost Explorer or billing exports. Create, describe, update, list and delete them through the `iot` SDK. A thing belongs to at most one billing group. To move it, remove it from the old group before adding it to the new one. `DescribeThing` returns its `billingGroupName`; `ListThingsInBillingGroup` lists the group's members. A billing group does not confer MQTT permissions.
 
-To issue device certificates, configure the optional `"ca": {"certfile": "device-ca.pem", "keyfile": "device-ca.key"}`. Keep that signer separate from the HTTPS server keypair. `CreateKeysAndCertificate` returns the private key once over authenticated HTTPS; save the response securely. The generated private key is not part of the broker state.
+To issue device certificates, configure the optional `"ca": {"certfile": "device-ca.pem", "keyfile": "device-ca.key"}`. Keep that signer separate from the HTTPS server keypair. `CreateKeysAndCertificate` returns the private key once over authenticated HTTPS; save the response securely. The generated private key is not part of the broker state. The endpoint runs or queues at most four certificate operations at a time; another one receives HTTP 429.
 
 The example leaves the outbound integrations and credentials provider unset, so it makes no calls to AWS or other services. Optional service adapters in `providers` bind a fixed TLS origin and region, separate outbound credentials, explicit operations, and account grants. The local key also needs the exact provider action and `"resource": "*"`. If you point a provider or rule binding at a real service, its normal authorization, data handling, and billing apply.
 
@@ -194,7 +194,7 @@ The response contains only the credentials returned by STS and their expiration.
 
 Use the `iot-data` client for `GetConnection`, `DeleteConnection`, `ListSubscriptions`, and `SendDirectMessage`. Grant each `iot:` action separately on `arn:aws:iot:REGION:ACCOUNT:client/CLIENT_ID`, using the original client ID in the ARN. Let the SDK encode the ID as one URL segment. These actions target only devices authenticated as enrolled IoT certificates, including SigV4 WebSocket users mapped to an enrolled certificate. Ordinary MQTT clients, bridges, and other authentication modes are not exposed through these APIs.
 
-`GetConnection` reports observed timestamps, MQTT Keep Alive, MQTT 5 session expiry, and the disconnect reason when known. It includes the Thing name only when the certificate and client ID identify an attached Thing. Recently disconnected clients remain visible for 30 minutes, independently of MQTT session expiry; standalone native persistence does not restore these connection records after a restart.
+`GetConnection` reports observed timestamps, MQTT Keep Alive, MQTT 5 session expiry, and the disconnect reason when known. It includes the Thing name only when the certificate and client ID identify an attached Thing. Recently disconnected clients remain visible for 30 minutes, independently of MQTT session expiry; standalone native persistence does not restore these connection records after a restart. A client ID containing `+` or `#` has a connection record but emits no [lifecycle events](aws-iot-lifecycle.md).
 
 To request socket information, pass `includeSocketInformation=True` in boto3. Add `"include_socket_information": true` to the local `iot:GetConnection` grant for that exact client ARN. A grant without this flag permits only the default response. If the credential has a `policy_target`, its attached policy must also allow `iot:GetConnection`; use the AWS `Bool` condition `iot:IncludeSocketInformation` to restrict the permission. An omitted request parameter is evaluated as `false`. If either layer denies the request, the call returns HTTP 403 with no connection details.
 
@@ -281,7 +281,11 @@ Give your rule administration key an explicit `iot:CreateTopicRule` grant on `"*
 
 Publish a JSON payload to `demo/events` to exercise both bindings. A successful publish does not mean the asynchronous actions have delivered. This example uses a fixed local webhook binding; use a [confirmed destination](aws-iot-destinations.md) to require endpoint ownership verification and activation before delivery.
 
+The delivery worker retries a transient failure after 1, 2 and 4 seconds and drops the action when the fourth attempt fails; it drops a permanent failure at once. It logs dropped actions at most once every 10 seconds, with the number of failures since the previous report.
+
 ## Compatibility limits
+
+Shadow storage holds up to 65,536 records, counting classic shadows, named shadows and deletion tombstones that have not expired; creating another shadow returns `ThrottlingException` until a slot is free. When a new job would exceed the local job or execution quota, the broker first reclaims jobs that have had no pending executions for at least 90 days, together with their execution history, without publishing deletion events. The broker rechecks authorization for deliveries to enrolled devices and for protected AWS IoT topics before it writes the first byte, including when a stalled socket becomes writable again.
 
 The REST listener accepts HTTP/1.1 over TLS with header-based SigV4. Use service `iot` for control-plane calls, `iotdata` for native `iot-data` calls, and `iot-jobs-data` for Jobs device REST calls. Presigned URLs, SigV4a, request compression, and streaming SigV4 payloads are not supported on the REST listener. The body limit is 128 KiB; malformed or ambiguous URI encodings and duplicate native IoT query keys are rejected. Use SDK URI encoding for topic names, including when a topic contains slashes. If an operation times out after submission, query its state before retrying: the operation may have committed without a response.
 

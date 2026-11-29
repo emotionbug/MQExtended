@@ -127,10 +127,15 @@ impl Client {
         tls.set_min_proto_version(Some(SslVersion::TLS1_2))
             .map_err(|_| "Unable to set STS TLS version floor")?;
         if let Some(ca_file) = config.ca_file {
+            let ca_file = directory.join(ca_file);
+            let ca_file = ca_file
+                .to_str()
+                .filter(|path| !path.contains('\0'))
+                .ok_or("Unable to load configured STS TLS CA file")?;
             let store = X509StoreBuilder::new()
                 .map_err(|_| "Unable to initialize private STS TLS trust")?;
             tls.set_cert_store(store.build());
-            tls.set_ca_file(directory.join(ca_file))
+            tls.set_ca_file(ca_file)
                 .map_err(|_| "Unable to load configured STS TLS CA file")?;
         }
         Ok(Self {

@@ -31,10 +31,7 @@ pub enum Admission {
 pub struct Attempt {
     pub ca_id: String,
     pub leaf_der: Vec<u8>,
-    #[serde(default)]
-    pub(crate) roles: Option<Roles>,
-    #[serde(default)]
-    pub(crate) nonce: Option<[u8; 16]>,
+    pub(crate) provisioning: Option<(Roles, [u8; 16])>,
 }
 
 impl Attempt {
@@ -42,8 +39,8 @@ impl Attempt {
         Self {
             ca_id: ca_id.into(),
             leaf_der: leaf_der.into(),
-            roles: provisioning.map(|service| service.roles().clone()),
-            nonce: provisioning.map(|_| uuid::Uuid::new_v4().into_bytes()),
+            provisioning: provisioning
+                .map(|service| (service.roles().clone(), uuid::Uuid::new_v4().into_bytes())),
         }
     }
 }
@@ -100,9 +97,12 @@ impl Store {
     }
 
     fn jitr_eligible(&self, ca_id: &str, id: &str, now: u64, region: &str, account: &str) -> bool {
+        if self.remaining_identity_capacity() == 0 {
+            return false;
+        }
         (self.authorities.registration(ca_id).is_some()
             || self.jitr_pending.get(ca_id).copied().unwrap_or_default() < MAX_PENDING_PER_CA)
-            && !self.revoked.contains(id)
+            && !self.revoked.contains_key(id)
             && self.authorities.jitr_eligible(ca_id, region, account, now)
     }
 
@@ -133,7 +133,7 @@ impl Store {
         // material. Check the same SHA-256-pinned issuer used by the TLS trust
         // store, requiring it to have signed the leaf directly at this time.
         let (validity, leaf) = device_profile(leaf_der)?;
-        if !validity.contains(now) {
+        if !self.valid_for_registration(validity, now) {
             return None;
         }
         let mode = self
@@ -203,12 +203,12 @@ impl Store {
         } = verified;
         let pem = String::from_utf8(leaf.to_pem().map_err(|_| invalid_certificate())?)
             .map_err(|_| invalid_certificate())?;
+        self.check_registration_capacity(pem.len())?;
         if status == Status::PendingActivation {
             *self.jitr_pending.entry(ca_id.clone()).or_default() += 1;
         }
         let arn = format!("arn:aws:iot:{region}:{account}:cert/{id}");
-        self.created.insert((now, id.clone()));
-        self.certificates.insert(
+        self.insert_record(
             id,
             Certificate {
                 arn,

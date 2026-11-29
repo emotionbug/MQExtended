@@ -458,8 +458,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         if wire.idle() {
-            if let Some(id) = wire.iot_dropped.take() {
-                if let Err(error) = session.ack(id, Ack::Expired).await {
+            if let Some((id, reason)) = wire.iot_dropped.take() {
+                if let Err(error) = session.ack(id, reason).await {
                     break Err(error);
                 }
                 delivering = true;
@@ -476,63 +476,49 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 };
                 match next {
                     Ok(Some(outbound)) => {
-                        let direct = match &outbound {
-                            Outbound::Publish { delivery, id, .. }
-                                if config.iot.is_some()
-                                    && delivery.message.source.id.as_ref()
-                                        == crate::iot::DIRECT_SOURCE =>
-                            {
-                                Some((delivery.message.clone(), *id))
-                            }
-                            _ => None,
-                        };
                         if let Outbound::Publish { delivery, id, .. } = &outbound
                             && (identity.device_target.is_some()
-                                || direct.is_some()
-                                || (config.iot.is_some()
-                                    && crate::iot::reserved(&delivery.message.topic)))
-                            && ((direct.is_some() && listener.mount_point.is_some())
-                                || !broker
-                                    .iot_delivery_allowed(&session.live.lease, &delivery.message))
+                                || iot_write_required(&delivery.message, config.iot.is_some()))
                         {
-                            if let Some(id) = *id
-                                && let Err(error) = session
-                                    .ack(
-                                        id,
-                                        if direct.is_some() {
-                                            Ack::Expired
-                                        } else {
-                                            Ack::Dropped
-                                        },
-                                    )
-                                    .await
+                            let direct =
+                                delivery.message.source.id.as_ref() == crate::iot::DIRECT_SOURCE;
+                            let reason = if direct { Ack::Expired } else { Ack::Dropped };
+                            if (direct && listener.mount_point.is_some())
+                                || !broker
+                                    .iot_delivery_allowed(&session.live.lease, &delivery.message)
                             {
-                                break Err(error);
+                                if let Some(id) = *id
+                                    && let Err(error) = session.ack(id, reason).await
+                                {
+                                    break Err(error);
+                                }
+                                continue;
                             }
-                            continue;
+                            wire.iot_write = Some(IotWrite {
+                                lease: session.live.lease.clone(),
+                                message: delivery.message.clone(),
+                                dropped: id.map(|id| (id, reason)),
+                                new_alias_offset: None,
+                            });
                         }
                         let coalesce = identity.device_target.is_none()
+                            && wire.iot_write.is_none()
                             && deferred.is_none()
                             && (session.live.inbox.is_some()
                                 || matches!(&outbound, Outbound::Publish { delivery, .. }
                                     if delivery.qos == QoS::AtLeastOnce));
-                        match wire.delivery(outbound, listener.mount_point.as_deref(), broker.now())
-                        {
+                        let result =
+                            wire.delivery(outbound, listener.mount_point.as_deref(), broker.now());
+                        if wire.idle() || result.is_err() {
+                            wire.iot_write = None;
+                        }
+                        match result {
                             Ok(Some((id, reason))) => {
                                 if let Err(error) = session.ack(id, reason).await {
                                     break Err(error);
                                 }
                             }
                             Ok(None) => {
-                                if let Some((message, id)) = direct
-                                    && !wire.idle()
-                                {
-                                    wire.iot_write = Some(IotWrite {
-                                        lease: session.live.lease.clone(),
-                                        message,
-                                        id,
-                                    });
-                                }
                                 if coalesce
                                     && let Err(error) = wire.coalesce_ready(
                                         &session.live,
@@ -603,14 +589,22 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     } else {
                         match packet {
                             Frame::Legacy(packet) => {
+                                let fleet = (session.fleet_nonce.is_some()
+                                    && matches!(&packet, Packet::Publish(_)))
+                                .then(|| session.live.clone());
                                 let step = session.process(packet, &info, connect.protocol);
-                                if clustered {
+                                if let Some(live) = fleet {
+                                    wire.while_fleet_publish(step, &live, &mut shutdown).await
+                                } else if clustered {
                                     wire.prefetch(step).await
                                 } else {
                                     step.await
                                 }
                             }
                             Frame::V5(packet) => {
+                                let fleet = (session.fleet_nonce.is_some()
+                                    && matches!(&packet, Packet5::Publish(_)))
+                                .then(|| session.live.clone());
                                 let mut aliases = wire.v5.take().unwrap();
                                 let step = session.process_v5(
                                     packet,
@@ -618,7 +612,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                     &mut aliases,
                                     options.as_ref().unwrap().session_expiry,
                                 );
-                                let step = if clustered {
+                                let step = if let Some(live) = fleet {
+                                    wire.while_fleet_publish(step, &live, &mut shutdown).await
+                                } else if clustered {
                                     wire.prefetch(step).await
                                 } else {
                                     step.await
@@ -1501,7 +1497,14 @@ enum Frame {
 struct IotWrite {
     lease: crate::state::Lease,
     message: Arc<crate::inbox::Message>,
-    id: Option<mqx_codec::PacketId>,
+    dropped: Option<(mqx_codec::PacketId, Ack)>,
+    new_alias_offset: Option<usize>,
+}
+
+fn iot_write_required(message: &crate::inbox::Message, iot_enabled: bool) -> bool {
+    iot_enabled
+        && (message.source.id.as_ref() == crate::iot::DIRECT_SOURCE
+            || crate::iot::reserved(&message.topic))
 }
 
 struct FleetWrite {
@@ -1529,7 +1532,7 @@ struct Wire<S> {
     filter_prefix: Option<Frame>,
     iot_write: Option<IotWrite>,
     fleet_write: Option<FleetWrite>,
-    iot_dropped: Option<mqx_codec::PacketId>,
+    iot_dropped: Option<(mqx_codec::PacketId, Ack)>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
@@ -1818,7 +1821,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 .is_some_and(|v5| !v5.fits(self.output.len()))
             {
                 self.output[..].fill(0);
-                self.output.clear();
+                self.clear_written_output();
                 return Ok(());
             }
             self.enqueue(self.output.len());
@@ -1912,6 +1915,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             } else {
                 v5.outgoing_topic(topic)
             };
+            if alias.is_some()
+                && !topic.is_empty()
+                && let Some(guard) = &mut self.iot_write
+            {
+                guard.new_alias_offset = Some(mount_point.map_or(0, str::len));
+            }
             // Reject payloads that cannot fit even before accounting for
             // properties and additional Remaining Length bytes.
             let minimum =
@@ -1958,7 +1967,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 Ok(()) => {}
             }
             if !v5.fits(self.output.len()) {
-                self.output.clear();
+                self.clear_written_output();
                 return Ok(oversized());
             }
             self.enqueue(self.output.len());
@@ -1989,9 +1998,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             return Ok(());
         }
         let now = self.broker.now();
+        let iot_enabled = self.broker.0.config.startup().iot.is_some();
         let fits = |delivery: &Delivery, room| {
             // At most 5 fixed-header bytes, two topic-length bytes and a MID.
             !delivery.message.expired(now)
+                && !iot_write_required(&delivery.message, iot_enabled)
                 && delivery.message.topic.len() + delivery.message.payload.len() + 9 <= room
         };
         let mut inbox = live.inbox.as_ref().map(|inbox| inbox.lock().unwrap());
@@ -2081,9 +2092,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         let mut ready = None;
         let mut emitted = None;
         let mut dropped = None;
+        let iot_enabled = self.broker.0.config.startup().iot.is_some();
         let fits = |packet: &Outbound| {
             matches!(packet, Outbound::Publish { delivery, id: Some(mid), .. }
-                if delivery.qos == QoS::AtLeastOnce && *mid != id)
+                if delivery.qos == QoS::AtLeastOnce && *mid != id
+                    && !iot_write_required(&delivery.message, iot_enabled))
         };
         loop {
             if live.taken.load(Ordering::Acquire) {
@@ -2188,7 +2201,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                         self.broker
                             .with_iot_delivery(&guard.lease, &guard.message, write)
                     else {
-                        self.iot_dropped = self.iot_write.take().unwrap().id;
+                        let guard = self.iot_write.take().unwrap();
+                        // The peer never saw this first-use alias. Keep prior
+                        // registrations and leave its slot available for reuse.
+                        if let Some(offset) = guard.new_alias_offset {
+                            self.v5
+                                .as_mut()
+                                .unwrap()
+                                .forget_outgoing_alias(&guard.message.topic[offset..]);
+                        }
+                        self.iot_dropped = guard.dropped;
                         self.selected_end = 0;
                         self.clear_written_output();
                         return Poll::Ready(Ok(()));
@@ -2493,6 +2515,7 @@ fn log_disconnected(addr: &Address, id: &str, result: &Result<End, BrokerError>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inbox::PublishProperty;
 
     #[test]
     fn a_small_publish_does_not_pin_the_preceding_jumbo_frame() {
@@ -2552,6 +2575,117 @@ mod tests {
         timeout(wire.output_idle_until).await;
         wire.reclaim_idle_output();
         assert_eq!(wire.output.capacity(), 0);
+    }
+
+    fn qos1_delivery(
+        topic: &str,
+        payload: Bytes,
+        properties: Vec<PublishProperty>,
+        id: mqx_codec::PacketId,
+    ) -> Outbound {
+        Outbound::Publish {
+            delivery: Delivery {
+                message: Arc::new(crate::inbox::Message {
+                    source: Publisher {
+                        id: "source".into(),
+                        username: None,
+                        security: 0,
+                        dynamic_security: None,
+                        external: None,
+                        device_target: None,
+                    },
+                    topic: topic.into(),
+                    payload,
+                    qos: QoS::AtLeastOnce,
+                    retain: false,
+                    properties,
+                    expires: None,
+                    broker_expires: None,
+                }),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                dedup_id: None,
+                subscription_identifier: 0,
+            },
+            id: Some(id),
+            dup: false,
+        }
+    }
+
+    #[test]
+    fn oversized_v5_delivery_arms_jumbo_output_reclamation() {
+        let mut wire = Wire::new(tokio::io::duplex(8).0, Broker::new(BrokerConfig::default()));
+        wire.v5 = Some(v5::WireState::new(
+            &crate::ListenerPolicy::default(),
+            &v5::Negotiated {
+                maximum_packet_size: LARGE_BUFFER + 32,
+                ..v5::Negotiated::default()
+            },
+        ));
+        let id = mqx_codec::PacketId::new(1).unwrap();
+        let outbound = qos1_delivery(
+            "data",
+            Bytes::from(vec![0; LARGE_BUFFER]),
+            vec![PublishProperty::CorrelationData(Bytes::from_static(
+                &[0; 64],
+            ))],
+            id,
+        );
+        assert_eq!(
+            wire.delivery(outbound, None, Duration::ZERO).unwrap(),
+            Some((id, Ack::Dropped))
+        );
+        assert!(wire.idle());
+        assert!(wire.output_idle_until.is_some());
+        wire.reclaim_idle_output();
+        assert!(wire.output.capacity() <= LARGE_BUFFER);
+    }
+
+    #[tokio::test]
+    async fn revoked_first_write_releases_only_its_unsent_alias() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let mut wire = Wire::new(stream, Broker::new(BrokerConfig::default()));
+        let mut aliases = v5::WireState::new(
+            &crate::ListenerPolicy {
+                max_topic_alias_broker: 2,
+                ..crate::ListenerPolicy::default()
+            },
+            &v5::Negotiated {
+                alias_maximum: 2,
+                ..v5::Negotiated::default()
+            },
+        );
+        assert_eq!(
+            aliases.outgoing_topic("previous"),
+            ("previous".into(), Some(1))
+        );
+        wire.v5 = Some(aliases);
+        let id = mqx_codec::PacketId::new(7).unwrap();
+        let outbound = qos1_delivery("mount/data", Bytes::from_static(b"value"), Vec::new(), id);
+        let Outbound::Publish { delivery, .. } = &outbound else {
+            unreachable!();
+        };
+        wire.iot_write = Some(IotWrite {
+            lease: crate::state::Lease {
+                id: "already-released".into(),
+                epoch: 1,
+            },
+            message: delivery.message.clone(),
+            dropped: Some((id, Ack::Dropped)),
+            new_alias_offset: None,
+        });
+        assert_eq!(
+            wire.delivery(outbound, Some("mount/"), Duration::ZERO)
+                .unwrap(),
+            None
+        );
+        wire.progress(0).await.unwrap();
+        assert!(wire.idle());
+        assert_eq!(wire.iot_dropped.take(), Some((id, Ack::Dropped)));
+        assert!(futures_util::poll!(pin!(peer.read_u8())).is_pending());
+        let aliases = wire.v5.as_mut().unwrap();
+        assert_eq!(aliases.outgoing_topic("previous"), (String::new(), Some(1)));
+        assert_eq!(aliases.outgoing_topic("data"), ("data".into(), Some(2)));
     }
 
     #[test]

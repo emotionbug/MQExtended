@@ -521,3 +521,81 @@ fn regex_search_budget_is_shared_and_rolls_back_prior_rule_effects() {
     assert_eq!(events, previous);
     assert!(work.is_empty());
 }
+
+#[test]
+fn indexed_routes_match_mosquitto_and_preserve_rule_order_across_compact_restore() {
+    let mut store = Store::default();
+    for (name, filter) in [
+        ("f", "a"),
+        ("e", "no/match"),
+        ("d", "$SYS/#"),
+        ("c", "a/+/#"),
+        ("b", "a/#"),
+        ("a", "#"),
+    ] {
+        let sql = format!("SELECT * FROM '{filter}'");
+        assert_eq!(create(&mut store, name, config(&sql, name)).status, 200);
+    }
+    let check = |store: &Store| {
+        for topic in ["a", "a/", "a/b", "a/b/c", "$SYS/x", "no/match", "/"] {
+            let expected: Vec<_> = store
+                .rules
+                .iter()
+                .filter(|(_, rule)| rule.matches(topic, false))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let (events, work) = run(store, topic, b"{}");
+            assert!(work.is_empty());
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.topic.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{topic}"
+            );
+        }
+    };
+    check(&store);
+    let bytes = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&bytes).unwrap();
+    check(&restored);
+    for control in [
+        request("POST", &["rules", "a", "disable"], Value::Null),
+        request("PATCH", &["rules", "f"], config("SELECT * FROM 'x'", "f")),
+        request("DELETE", &["rules", "b"], Value::Null),
+        request("POST", &["rules", "a", "enable"], Value::Null),
+    ] {
+        assert_eq!(restored.apply(&control, &mut Vec::new()).status, 200);
+        check(&restored);
+    }
+    check(&store);
+}
+
+#[test]
+fn error_action_payload_encoding_charges_the_publication_budget() {
+    let mut store = Store::default();
+    assert_eq!(
+        create(&mut store, "a_emit", config("SELECT * FROM 'src'", "out")).status,
+        200
+    );
+    let mut error = config("SELECT * FROM 'src'", "${missing}");
+    error["errorAction"] = republish("error");
+    assert_eq!(create(&mut store, "c_error", error).status, 200);
+    let body = serde_json::to_vec(&json!({"s": "x".repeat(80_000)})).unwrap();
+    let (mut events, mut work) = run(&store, "src", &body);
+    assert_eq!(events.len(), 2);
+    let previous = events.clone();
+
+    let guard = format!(
+        "SELECT * FROM 'src' WHERE regexp_matches(s, '{}')",
+        "a".repeat(102)
+    );
+    assert_eq!(
+        create(&mut store, "b_guard", config(&guard, "unused")).status,
+        200
+    );
+    assert!(!store.evaluate("src", &body, context("", 0), &mut events, &mut work));
+    assert_eq!(events, previous);
+    assert!(work.is_empty());
+}

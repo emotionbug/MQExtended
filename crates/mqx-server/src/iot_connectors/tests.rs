@@ -536,6 +536,46 @@ async fn denial_happens_before_connecting_and_errors_do_not_contain_secrets() {
 }
 
 #[test]
+fn connector_binding_index_preserves_exact_selector_matching() {
+    use super::{Service, find_binding};
+
+    let urls = [
+        "https://localhost/webhook/z",
+        "https://localhost/webhook/a",
+        "https://localhost/webhook",
+    ];
+    let bindings: Vec<_> = urls
+        .into_iter()
+        .map(|url| json!({"service":"http", "url":url}))
+        .collect();
+    let connectors = Connectors::new(config(json!(bindings))).unwrap();
+    assert_eq!(connectors.bindings.len(), urls.len());
+    for url in urls.into_iter().chain(["https://localhost/webhook/b"]) {
+        let selector = (Service::Http, None, url, None);
+        assert_eq!(
+            find_binding(&connectors.bindings, selector).map(|binding| binding.selector().2),
+            urls.into_iter().find(|&approved| approved == url),
+        );
+    }
+    assert!(matches!(
+        Connectors::new(config(json!([bindings[0], bindings[1], bindings[0]]))),
+        Err(DeliveryError::Configuration("duplicate binding selector"))
+    ));
+}
+
+#[test]
+fn connector_rejects_a_nul_in_the_ca_path() {
+    assert!(matches!(
+        Connectors::new(config(json!([{
+            "service":"http", "url":"https://localhost/webhook", "ca_file":"bad\0ca.pem"
+        }]))),
+        Err(DeliveryError::Configuration(
+            "unable to configure connector TLS trust"
+        ))
+    ));
+}
+
+#[test]
 fn configuration_rejects_unapproved_authority_other_accounts_and_path_aliases() {
     for url in [
         "http://localhost/ok",

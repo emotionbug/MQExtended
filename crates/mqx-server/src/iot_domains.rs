@@ -129,20 +129,27 @@ pub(crate) fn domain_tls(tls: &TlsConfig) -> bool {
         && !tls.use_subject_as_username
 }
 
+/// Validate and sort the immutable catalog once for unbound SNI lookups.
 pub(crate) fn validate_catalog<'a>(
-    bindings: impl IntoIterator<Item = &'a Binding>,
-    default_authority: &str,
+    bindings: &mut [Binding],
+    default_authorities: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), &'static str> {
-    let default = parse_authority(default_authority).ok_or("Invalid default AWS IoT authority")?;
-    let mut names = std::collections::BTreeSet::new();
-    let mut hosts = std::collections::BTreeSet::new();
-    for binding in bindings {
-        if dns_matches(default.host(), &binding.domain_name) {
+    bindings.sort_unstable_by(|a, b| a.domain_name.cmp(&b.domain_name));
+    for authority in default_authorities {
+        let default = parse_authority(authority).ok_or("Invalid default AWS IoT authority")?;
+        if reserved(Some(default.host()), bindings) {
             return Err("An AWS IoT domain cannot reuse the default endpoint hostname");
         }
-        if !names.insert(&binding.configuration_name) || !hosts.insert(&binding.domain_name) {
-            return Err("AWS IoT domain configuration names and DNS hostnames must be unique");
-        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    if bindings
+        .windows(2)
+        .any(|pair| pair[0].domain_name == pair[1].domain_name)
+        || bindings
+            .iter()
+            .any(|binding| !names.insert(&binding.configuration_name))
+    {
+        return Err("AWS IoT domain configuration names and DNS hostnames must be unique");
     }
     Ok(())
 }
@@ -200,11 +207,18 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(stream)
 }
 
+/// `catalog` is the lowercase hostname-sorted slice prepared by `validate_catalog`.
 pub(crate) fn reserved(sni: Option<&str>, catalog: &[Binding]) -> bool {
     sni.is_some_and(|name| {
+        let name = name.strip_suffix('.').unwrap_or(name);
         catalog
-            .iter()
-            .any(|binding| dns_matches(name, &binding.domain_name))
+            .binary_search_by(|binding| {
+                binding
+                    .domain_name
+                    .bytes()
+                    .cmp(name.bytes().map(|b| b.to_ascii_lowercase()))
+            })
+            .is_ok()
     })
 }
 

@@ -387,3 +387,33 @@ fn oversized_intermediate_is_not_an_undefined_property() {
     let _ = query.project(&input);
     assert!(payload.limit_exceeded());
 }
+
+#[test]
+fn string_builtin_charges_its_output_copy_before_returning() {
+    let payload = Payload::new(b"");
+    let input = Input {
+        payload: &payload,
+        topic: "in",
+        account: "123456789012",
+        client_id: "sender",
+        now: 0,
+        version: Version::V2,
+    };
+    let inner = "x".repeat(1024);
+    let value = format!(" {inner} ");
+    let exact = 32 + value.len() + inner.len();
+    let trim = Expr::Call(Builtin::Trim, vec![Expr::Literal(Value::String(value))]);
+    payload.budget.set(Some(exact - 1));
+    assert!(trim.eval(&input).is_none());
+    assert!(payload.limit_exceeded());
+    payload.budget.set(Some(exact));
+    assert_eq!(trim.eval(&input).as_deref(), Some(&Value::String(inner)));
+    assert_eq!(payload.budget.get(), Some(0));
+
+    assert_projection(
+        "SELECT lower('ΟΣ') AS lower, upper('ΐ') AS upper",
+        Version::V2,
+        b"{}",
+        json!({"lower": "ΟΣ".to_lowercase(), "upper": "ΐ".to_uppercase()}),
+    );
+}

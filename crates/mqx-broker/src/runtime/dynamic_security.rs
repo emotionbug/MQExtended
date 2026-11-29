@@ -270,14 +270,15 @@ impl Broker {
                 let connections = match &self.0.log {
                     Log::Local { .. } => {
                         let runtime = self.0.runtime.lock().unwrap();
-                        runtime.dynamic_connections(&runtime.local.as_ref().unwrap().state)
+                        runtime
+                            .dynamic_connections(&runtime.local.as_ref().unwrap().state, &request)
                     }
                     Log::Replicated(log) => log.cluster.read(|machine| {
                         self.0
                             .runtime
                             .lock()
                             .unwrap()
-                            .dynamic_connections(&machine.state)
+                            .dynamic_connections(&machine.state, &request)
                     }),
                 };
                 Some(request.with_connections(connections))
@@ -306,13 +307,27 @@ impl Broker {
 }
 
 impl Runtime {
-    fn dynamic_connections(&self, state: &State) -> Vec<(String, String, Option<String>)> {
+    fn dynamic_connections(
+        &self,
+        state: &State,
+        request: &DynsecRequest,
+    ) -> Vec<(String, String, Option<String>)> {
+        let Some((_, policy)) = state.dynamic_policy() else {
+            return Vec::new();
+        };
+        // Connection details were already a prepare-time observation. A
+        // verbose list page is selected against the policy on this node.
+        let usernames = policy.connection_usernames(request);
+        if usernames.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Vec::new();
+        }
         let mut active: Vec<_> = self
             .live
             .values()
             .filter_map(|live| {
                 state
                     .connection_username(&live.lease)
+                    .filter(|username| usernames.as_ref().is_none_or(|set| set.contains(username)))
                     .map(|username| (live, username))
             })
             .collect();
@@ -424,6 +439,99 @@ fn save(path: &Path, policy: &DynamicSecurity) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::inbox::Publisher;
+
+    #[tokio::test]
+    async fn dynamic_client_queries_capture_only_reported_connections() {
+        let broker = Broker::new(BrokerConfig::default());
+        let users = [
+            "alpha", "beta", "delta", "epsilon", "gamma", "omega", "theta", "zeta",
+        ];
+        let mut policy = DynamicSecurity::default();
+        let commands: Vec<_> = users
+            .iter()
+            .map(|name| serde_json::json!({"command": "createClient", "username": name}))
+            .collect();
+        let prepare = |commands: Vec<serde_json::Value>| {
+            DynsecRequest::prepare(
+                &serde_json::to_vec(&serde_json::json!({"commands": commands})).unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(policy.apply(prepare(commands)).changed);
+        assert!(matches!(
+            broker
+                .submit(Command::InitDynamicSecurity(Arc::new(policy.clone())))
+                .await
+                .unwrap(),
+            Reply::DynamicSecurityInitialized
+        ));
+
+        let security = SecurityHandle::default();
+        let mut all = Vec::new();
+        for (index, username) in users.into_iter().chain(["beta"]).enumerate() {
+            let id = format!("client-{index}");
+            let address = format!("127.0.0.1:{}", 2000 + index);
+            let claim = broker
+                .claim(
+                    &security,
+                    Claim {
+                        publisher: Publisher {
+                            id: Arc::from(id.as_str()),
+                            username: Some(Arc::from(username)),
+                            security: 0,
+                            dynamic_security: None,
+                            external: None,
+                            device_target: None,
+                        },
+                        clean_start: true,
+                        bridge: false,
+                        max_qos: QoS::ExactlyOnce,
+                        will: None,
+                        v5: None,
+                        now: Duration::ZERO,
+                        internal_bridge: None,
+                        dynamic_security_revision: None,
+                        verdicts: Vec::new(),
+                        username_verified: false,
+                        iot_authorization: None,
+                    },
+                    Some(Arc::from(address.as_str())),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(claim, ClaimResult::Accepted(_, false)));
+            all.push((username.to_owned(), id, Some(address)));
+        }
+
+        for (command, expected) in [
+            (
+                serde_json::json!({"command": "getClient", "username": "beta"}),
+                ["client-1", "client-8"],
+            ),
+            (
+                serde_json::json!({"command": "listClients", "verbose": true, "offset": 2, "count": 2}),
+                ["client-2", "client-3"],
+            ),
+        ] {
+            let request = prepare(vec![command.clone()]);
+            let connections = {
+                let runtime = broker.0.runtime.lock().unwrap();
+                runtime.dynamic_connections(&runtime.local.as_ref().unwrap().state, &request)
+            };
+            assert_eq!(
+                connections
+                    .iter()
+                    .map(|(_, id, _)| id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let filtered = policy.apply(request.with_connections(connections)).response;
+            let full = policy
+                .apply(prepare(vec![command]).with_connections(all.clone()))
+                .response;
+            assert_eq!(filtered, full);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn dynamic_policy_save_recovers_without_another_mutation() {

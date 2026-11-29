@@ -4,7 +4,7 @@ mod acl;
 mod control;
 mod init;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -29,6 +29,7 @@ const DEFAULT_ACL_TYPES: [&str; 4] = [
 /// Plugin state. The Raft encoding retains the resolved model; `to_json` writes
 /// the Mosquitto file format, including the group-to-client membership lists.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "SavedPolicy")]
 pub struct DynamicSecurity {
     clients: BTreeMap<String, Client>,
     groups: BTreeMap<String, Group>,
@@ -36,6 +37,32 @@ pub struct DynamicSecurity {
     anonymous_group: Option<String>,
     defaults: [bool; 4],
     change_index: i64,
+}
+
+// Same field names and positions as the snapshot. The reverse links depend on
+// both owner and target maps and must be rebuilt after all fields are loaded.
+#[derive(Deserialize)]
+struct SavedPolicy {
+    clients: BTreeMap<String, Client>,
+    groups: BTreeMap<String, Group>,
+    roles: BTreeMap<String, Role>,
+    anonymous_group: Option<String>,
+    defaults: [bool; 4],
+    change_index: i64,
+}
+
+impl From<SavedPolicy> for DynamicSecurity {
+    fn from(policy: SavedPolicy) -> Self {
+        Self {
+            clients: policy.clients,
+            groups: policy.groups,
+            roles: policy.roles,
+            anonymous_group: policy.anonymous_group,
+            defaults: policy.defaults,
+            change_index: policy.change_index,
+        }
+        .indexed()
+    }
 }
 
 impl fmt::Debug for DynamicSecurity {
@@ -63,13 +90,19 @@ struct Client {
 struct Group {
     text: Text,
     roles: Vec<Membership>,
+    #[serde(skip)]
+    members: BTreeMap<String, i32>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Role {
     text: Text,
     allow_wildcards: bool,
-    acls: Vec<Acl>,
+    acls: RoleAcls,
+    #[serde(skip)]
+    clients: BTreeSet<String>,
+    #[serde(skip)]
+    groups: BTreeSet<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -122,7 +155,7 @@ impl Membership {
 }
 
 fn insert_membership(memberships: &mut Vec<Membership>, name: &str, priority: i32) -> bool {
-    if has_membership(memberships, name) {
+    if memberships.iter().any(|m| m.name == name) {
         return false;
     }
     // rolelist.c: rolelist_cmp; grouplist.c: dynsec_grouplist__cmp.
@@ -139,8 +172,14 @@ fn insert_membership(memberships: &mut Vec<Membership>, name: &str, priority: i3
     true
 }
 
-fn has_membership(memberships: &[Membership], name: &str) -> bool {
-    memberships.iter().any(|m| m.name == name)
+// rolelist.c: rolelist_cmp; grouplist.c: dynsec_grouplist__cmp.
+// Batch callers deduplicate before sorting to keep the first priority.
+fn sort_memberships(memberships: &mut [Membership]) {
+    memberships.sort_unstable_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -154,6 +193,10 @@ enum AclType {
 }
 
 impl AclType {
+    fn is_literal(self) -> bool {
+        matches!(self, Self::SubLiteral | Self::UnsubLiteral)
+    }
+
     const ALL: [Self; 6] = [
         Self::Send,
         Self::Receive,
@@ -189,47 +232,141 @@ struct Acl {
     allow: bool,
 }
 
+// Keep the snapshot field a plain list in priority/wire order; only the two
+// exact-match ACL types have a separate search order.
+#[derive(Clone, Default, Serialize)]
+#[serde(transparent)]
+struct RoleAcls {
+    entries: Vec<Acl>,
+    #[serde(skip)]
+    literal_indices: Vec<usize>,
+}
+
+impl<'de> Deserialize<'de> for RoleAcls {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Vec::deserialize(de).map(Self::new)
+    }
+}
+
+impl RoleAcls {
+    fn new(entries: Vec<Acl>) -> Self {
+        let mut literal_indices: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, acl)| acl.kind.is_literal().then_some(index))
+            .collect();
+        literal_indices.sort_unstable_by(|&left, &right| {
+            let a = &entries[left];
+            let b = &entries[right];
+            (a.kind, a.topic.as_str(), left).cmp(&(b.kind, b.topic.as_str(), right))
+        });
+        Self {
+            entries,
+            literal_indices,
+        }
+    }
+
+    fn literal_position(&self, kind: AclType, topic: &str) -> usize {
+        self.literal_indices.partition_point(|&index| {
+            let acl = &self.entries[index];
+            (acl.kind, acl.topic.as_str()) < (kind, topic)
+        })
+    }
+
+    fn literal(&self, kind: AclType, topic: &str) -> Option<bool> {
+        let acl = &self.entries[*self
+            .literal_indices
+            .get(self.literal_position(kind, topic))?];
+        (acl.kind == kind && acl.topic == topic).then_some(acl.allow)
+    }
+
+    fn insert(&mut self, index: usize, acl: Acl) {
+        let literal_position = acl
+            .kind
+            .is_literal()
+            .then(|| self.literal_position(acl.kind, &acl.topic));
+        for at in &mut self.literal_indices {
+            if *at >= index {
+                *at += 1;
+            }
+        }
+        if let Some(position) = literal_position {
+            self.literal_indices.insert(position, index);
+        }
+        self.entries.insert(index, acl);
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.entries.remove(index);
+        self.literal_indices.retain_mut(|at| {
+            if *at == index {
+                return false;
+            }
+            if *at > index {
+                *at -= 1;
+            }
+            true
+        });
+        reclaim_after_removal(&mut self.entries);
+        reclaim_after_removal(&mut self.literal_indices);
+    }
+}
+
+fn reclaim_after_removal<T>(entries: &mut Vec<T>) {
+    // The C role and ACL lists free removed nodes. Keep spare room for
+    // small edits without retaining the largest past version of the policy.
+    if entries.capacity() > entries.len().saturating_mul(4).max(16) {
+        entries.shrink_to(2 * entries.len());
+    }
+}
+
+impl Acl {
+    fn from_json(kind: AclType, topic: &str, value: &Value) -> Self {
+        Self {
+            kind,
+            topic: topic.to_owned(),
+            priority: integer(value, "priority", 0).clamp(-PRIORITY_MAX, PRIORITY_MAX),
+            allow: item(value, "allow")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
 impl Role {
     // roles.c: dynsec_roles__acl_load, insert_acl_cmp.
-    fn load_acls(value: &Value) -> Option<Vec<Acl>> {
-        let mut role = Self {
-            text: Text::default(),
-            allow_wildcards: true,
-            acls: Vec::new(),
-        };
+    fn load_acls(value: &Value) -> Option<RoleAcls> {
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::new();
         for acl in item(value, "acls")?.as_array()? {
             if let Some(topic) = string(acl, "topic").filter(|s| !s.is_empty())
                 && let Some(kind) = string(acl, "acltype").and_then(AclType::parse)
+                && seen.insert((kind, topic))
             {
-                role.insert_acl(kind, topic, acl);
+                entries.push(Acl::from_json(kind, topic, acl));
             }
         }
-        Some(role.acls)
+        // First occurrence wins for duplicate topics; equal priorities keep
+        // input order within the ACL type, as with successive insertions.
+        entries.sort_by_key(|acl| (acl.kind, std::cmp::Reverse(acl.priority)));
+        Some(RoleAcls::new(entries))
     }
 
     fn insert_acl(&mut self, kind: AclType, topic: &str, value: &Value) -> bool {
         if self
             .acls
+            .entries
             .iter()
             .any(|entry| entry.kind == kind && entry.topic == topic)
         {
             return false;
         }
-        let priority = integer(value, "priority", 0).clamp(-PRIORITY_MAX, PRIORITY_MAX);
+        let acl = Acl::from_json(kind, topic, value);
         let index = self
             .acls
-            .partition_point(|a| a.kind < kind || (a.kind == kind && a.priority >= priority));
-        self.acls.insert(
-            index,
-            Acl {
-                kind,
-                topic: topic.to_owned(),
-                priority,
-                allow: item(value, "allow")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            },
-        );
+            .entries
+            .partition_point(|a| a.kind < kind || (a.kind == kind && a.priority >= acl.priority));
+        self.acls.insert(index, acl);
         true
     }
 
@@ -237,10 +374,80 @@ impl Role {
         let mut value = json!({ "rolename": name });
         self.text.write(&mut value);
         value["allowwildcardsubs"] = json!(self.allow_wildcards);
-        value["acls"] = Value::Array(self.acls.iter().map(|acl| {
+        value["acls"] = Value::Array(self.acls.entries.iter().map(|acl| {
             json!({"acltype": acl.kind.name(), "topic": acl.topic, "priority": acl.priority, "allow": acl.allow})
         }).collect());
         value
+    }
+}
+
+impl Group {
+    fn json(&self, name: &str, file: bool) -> Value {
+        let mut value = json!({ "groupname": name });
+        self.text.write(&mut value);
+        value["clients"] = Value::Array(
+            self.members
+                .iter()
+                .map(|(username, &priority)| {
+                    let mut value = json!({ "username": username });
+                    if file && priority != -1 {
+                        value["priority"] = json!(priority);
+                    }
+                    value
+                })
+                .collect(),
+        );
+        value["roles"] = memberships_json(&self.roles, "rolename");
+        value
+    }
+}
+
+fn index_client_groups(
+    groups: &mut BTreeMap<String, Group>,
+    username: &str,
+    old: &[Membership],
+    new: &[Membership],
+) {
+    for membership in old {
+        if let Some(group) = groups.get_mut(&membership.name) {
+            group.members.remove(username);
+        }
+    }
+    for membership in new {
+        if let Some(group) = groups.get_mut(&membership.name) {
+            group
+                .members
+                .insert(username.to_owned(), membership.priority);
+        }
+    }
+}
+
+fn index_role_owners(
+    roles: &mut BTreeMap<String, Role>,
+    owner: &str,
+    old: &[Membership],
+    new: &[Membership],
+    group: bool,
+) {
+    for membership in old {
+        if let Some(role) = roles.get_mut(&membership.name) {
+            let owners = if group {
+                &mut role.groups
+            } else {
+                &mut role.clients
+            };
+            owners.remove(owner);
+        }
+    }
+    for membership in new {
+        if let Some(role) = roles.get_mut(&membership.name) {
+            let owners = if group {
+                &mut role.groups
+            } else {
+                &mut role.clients
+            };
+            owners.insert(owner.to_owned());
+        }
     }
 }
 
@@ -398,9 +605,10 @@ impl<'de> serde::de::Visitor<'de> for FirstKeyWins {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut object = serde_json::Map::new();
+        let mut seen = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value_seed(FirstKeyWins)?;
-            if !object.keys().any(|name| name.eq_ignore_ascii_case(&key)) {
+            if seen.insert(key.to_ascii_lowercase()) {
                 object.insert(key, value);
             }
         }
@@ -413,6 +621,17 @@ fn memberships_json(memberships: &[Membership], key: &str) -> Value {
 }
 
 impl DynamicSecurity {
+    fn indexed(mut self) -> Self {
+        for (username, client) in &self.clients {
+            index_client_groups(&mut self.groups, username, &[], &client.groups);
+            index_role_owners(&mut self.roles, username, &[], &client.roles, false);
+        }
+        for (groupname, group) in &self.groups {
+            index_role_owners(&mut self.roles, groupname, &[], &group.roles, true);
+        }
+        self
+    }
+
     /// `config.c: dynsec__config_from_json` loads roles first, then clients,
     /// then groups. Unknown references and invalid individual entries are ignored.
     pub fn parse(bytes: &[u8]) -> Result<Self, serde_json::Error> {
@@ -445,6 +664,7 @@ impl DynamicSecurity {
                             .and_then(Value::as_bool)
                             .unwrap_or(true),
                         acls: Role::load_acls(role).unwrap_or_default(),
+                        ..Role::default()
                     });
                 }
             }
@@ -473,7 +693,7 @@ impl DynamicSecurity {
         }
         if let Some(groups) = item(&value, "groups") {
             let Some(groups) = groups.as_array() else {
-                return Ok(state);
+                return Ok(state.indexed());
             };
             for group in groups {
                 let Some(name) = string(group, "groupname").filter(|s| !s.is_empty()) else {
@@ -487,39 +707,47 @@ impl DynamicSecurity {
                     Group {
                         text: Text::load(group),
                         roles: Self::config_roles(&state.roles, group),
+                        ..Group::default()
                     },
                 );
+                let mut seen = BTreeSet::new();
                 for member in array(group, "clients").unwrap_or_default() {
-                    if let Some(client) =
-                        string(member, "username").and_then(|name| state.clients.get_mut(name))
+                    if let Some(username) = string(member, "username")
+                        && seen.insert(username)
+                        && let Some(client) = state.clients.get_mut(username)
                     {
-                        insert_membership(
-                            &mut client.groups,
-                            name,
-                            integer(member, "priority", -1).clamp(-PRIORITY_MAX, PRIORITY_MAX),
-                        );
+                        client.groups.push(Membership {
+                            name: name.to_owned(),
+                            priority: integer(member, "priority", -1)
+                                .clamp(-PRIORITY_MAX, PRIORITY_MAX),
+                        });
                     }
                 }
+            }
+            for client in state.clients.values_mut() {
+                sort_memberships(&mut client.groups);
             }
         }
         state.anonymous_group = string(&value, "anonymousGroup")
             .filter(|name| state.groups.contains_key(*name))
             .map(str::to_owned);
-        Ok(state)
+        Ok(state.indexed())
     }
 
     fn config_roles(roles: &BTreeMap<String, Role>, owner: &Value) -> Vec<Membership> {
         let mut memberships = Vec::new();
+        let mut seen = BTreeSet::new();
         for member in array(owner, "roles").unwrap_or_default() {
             if let Some(name) = string(member, "rolename").filter(|name| roles.contains_key(*name))
+                && seen.insert(name)
             {
-                insert_membership(
-                    &mut memberships,
-                    name,
-                    integer(member, "priority", -1).clamp(-PRIORITY_MAX, PRIORITY_MAX),
-                );
+                memberships.push(Membership {
+                    name: name.to_owned(),
+                    priority: integer(member, "priority", -1).clamp(-PRIORITY_MAX, PRIORITY_MAX),
+                });
             }
         }
+        sort_memberships(&mut memberships);
         memberships
     }
 
@@ -536,7 +764,7 @@ impl DynamicSecurity {
                 }
                 value
             }).collect::<Vec<_>>(),
-            "groups": self.groups_json(self.groups.iter(), true),
+            "groups": self.groups.iter().map(|(name, group)| group.json(name, true)).collect::<Vec<_>>(),
         });
         if let Some(group) = &self.anonymous_group {
             value["anonymousGroup"] = json!(group);
@@ -548,42 +776,6 @@ impl DynamicSecurity {
                 .collect(),
         );
         serde_json::to_vec_pretty(&value)
-    }
-
-    fn groups_json<'a>(
-        &self,
-        groups: impl Iterator<Item = (&'a String, &'a Group)> + Clone,
-        file: bool,
-    ) -> Vec<Value> {
-        // Invert only the requested memberships. Iterating clients in username
-        // order keeps both the file format and the verbose query order stable.
-        let mut members: HashMap<&str, Vec<Value>> = groups
-            .clone()
-            .map(|(name, _)| (name.as_str(), Vec::new()))
-            .collect();
-        if members.is_empty() {
-            return Vec::new();
-        }
-        for (username, client) in &self.clients {
-            for membership in &client.groups {
-                if let Some(clients) = members.get_mut(membership.name.as_str()) {
-                    let mut value = json!({ "username": username });
-                    if file && membership.priority != -1 {
-                        value["priority"] = json!(membership.priority);
-                    }
-                    clients.push(value);
-                }
-            }
-        }
-        groups
-            .map(|(name, group)| {
-                let mut value = json!({ "groupname": name });
-                group.text.write(&mut value);
-                value["clients"] = Value::Array(members.remove(name.as_str()).unwrap());
-                value["roles"] = memberships_json(&group.roles, "rolename");
-                value
-            })
-            .collect()
     }
 
     /// `auth.c: dynsec_auth__basic_auth_callback`; `None` defers to the next plugin.

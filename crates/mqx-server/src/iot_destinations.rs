@@ -4,10 +4,10 @@
 mod tests;
 mod transport;
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{cmp::Ordering, collections::BTreeMap, path::Path, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use hyper::http::uri::Authority;
+use hyper::{Uri, http::uri::Authority};
 use mqx_broker::Broker;
 use mqx_iot::{Dispatch, Request, Response, destinations};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -29,6 +29,8 @@ pub(crate) struct FileConfig {
 /// The immutable configuration shared by the owning IoT listener and its outbox worker.
 pub struct Destinations {
     bindings: BTreeMap<String, Binding>,
+    // Exact confirmation URLs stay in `bindings`; direct actions use this scope order.
+    scopes: Vec<Uri>,
     endpoint: Authority,
     challenges: Semaphore,
 }
@@ -41,6 +43,27 @@ pub enum Delivery {
         certificate_sha256: [u8; 32],
     },
     Denied,
+}
+
+fn scope_origin(uri: &Uri) -> (Option<&str>, u16) {
+    (uri.host(), uri.port_u16().unwrap_or(443))
+}
+
+fn scope_cmp(a: &Uri, b: &Uri) -> Ordering {
+    fn segments(path: &str) -> impl Iterator<Item = &str> {
+        path.trim_start_matches('/').split_terminator('/')
+    }
+    scope_origin(a)
+        .cmp(&scope_origin(b))
+        .then_with(|| segments(a.path()).cmp(segments(b.path())))
+}
+
+fn contains_scope(base: &Uri, url: &Uri) -> bool {
+    scope_origin(base) == scope_origin(url)
+        && url
+            .path()
+            .strip_prefix(base.path().trim_end_matches('/'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl Destinations {
@@ -56,17 +79,27 @@ impl Destinations {
             }
             for config in file.bindings {
                 let (url, binding) = Binding::new(config, base)?;
-                if bindings.iter().any(|(other, endpoint)| {
-                    destinations::within_scope(&url, &endpoint.uri)
-                        || destinations::within_scope(other, &binding.uri)
-                }) {
+                if bindings.insert(url, binding).is_some() {
                     return Err("HTTP destination binding scopes must not overlap");
                 }
-                bindings.insert(url, binding);
             }
+        }
+        let mut scopes: Vec<_> = bindings
+            .values()
+            .map(|binding| binding.uri.clone())
+            .collect();
+        // In segment order a scope sorts immediately before all its descendants.
+        // Once overlap is ruled out, the only possible match is the predecessor.
+        scopes.sort_unstable_by(scope_cmp);
+        if scopes
+            .windows(2)
+            .any(|pair| contains_scope(&pair[0], &pair[1]))
+        {
+            return Err("HTTP destination binding scopes must not overlap");
         }
         Ok(Self {
             bindings,
+            scopes,
             endpoint: address.clone(),
             challenges: Semaphore::new(MAX_CHALLENGES),
         })
@@ -90,10 +123,13 @@ impl Destinations {
             }
             return Delivery::Denied;
         }
-        if self
-            .bindings
-            .values()
-            .any(|binding| destinations::within_scope(url, &binding.uri))
+        if !self.scopes.is_empty()
+            && destinations::data_uri(url).is_some_and(|url| {
+                let end = self
+                    .scopes
+                    .partition_point(|scope| scope_cmp(scope, &url) != Ordering::Greater);
+                end != 0 && contains_scope(&self.scopes[end - 1], &url)
+            })
         {
             Delivery::Denied
         } else {

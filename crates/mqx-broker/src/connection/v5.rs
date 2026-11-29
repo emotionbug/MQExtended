@@ -166,6 +166,10 @@ impl WireState {
         };
         (topic.to_owned(), alias)
     }
+
+    pub(super) fn forget_outgoing_alias(&mut self, topic: &str) {
+        self.outgoing.remove(topic);
+    }
 }
 
 pub(super) fn connack(

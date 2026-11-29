@@ -32,10 +32,12 @@ fn consume_frame(src: &mut BytesMut, end: usize, keep: bool) -> Bytes {
         src.advance(end);
         frame
     };
-    if oversized && src.len() <= capacity / 4 {
+    if oversized && (src.len() <= capacity / 4 || src.capacity() <= RETAINED_INPUT) {
         // split_to/advance keep the original allocation behind the suffix.
         // Detach a small unread suffix so the connection cannot reuse or pin
         // the large buffer after a one-off packet.
+        // Also detach before crossing the threshold: capacity() only reports
+        // the unconsumed tail, not the size of the allocation it can pin.
         *src = if src.is_empty() {
             BytesMut::new()
         } else {
@@ -330,6 +332,85 @@ fn valid_topic(topic: &str, filter: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consuming_frames_detaches_a_tail_that_crosses_the_input_capacity_bound() {
+        let mut input = BytesMut::with_capacity(2 * RETAINED_INPUT);
+        input.resize(2 * RETAINED_INPUT, b'x');
+        let end = RETAINED_INPUT;
+        let pinned_tail = input.as_ptr().wrapping_add(end);
+        let bytes = consume_frame(&mut input, end, false);
+        assert!(bytes.is_empty());
+        assert_eq!(input.len(), RETAINED_INPUT);
+        assert!(input.iter().all(|&byte| byte == b'x'));
+        assert_ne!(input.as_ptr(), pinned_tail);
+        input.clear();
+        assert!(!input.try_reclaim(RETAINED_INPUT + 1));
+    }
+
+    #[test]
+    fn v5_encode_reuses_utf8_guarantee_without_skipping_codepoint_checks() {
+        let mut packet = v5::Publish {
+            topic: "é/水".into(),
+            payload: Bytes::new(),
+            qos: QoS::AtMostOnce,
+            packet_id: None,
+            dup: false,
+            retain: false,
+            properties: vec![v5::Property::ContentType("text/水".into())],
+        };
+        let mut buffer = BytesMut::new();
+        v5::encode(&v5::Packet::Publish(packet.clone()), &mut buffer).unwrap();
+        assert_eq!(
+            v5::decode(&mut buffer, v5::DecodeContext::new(0)).unwrap(),
+            Some(v5::Packet::Publish(packet.clone()))
+        );
+
+        packet.topic.push('\u{fdd0}');
+        assert_eq!(
+            v5::encode(&v5::Packet::Publish(packet.clone()), &mut buffer),
+            Err(v5::EncodeError::Invalid(v5::DecodeErrorKind::InvalidUtf8 {
+                field: "publish topic",
+                error: Utf8Error::DisallowedCodePoint {
+                    character: '\u{fdd0}'
+                },
+            }))
+        );
+        packet.topic.push_str(&"x".repeat(usize::from(u16::MAX)));
+        assert_eq!(
+            v5::encode(&v5::Packet::Publish(packet), &mut buffer),
+            Err(v5::EncodeError::FieldTooLong("publish topic"))
+        );
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn overrunning_v5_properties_keep_the_first_subsequent_wire_error() {
+        use v5::DecodeErrorKind;
+
+        for (wire, expected) in [
+            (
+                &b"\x30\x07\0\x01t\x01\x01\x02\x7f"[..],
+                DecodeErrorKind::UnknownProperty(0x7f),
+            ),
+            (
+                &b"\x30\x0a\0\x01t\x01\x01\x02\x03\0\x01\0"[..],
+                DecodeErrorKind::InvalidUtf8 {
+                    field: "content type",
+                    error: Utf8Error::DisallowedCodePoint { character: '\0' },
+                },
+            ),
+            (
+                &b"\x30\x0a\0\x01t\x01\x01\x02\x03\0\x01x"[..],
+                DecodeErrorKind::Truncated("property identifier"),
+            ),
+        ] {
+            let mut input = BytesMut::from(wire);
+            let error = v5::decode(&mut input, v5::DecodeContext::new(0)).unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(input, wire);
+        }
+    }
 
     #[test]
     fn decoding_recycles_large_input_with_a_small_following_packet() {

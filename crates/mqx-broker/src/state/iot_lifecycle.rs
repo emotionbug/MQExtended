@@ -6,6 +6,69 @@ use serde_json::{Value, json};
 
 use super::*;
 
+const MAX_PAYLOAD: usize = 128 * 1024;
+
+pub(super) struct LifecycleTopics {
+    // None means the event exceeded the limit, not that no filters changed.
+    topics: Option<Vec<Value>>,
+    bytes: usize,
+}
+
+impl Default for LifecycleTopics {
+    fn default() -> Self {
+        Self {
+            topics: Some(Vec::new()),
+            bytes: 0,
+        }
+    }
+}
+
+impl LifecycleTopics {
+    pub(super) fn push(&mut self, topic: impl AsRef<str> + Into<String>) {
+        let Some(topics) = &mut self.topics else {
+            return;
+        };
+        // Quotes and separators count as well. The rest of the JSON payload
+        // and any escaping are checked during serialization.
+        let size = topic.as_ref().len().saturating_add(3);
+        if size > MAX_PAYLOAD - self.bytes {
+            self.topics = None;
+            return;
+        }
+        self.bytes += size;
+        topics.push(Value::String(topic.into()));
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes == 0 && self.topics.is_some()
+    }
+}
+
+#[derive(Default)]
+struct LifecyclePayload(Vec<u8>);
+
+impl std::io::Write for LifecyclePayload {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_PAYLOAD - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LifecyclePayload {
+    fn encode(value: &Value) -> Option<Bytes> {
+        let mut buffer = Self::default();
+        serde_json::to_writer(&mut buffer, value).ok()?;
+        Some(buffer.0.into())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LifecycleConnect {
     pub(crate) id: [u8; 16],
@@ -83,6 +146,8 @@ impl State {
         if self.iot_lifecycle.contains_key(&lease.epoch) {
             return;
         }
+        // Connection history also covers IDs that cannot be event topic names.
+        self.record_iot_connack(lease, event.keep_alive, event.socket, now);
         let Some(target) = self
             .claimed_session(lease)
             .and_then(|session| session.publisher.device_target.as_deref())
@@ -105,7 +170,6 @@ impl State {
         self.iot_lifecycle.insert(lease.epoch, lifecycle);
         self.last_iot_epoch = self.last_iot_epoch.max(lease.epoch);
         self.persistence_changes += 1;
-        self.record_iot_connack(lease, event.keep_alive, event.socket, now);
         self.log_iot_session(&lease.id, mqx_iot::logging::EventKind::Connect, now);
         self.publish_lifecycle("presence/connected", &lease.id, payload, now, effects);
     }
@@ -142,33 +206,32 @@ impl State {
         reason: LifecycleEnd,
         effects: &mut Vec<Effect>,
     ) {
-        if self.iot_lifecycle.is_empty() {
+        let reason_name = reason.name();
+        if self.iot_lifecycle.is_empty()
+            && (reason_name.is_none() || self.iot_connections.is_none())
+        {
             return;
         }
-        let Some(session) = self.sessions.get(id) else {
+        let Some(epoch) = self.sessions.get(id).map(|session| session.epoch) else {
             return;
         };
-        let epoch = session.epoch;
+        if let Some(reason) = reason_name {
+            self.record_iot_disconnect_reason(id, epoch, reason);
+        }
         let Some(lifecycle) = self.iot_lifecycle.get(&epoch) else {
             return;
         };
-        let Some(target) = session.publisher.device_target.as_deref() else {
+        let Some(target) = self.sessions[id].publisher.device_target.as_deref() else {
+            self.iot_lifecycle.remove(&epoch);
             return;
         };
         let mut payload = lifecycle.payload(id, target, now, "disconnected");
         payload["versionNumber"] = json!(epoch);
         self.log_iot_session(id, mqx_iot::logging::EventKind::Disconnect, now);
         self.iot_lifecycle.remove(&epoch);
-        if let Some(reason_name) = reason.name() {
+        if let Some(reason_name) = reason_name {
             payload["disconnectReason"] = json!(reason_name);
             payload["clientInitiatedDisconnect"] = json!(matches!(reason, LifecycleEnd::Client));
-            self.record_iot_disconnect_reason(
-                &Lease {
-                    id: id.clone(),
-                    epoch,
-                },
-                reason_name,
-            );
         }
         self.publish_lifecycle("presence/disconnected", id, payload, now, effects);
     }
@@ -178,12 +241,16 @@ impl State {
         id: &str,
         now: Duration,
         subscribed: bool,
-        topics: Vec<String>,
+        topics: LifecycleTopics,
         effects: &mut Vec<Effect>,
     ) {
         if topics.is_empty() {
             return;
         }
+        let Some(topics) = topics.topics else {
+            self.sys_counters.add(Metric::Dropped, 1);
+            return;
+        };
         let session = &self.sessions[id];
         let Some(lifecycle) = self.iot_lifecycle.get(&session.epoch) else {
             return;
@@ -197,7 +264,7 @@ impl State {
             ("subscriptions/unsubscribed", "unsubscribed")
         };
         let mut payload = lifecycle.payload(id, target, now, event);
-        payload["topics"] = json!(topics);
+        payload["topics"] = Value::Array(topics);
         self.publish_lifecycle(suffix, id, payload, now, effects);
     }
 
@@ -213,18 +280,15 @@ impl State {
         if mqx_topic::validate_topic_name(&topic).is_err() {
             return;
         }
-        let mut source = aws::source();
-        source.id = Arc::from(aws::SERVICE_SOURCE);
-        let payload = serde_json::to_vec(&payload).expect("JSON Value serializes");
-        if payload.len() > 128 * 1024 {
+        let Some(payload) = LifecyclePayload::encode(&payload) else {
             self.sys_counters.add(Metric::Dropped, 1);
             return;
-        }
+        };
         self.publish_iot_alert(
             Message {
-                source,
+                source: aws::source(aws::SERVICE_SOURCE),
                 topic: topic.into_boxed_str(),
-                payload: Bytes::from(payload),
+                payload,
                 qos: QoS::AtLeastOnce,
                 retain: false,
                 properties: Vec::new(),
@@ -266,4 +330,36 @@ fn uuid(mut bytes: [u8; 16]) -> String {
         (value >> 48) & 0xffff,
         value & 0xffff_ffff_ffff
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_topics_discard_oversized_batches_without_truncating() {
+        let long = "a".repeat(usize::from(u16::MAX));
+        let mut topics = LifecycleTopics::default();
+        assert!(topics.is_empty());
+        topics.push(long.as_str());
+        assert_eq!(topics.topics.as_ref().unwrap().len(), 1);
+        topics.push(long);
+        assert!(topics.topics.is_none());
+        assert!(!topics.is_empty());
+        topics.push("another/filter");
+        assert!(topics.topics.is_none());
+    }
+
+    #[test]
+    fn lifecycle_payload_limit_counts_escaping_and_preserves_small_events() {
+        let small = json!({"topics": ["data/+", "quote\""]});
+        assert_eq!(
+            LifecyclePayload::encode(&small).unwrap(),
+            serde_json::to_vec(&small).unwrap()
+        );
+        let quotes = "\"".repeat(usize::from(u16::MAX));
+        let mut topics = LifecycleTopics::default();
+        topics.push(quotes);
+        assert!(LifecyclePayload::encode(&json!({"topics": topics.topics.unwrap()})).is_none());
+    }
 }

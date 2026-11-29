@@ -308,26 +308,37 @@ fn policy_version_limit_does_not_reuse_ids() {
 }
 
 #[test]
-fn certificate_policy_quota_is_scoped_and_duplicate_attach_is_idempotent() {
+fn target_policy_quota_is_scoped_and_duplicate_attach_is_idempotent() {
     let mut store = Store::default();
-    for n in 0..=MAX_CERT_POLICIES {
+    for n in 0..=MAX_TARGET_POLICIES {
         assert_eq!(
             create(&mut store, &format!("policy-{n}"), ALLOW_ALL).status,
             200
         );
     }
-    for n in 0..MAX_CERT_POLICIES {
+    for n in 0..MAX_TARGET_POLICIES {
         assert_eq!(
             attach(&mut store, &format!("policy-{n}"), CERT),
             Response::empty(200)
         );
+        assert_eq!(
+            attach(&mut store, &format!("policy-{n}"), PARENT),
+            Response::empty(200)
+        );
     }
     assert_eq!(attach(&mut store, "policy-0", CERT), Response::empty(200));
+    assert_eq!(attach(&mut store, "policy-0", PARENT), Response::empty(200));
     error(
         &attach(&mut store, "policy-10", CERT),
         410,
         "LimitExceededException",
     );
+    error(
+        &attach(&mut store, "policy-10", PARENT),
+        410,
+        "LimitExceededException",
+    );
+    assert_eq!(attach(&mut store, "policy-10", CHILD), Response::empty(200));
     assert_eq!(
         attach(&mut store, "policy-10", OTHER_CERT),
         Response::empty(200)
@@ -481,6 +492,39 @@ fn evaluates_variables_with_literal_context_and_rejects_unhandled_policy_element
 }
 
 #[test]
+fn glob_literal_chunks_and_suffix_preserve_unicode_and_variable_matching() {
+    let doc = Document::compile(
+        &json!({
+            "Version": "2012-10-17",
+            "Statement": {
+                "Effect": "Allow", "Action": "IOT:P?BLISH",
+                "Resource": "arn:aws:iot:us-east-1:123456789012:topic/*aaaab*?-${iot:ClientId}",
+                "Condition": {"StringLike":{"iot:ClientId":"*🧪*??"}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let prefix = "arn:aws:iot:us-east-1:123456789012:topic/";
+    let ctx = Context::custom(Some("🧪*?"));
+    for (name, expected) in [
+        ("aaaaaaab🧊-🧪*?", Some(Effect::Allow)),
+        ("aaaab🧊🧊-🧪*?", Some(Effect::Allow)),
+        ("aaaaaaac🧊-🧪*?", None),
+        ("aaaab-🧪*?", None),
+        ("aaaab🧊-🧪x?", None),
+        ("aaaab🧊-🧪*?extra", None),
+    ] {
+        let arn = format!("{prefix}{name}");
+        assert_eq!(
+            doc.decision("iot:publish", Arn::parse(&arn).as_ref(), ctx),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn list_cursor_and_recursive_group_bindings() {
     let mut store = Store::default();
     for name in ["z-first", "a-second", "q-third"] {
@@ -534,6 +578,75 @@ fn list_cursor_and_recursive_group_bindings() {
         data(&store.list_attached(&attached, Some(&[PARENT]))),
         direct
     );
+}
+
+#[test]
+fn policy_keyset_pages_survive_deletion_and_compact_restore() {
+    let mut store = Store::default();
+    for name in ["first", "second", "third"] {
+        assert_eq!(create(&mut store, name, ALLOW_ALL).status, 200);
+    }
+    for target in [CERT, CHILD, PARENT] {
+        assert_eq!(attach(&mut store, "second", target).status, 200);
+    }
+    assert_eq!(attach(&mut store, "third", PARENT).status, 200);
+    let mut list = req("GET", &["policies"], Value::Null);
+    list.query.insert("isAscendingOrder".into(), "true".into());
+    let mut targets = req("POST", &["policy-targets", "second"], Value::Null);
+    let mut inherited = req("POST", &["attached-policies", CHILD], Value::Null);
+    inherited.query.insert("recursive".into(), "true".into());
+    for request in [&mut list, &mut targets, &mut inherited] {
+        request.query.insert("pageSize".into(), "1".into());
+    }
+    let first = data(&request(&mut store, &list));
+    assert_eq!(first["policies"][0]["policyName"], "first");
+    let first_targets = data(&request(&mut store, &targets));
+    assert_eq!(first_targets["targets"], json!([CERT]));
+    let first_inherited = data(&store.list_attached(&inherited, Some(&[PARENT])));
+    assert_eq!(first_inherited["policies"][0]["policyName"], "second");
+    for (request, first) in [
+        (&mut list, first),
+        (&mut targets, first_targets),
+        (&mut inherited, first_inherited),
+    ] {
+        request.query.insert(
+            "marker".into(),
+            first["nextMarker"].as_str().unwrap().into(),
+        );
+    }
+    assert_eq!(
+        apply(&mut store, "DELETE", &["policies", "first"], Value::Null).status,
+        200
+    );
+    assert_eq!(
+        apply(
+            &mut store,
+            "POST",
+            &["target-policies", "second"],
+            json!({"target": CERT})
+        )
+        .status,
+        200,
+    );
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    let restored: Store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(rmp_serde::to_vec(&restored).unwrap(), snapshot);
+    assert_eq!(restored.creation_order, store.creation_order);
+    assert_eq!(restored.targets_by_policy, store.targets_by_policy);
+    assert_eq!(restored.group_targets, store.group_targets);
+    for mut state in [store, restored] {
+        assert_eq!(
+            data(&request(&mut state, &list))["policies"][0]["policyName"],
+            "second"
+        );
+        assert_eq!(
+            data(&request(&mut state, &targets))["targets"],
+            json!([PARENT])
+        );
+        let inherited = data(&state.list_attached(&inherited, Some(&[PARENT])));
+        assert_eq!(inherited["policies"][0]["policyName"], "third");
+        assert!(inherited.get("nextMarker").is_none());
+    }
 }
 
 #[test]

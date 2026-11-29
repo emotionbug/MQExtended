@@ -173,7 +173,6 @@ pub(super) fn authorize(
         let groups = store
             .registry
             .thing_groups(deny_thing)
-            .into_iter()
             .map(|group| format!("arn:aws:iot:{region}:{account}:thinggroup/{group}"))
             .collect::<Vec<_>>();
         if store.policy.denies_targets(

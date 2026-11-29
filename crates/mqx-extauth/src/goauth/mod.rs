@@ -158,11 +158,14 @@ async fn retry<V, F: Future<Output = Result<V, BackendError>>>(
     mut operation: impl FnMut() -> F,
 ) -> Result<V, BackendError> {
     let mut result = Ok(default);
-    for _ in 0..=count {
+    for attempt in 0..=count {
         result = operation().await;
-        if result.is_ok() {
+        if result.is_ok() || attempt == count {
             break;
         }
+        // Some backend and routing errors are immediately ready. A configured
+        // retry sequence still has to let other connections run and cancel.
+        tokio::task::yield_now().await;
     }
     result
 }

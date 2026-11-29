@@ -153,8 +153,32 @@ impl State {
         now: Duration,
         effects: &mut Vec<Effect>,
     ) {
-        let usernames: Vec<_> = usernames.iter().map(Option::as_deref).collect();
-        let mut kicked = Vec::new();
+        let sessions = &self.sessions;
+        let kicked: BTreeSet<_> = usernames
+            .iter()
+            .flat_map(|username| {
+                self.active_users
+                    .get(username.as_deref().unwrap_or(""))
+                    .into_iter()
+                    .flatten()
+                    .filter(move |&id| {
+                        let Some(session) = sessions.get(id) else {
+                            debug_assert!(
+                                false,
+                                "username bucket must contain an existing session"
+                            );
+                            return false;
+                        };
+                        let active = session.owner.is_some()
+                            && session.internal_bridge.is_none()
+                            && session.publisher.username.as_deref().unwrap_or("")
+                                == username.as_deref().unwrap_or("");
+                        debug_assert!(active, "username bucket must match the active session");
+                        active && session.publisher.username.as_deref() == username.as_deref()
+                    })
+                    .cloned()
+            })
+            .collect();
         let acl = Acls::new(
             &self.acls,
             self.dynamic_security.as_ref(),
@@ -164,15 +188,11 @@ impl State {
             self.iot_authorizers.as_deref(),
             VerdictContext::new(now),
         );
-        for (id, session) in &mut self.sessions {
-            if session.owner.is_none()
-                || session.internal_bridge.is_some()
-                || usernames
-                    .binary_search(&session.publisher.username.as_deref())
-                    .is_err()
-            {
+        for id in &kicked {
+            let Some(session) = self.sessions.get_mut(id) else {
+                debug_assert!(false, "kick candidate must still exist");
                 continue;
-            }
+            };
             // plugin_public.c: disconnect_client drops unauthorized subscriptions
             // from persistent sessions using the new policy, then discards the will.
             if session.inbox.is_some() {
@@ -187,6 +207,7 @@ impl State {
                         &mut self.shared,
                         &mut self.groups,
                         &mut self.dollar_roots,
+                        &mut self.subscriptions,
                         id,
                         filter,
                     );
@@ -194,10 +215,13 @@ impl State {
                 });
             }
             effects.push(Effect::Kick(session.epoch));
-            kicked.push(id.clone());
         }
         for id in kicked {
-            self.offline(id, now, true, effects);
+            if self.sessions.contains_key(&id) {
+                self.offline(id, now, true, effects);
+            } else {
+                debug_assert!(false, "kicked session must still exist");
+            }
         }
     }
 }

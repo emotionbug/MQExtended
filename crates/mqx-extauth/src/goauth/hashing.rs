@@ -7,7 +7,30 @@ use base64::{alphabet, engine::GeneralPurpose, engine::GeneralPurposeConfig, pre
 use sha2::{Sha256, Sha512};
 use subtle::ConstantTimeEq;
 
-use super::backend::{Hasher, Log, Options};
+use super::backend::{BackendError, Hasher, Log, Options};
+
+// Keep expensive work off the reactor and out of the unbounded blocking
+// queue. The job, not its caller, owns the permit until verification ends.
+static PASSWORD_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+pub(super) async fn verify(
+    hasher: &Arc<dyn Hasher>,
+    password: &[u8],
+    saved: impl AsRef<[u8]> + Send + 'static,
+) -> Result<bool, BackendError> {
+    let permit = PASSWORD_JOBS
+        .acquire()
+        .await
+        .expect("password job semaphore never closes");
+    let hasher = hasher.clone();
+    let password = password.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        hasher.compare_bytes(&password, saved.as_ref())
+    })
+    .await
+    .map_err(|err| BackendError::new(err.to_string()))
+}
 
 // hashing/hashing.go: NewHasher, processHashOpts. Generation-only options
 // (cost, iteration count, key/salt size, preferred algorithm) are not needed.
@@ -209,6 +232,24 @@ fn decode(value: &str, raw: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn password_verification_runs_on_a_blocking_thread() {
+        struct Check(std::thread::ThreadId);
+        impl Hasher for Check {
+            fn compare(&self, password: &[u8], saved: &str) -> bool {
+                assert_ne!(std::thread::current().id(), self.0);
+                password == saved.as_bytes()
+            }
+        }
+
+        let hasher: Arc<dyn Hasher> = Arc::new(Check(std::thread::current().id()));
+        assert_eq!(verify(&hasher, b"expected", "expected").await, Ok(true));
+        assert_eq!(
+            verify(&hasher, b"wrong", String::from("expected")).await,
+            Ok(false)
+        );
+    }
 
     #[test]
     fn verifies_go_auth_pw_vectors() {

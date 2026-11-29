@@ -7,7 +7,7 @@ use super::{
     Connect, Packet, PacketType, Property, PublishAck, QoS, ReasonCode, ReasonProperties,
     valid_publish_ack_reason, valid_shared_filter,
 };
-use crate::{MAX_REMAINING_LENGTH, remaining_length_bytes, valid_topic, validate_utf8};
+use crate::{MAX_REMAINING_LENGTH, remaining_length_bytes, valid_topic, validate_code_points};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EncodeError {
@@ -32,7 +32,7 @@ pub(super) fn binary_len(value: &[u8], field: &'static str) -> Result<usize, Enc
 
 pub(super) fn string_len(value: &str, field: &'static str) -> Result<usize, EncodeError> {
     let size = binary_len(value.as_bytes(), field)?;
-    validate_utf8(value.as_bytes()).map_err(|error| Fault::InvalidUtf8 { field, error })?;
+    validate_code_points(value).map_err(|error| Fault::InvalidUtf8 { field, error })?;
     Ok(size)
 }
 

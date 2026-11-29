@@ -6,7 +6,7 @@ use std::{
 
 use hashlink::LinkedHashMap;
 
-use crate::{TopicError, validate_topic_filter, validated_topic_name};
+use crate::{TopicError, validated_topic_filter, validated_topic_name};
 
 /// Index of validated filters and their subscriptions, keyed at each filter.
 /// Matches are visited in Mosquitto routing order, not key or QoS order.
@@ -160,8 +160,7 @@ impl<K, V> Default for SubscriptionIndex<K, V> {
 impl<K: Eq + Hash, V> SubscriptionIndex<K, V> {
     /// Inserts or replaces an entry. Replacement preserves insertion order.
     pub fn insert(&mut self, filter: &str, key: K, value: V) -> Result<Option<V>, TopicError> {
-        validate_topic_filter(filter)?;
-        let filter = c_str(filter);
+        let filter = validated_topic_filter(filter)?;
         Ok(self.root_mut(filter).insert(filter.split('/'), key, value))
     }
 
@@ -401,6 +400,20 @@ mod tests {
             .for_each_match("foo", |_, &value| order.push(value))
             .unwrap();
         assert_eq!(order, [6, 2, 4, 1]);
+    }
+
+    #[test]
+    fn terminated_filter_reuses_the_same_index_entry_and_prunes_its_path() {
+        let mut index = SubscriptionIndex::default();
+        assert_eq!(index.insert("a/#\0/ignored", 1, 1), Ok(None));
+        assert_eq!(index.insert("a/#", 1, 2), Ok(Some(1)));
+        let mut matching = Vec::new();
+        index
+            .for_each_match("a", |&key, &value| matching.push((key, value)))
+            .unwrap();
+        assert_eq!(matching, [(1, 2)]);
+        assert_eq!(index.remove("a/#\0/ignored", &1), Some(2));
+        assert_eq!(index, SubscriptionIndex::default());
     }
 
     #[test]

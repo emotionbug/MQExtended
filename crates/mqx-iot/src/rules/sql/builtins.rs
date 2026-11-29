@@ -261,6 +261,7 @@ impl Builtin {
                     .and_then(|bytes| String::from_utf8(bytes).ok())
                 {
                     Some(decoded) => {
+                        input.payload.charge(decoded.len())?;
                         serde_json::from_str(&decoded).unwrap_or(Value::String(decoded))
                     }
                     None => Value::Null,
@@ -320,11 +321,18 @@ impl Builtin {
                 let value = string(&value, input)?;
                 input.payload.charge(value.len())?;
                 match self {
-                    Self::Lower => Value::String(bounded_string(value.to_lowercase(), input)?),
-                    Self::Upper => Value::String(bounded_string(value.to_uppercase(), input)?),
-                    Self::Trim => Value::String(value.trim().to_owned()),
-                    Self::Ltrim => Value::String(value.trim_start_matches([' ', '\t']).to_owned()),
-                    Self::Rtrim => Value::String(value.trim_end_matches([' ', '\t']).to_owned()),
+                    Self::Lower => Value::String(change_case(&value, input, false)?),
+                    Self::Upper => Value::String(change_case(&value, input, true)?),
+                    Self::Trim | Self::Ltrim | Self::Rtrim => {
+                        let trimmed = match self {
+                            Self::Trim => value.trim(),
+                            Self::Ltrim => value.trim_start_matches([' ', '\t']),
+                            Self::Rtrim => value.trim_end_matches([' ', '\t']),
+                            _ => unreachable!(),
+                        };
+                        input.payload.charge(trimmed.len())?;
+                        Value::String(trimmed.to_owned())
+                    }
                     Self::Length => Value::from(value.chars().count()),
                     Self::NumBytes => Value::from(value.len()),
                     Self::Hash(encode_digest) => Value::String(encode_digest(value.as_bytes())),
@@ -340,10 +348,15 @@ impl Builtin {
                 match self {
                     Self::StartsWith => Value::Bool(left.starts_with(right.as_ref())),
                     Self::EndsWith => Value::Bool(left.ends_with(right.as_ref())),
-                    Self::IndexOf => Value::from(
-                        left.find(right.as_ref())
-                            .map_or(-1, |i| left[..i].chars().count() as i64),
-                    ),
+                    Self::IndexOf => {
+                        let index = if let Some(i) = left.find(right.as_ref()) {
+                            input.payload.charge(i)?;
+                            left[..i].chars().count() as i64
+                        } else {
+                            -1
+                        };
+                        Value::from(index)
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -355,11 +368,14 @@ impl Builtin {
                     input.payload.charge(value.len())?;
                     let start = character_offset(&value, coerce_int(&position)?);
                     let end = if args.len() == 3 {
+                        input.payload.charge(value.len())?;
                         character_offset(&value, coerce_int(arg(2)?.as_ref())?)
                     } else {
                         value.len()
                     };
-                    Value::String(value[start..end.max(start)].to_owned())
+                    let slice = &value[start..end.max(start)];
+                    input.payload.charge(slice.len())?;
+                    Value::String(slice.to_owned())
                 } else {
                     let padding = floor_int(&position)?.clamp(0, 1000) as usize;
                     ensure_size(value.len() + padding, input)?;
@@ -411,9 +427,37 @@ fn character_offset(value: &str, index: i128) -> usize {
         .map_or(value.len(), |(offset, _)| offset)
 }
 
-fn bounded_string(value: String, input: &Input<'_>) -> Option<String> {
-    ensure_size(value.len(), input)?;
-    Some(value)
+fn change_case(value: &str, input: &Input<'_>, upper: bool) -> Option<String> {
+    if value.is_ascii() {
+        ensure_size(value.len(), input)?;
+        return Some(if upper {
+            value.to_ascii_uppercase()
+        } else {
+            value.to_ascii_lowercase()
+        });
+    }
+    // Reserve the mapped length before making the String. Use Rust's string
+    // casing to preserve contextual lowercasing (e.g. final Greek sigma).
+    input.payload.charge(value.len())?;
+    let len = if upper {
+        value
+            .chars()
+            .flat_map(char::to_uppercase)
+            .map(char::len_utf8)
+            .sum()
+    } else {
+        value
+            .chars()
+            .flat_map(char::to_lowercase)
+            .map(char::len_utf8)
+            .sum()
+    };
+    ensure_size(len, input)?;
+    Some(if upper {
+        value.to_uppercase()
+    } else {
+        value.to_lowercase()
+    })
 }
 
 pub(super) fn append(output: &mut String, suffix: &str, input: &Input<'_>) -> Option<()> {

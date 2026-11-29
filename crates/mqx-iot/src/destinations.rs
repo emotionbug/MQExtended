@@ -1,7 +1,10 @@
 //! Committed ownership and activation state for HTTPS rule destinations.
 //! Plaintext challenge tokens and operator TLS settings live outside this store.
 
-use std::{collections::BTreeMap, ops::Bound};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::Uri;
@@ -20,6 +23,7 @@ const UPDATE: &str = "UpdateTopicRuleDestination";
 const DELETE: &str = "DeleteTopicRuleDestination";
 const CONFIRM: &str = "ConfirmTopicRuleDestination";
 const MAX_DESTINATIONS: usize = 256;
+const MAX_URL_BYTES: usize = 2000;
 const CHALLENGE_TTL_SECONDS: u64 = 300;
 const PROOF: &str = "__mqxDestinationProof";
 const BINDING: &str = "__mqxDestinationBinding";
@@ -95,16 +99,21 @@ fn created_arn(r: &Request) -> String {
 /// Paths use the same unreserved alphabet as HTTP rule targets, so aliases cannot
 /// bypass the managed destination check in the rule delivery path.
 pub fn confirmation_uri(text: &str) -> Option<Uri> {
-    if text.len() > 2000 || text.contains(['?', '#', '@', '%', '\\']) {
+    if text.len() > MAX_URL_BYTES || text.contains(['?', '#', '@', '%', '\\']) {
         return None;
     }
+    https_uri(text)
+}
+
+/// Parse an HTTPS rule action URL with the same restrictions as scope checks.
+pub fn data_uri(text: &str) -> Option<Uri> {
     https_uri(text)
 }
 
 /// Check a data URL against the confirmed base, comparing origin and path segments
 /// rather than a raw string prefix. The action's query is not part of its scope.
 pub fn within_scope(url: &str, base: &Uri) -> bool {
-    let Some(url) = https_uri(url) else {
+    let Some(url) = data_uri(url) else {
         return false;
     };
     let base_path = base.path().trim_end_matches('/');
@@ -294,8 +303,64 @@ pub struct Snapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(try_from = "SnapshotStore")]
 pub(super) struct Store {
     records: BTreeMap<String, Destination>,
+    #[serde(skip)]
+    scopes: BTreeMap<String, BTreeMap<u16, Paths>>,
+    #[serde(skip)]
+    challenges: BTreeMap<[u8; 32], BTreeSet<String>>,
+}
+
+type Paths = BTreeMap<String, String>;
+
+#[derive(Deserialize)]
+struct SnapshotStore {
+    records: BTreeMap<String, Destination>,
+}
+
+impl TryFrom<SnapshotStore> for Store {
+    type Error = &'static str;
+
+    fn try_from(SnapshotStore { records }: SnapshotStore) -> Result<Self, Self::Error> {
+        let mut store = Self::default();
+        for (arn, record) in &records {
+            let base = confirmation_uri(&record.url).ok_or("invalid stored confirmation URL")?;
+            if store.overlaps(&base) {
+                return Err("overlapping stored confirmation URLs");
+            }
+            store.index_scope(arn, &base);
+            if let Some(challenge) = record.status.challenge() {
+                store
+                    .challenges
+                    .entry(challenge.digest)
+                    .or_default()
+                    .insert(arn.clone());
+            }
+        }
+        store.records = records;
+        Ok(store)
+    }
+}
+
+fn scope_key<'a>(path: &'a str, buffer: &'a mut [u8]) -> Option<&'a str> {
+    if path.ends_with('/') {
+        return Some(path);
+    }
+    let bytes = buffer.get_mut(..=path.len())?;
+    bytes[..path.len()].copy_from_slice(path.as_bytes());
+    bytes[path.len()] = b'/';
+    std::str::from_utf8(bytes).ok()
+}
+
+fn covering_path<'a>(paths: &'a Paths, path: &str) -> Option<&'a str> {
+    // A trailing slash makes every possible match a lexical prefix at a
+    // segment boundary. No other stored key can sort between that prefix
+    // and the query, because managed scopes cannot overlap.
+    let (prefix, arn) = paths
+        .range::<str, _>((Bound::Unbounded, Bound::Included(path)))
+        .next_back()?;
+    path.starts_with(prefix.as_str()).then_some(arn.as_str())
 }
 
 impl Store {
@@ -309,33 +374,25 @@ impl Store {
     }
 
     pub(super) fn by_challenge(&self, digest: [u8; 32]) -> Option<String> {
-        self.records.iter().find_map(|(arn, record)| {
-            record
-                .status
-                .challenge()
-                .filter(|c| c.digest == digest)
-                .map(|_| arn.clone())
-        })
+        self.challenges.get(&digest)?.first().cloned()
     }
 
     pub(super) fn stamp(&self, dispatch: &mut Dispatch) -> bool {
         let Some((url, confirmation)) = http_fields(dispatch) else {
             return true;
         };
+        let covered = self.covering(url);
         if let Some(base) = confirmation {
-            let Some(record) = self.records.values().find(|dest| dest.url == base) else {
+            let Some(record) = covered.filter(|record| record.url == base) else {
                 return false;
             };
             let Status::Enabled(generation) = record.status else {
                 return false;
             };
-            if !confirmation_uri(base).is_some_and(|base| within_scope(url, &base)) {
-                return false;
-            }
             dispatch.destination_generation = Some(generation);
             true
         } else {
-            !self.covers(url)
+            covered.is_none()
         }
     }
 
@@ -344,22 +401,94 @@ impl Store {
             return dispatch.destination_generation.is_none() && binding.is_none();
         };
         match (confirmation, dispatch.destination_generation, binding) {
-            (None, None, None) => !self.covers(url),
+            (None, None, None) => self.covering(url).is_none(),
             (Some(base), Some(generation), Some(binding)) => {
-                self.records.values().any(|record| {
+                self.covering(url).is_some_and(|record| {
                     record.url == base
                         && record.binding == binding
                         && matches!(record.status, Status::Enabled(active) if active == generation)
-                }) && confirmation_uri(base).is_some_and(|base| within_scope(url, &base))
+                })
             }
             _ => false,
         }
     }
 
-    fn covers(&self, url: &str) -> bool {
-        self.records.values().any(|record| {
-            confirmation_uri(&record.url).is_some_and(|base| within_scope(url, &base))
-        })
+    fn paths(&self, uri: &Uri) -> Option<&Paths> {
+        self.scopes
+            .get(uri.host()?)?
+            .get(&uri.port_u16().unwrap_or(443))
+    }
+
+    fn covering(&self, url: &str) -> Option<&Destination> {
+        if self.scopes.is_empty() {
+            return None;
+        }
+        let url = data_uri(url)?;
+        let paths = self.paths(&url)?;
+        let mut buffer = [0; MAX_URL_BYTES + 1];
+        let arn = covering_path(paths, scope_key(url.path(), &mut buffer)?)?;
+        self.records.get(arn)
+    }
+
+    fn overlaps(&self, base: &Uri) -> bool {
+        let Some(paths) = self.paths(base) else {
+            return false;
+        };
+        let mut buffer = [0; MAX_URL_BYTES + 1];
+        let path = scope_key(base.path(), &mut buffer).expect("validated path length");
+        if covering_path(paths, path).is_some() {
+            return true;
+        }
+        paths
+            .range::<str, _>((Bound::Included(path), Bound::Unbounded))
+            .next()
+            .is_some_and(|(child, _)| child.starts_with(path))
+    }
+
+    fn index_scope(&mut self, arn: &str, base: &Uri) {
+        let mut buffer = [0; MAX_URL_BYTES + 1];
+        let key = scope_key(base.path(), &mut buffer).expect("validated path length");
+        self.scopes
+            .entry(base.host().expect("validated host").to_owned())
+            .or_default()
+            .entry(base.port_u16().unwrap_or(443))
+            .or_default()
+            .insert(key.to_owned(), arn.to_owned());
+    }
+
+    fn remove(&mut self, arn: &str) {
+        let Some(record) = self.records.remove(arn) else {
+            return;
+        };
+        let base = confirmation_uri(&record.url).expect("stored confirmation URL");
+        let host = base.host().expect("validated host");
+        let port = base.port_u16().unwrap_or(443);
+        let ports = self.scopes.get_mut(host).expect("indexed origin");
+        let paths = ports.get_mut(&port).expect("indexed port");
+        let mut buffer = [0; MAX_URL_BYTES + 1];
+        let key = scope_key(base.path(), &mut buffer).expect("validated path length");
+        paths.remove(key);
+        if paths.is_empty() {
+            ports.remove(&port);
+            if ports.is_empty() {
+                self.scopes.remove(host);
+            }
+        }
+        if let Some(challenge) = record.status.challenge() {
+            Self::unindex_challenge(&mut self.challenges, challenge.digest, arn);
+        }
+    }
+
+    fn unindex_challenge(
+        challenges: &mut BTreeMap<[u8; 32], BTreeSet<String>>,
+        digest: [u8; 32],
+        arn: &str,
+    ) {
+        let arns = challenges.get_mut(&digest).expect("indexed challenge");
+        arns.remove(arn);
+        if arns.is_empty() {
+            challenges.remove(&digest);
+        }
     }
 
     pub(super) fn apply(&mut self, r: &Request) -> Response {
@@ -379,7 +508,7 @@ impl Store {
                 if r.action == GET {
                     self.get(arn, r.now)
                 } else {
-                    self.records.remove(arn);
+                    self.remove(arn);
                     Response::empty(200)
                 }
             }
@@ -403,12 +532,7 @@ impl Store {
             return self.get(&arn, r.now);
         }
         let base = confirmation_uri(&url).expect("validated above");
-        if self.records.contains_key(&arn)
-            || self.records.values().any(|record| {
-                within_scope(&record.url, &base)
-                    || confirmation_uri(&record.url).is_some_and(|other| within_scope(&url, &other))
-            })
-        {
+        if self.records.contains_key(&arn) || self.overlaps(&base) {
             return Response::error(
                 409,
                 "ResourceAlreadyExistsException",
@@ -433,6 +557,11 @@ impl Store {
             200,
             json!({"topicRuleDestination": destination.response(&arn, r.now, false)}),
         );
+        self.index_scope(&arn, &base);
+        self.challenges
+            .entry(digest)
+            .or_default()
+            .insert(arn.clone());
         self.records.insert(arn, destination);
         response
     }
@@ -533,6 +662,13 @@ impl Store {
                 let Some((binding, digest)) = prepared_challenge(r) else {
                     return invalid("An approved confirmation binding is required");
                 };
+                if let Some(old) = record.status.challenge() {
+                    Self::unindex_challenge(&mut self.challenges, old.digest, &arn);
+                }
+                self.challenges
+                    .entry(digest)
+                    .or_default()
+                    .insert(arn.clone());
                 record.binding = binding;
                 record.status = pending(digest, r.now);
             }
@@ -546,6 +682,7 @@ impl Store {
             && record.binding == binding
             && let Status::Pending(challenge) = record.status
             && challenge.digest == digest
+            && now < challenge.expires_at
         {
             record.status = Status::InProgress(challenge);
             record.updated_at = now;
@@ -576,6 +713,7 @@ impl Store {
         // response has not reached us yet (e.g. a synchronous signed callback).
         record.status = Status::Disabled;
         record.updated_at = r.now;
+        Self::unindex_challenge(&mut self.challenges, proof, arn);
         Response::empty(200)
     }
 }

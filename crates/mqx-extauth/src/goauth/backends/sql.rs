@@ -9,7 +9,7 @@ use crate::{
     backend::LoadError,
     goauth::{
         backend::{Backend, BackendError, Hasher, Init, Log, Options},
-        topics,
+        hashing, topics,
     },
 };
 
@@ -277,22 +277,17 @@ impl<C: Connector> Backend for Sql<C> {
             if self.jwt && self.user_query.is_empty() {
                 return Ok(false);
             }
-            let result = self
-                .db
-                .query(&self.user_query, username, None)
-                .await
-                .and_then(|cells| {
-                    let value = cells.scalar();
-                    if self.jwt {
-                        positive(
-                            value.ok_or_else(|| BackendError::new("sql: no rows in result set"))?,
-                        )
-                    } else {
-                        Ok(value
-                            .flatten()
-                            .is_some_and(|hash| self.hasher.compare(password, &hash)))
-                    }
-                });
+            let result = match self.db.query(&self.user_query, username, None).await {
+                Ok(cells) if self.jwt => cells
+                    .scalar()
+                    .ok_or_else(|| BackendError::new("sql: no rows in result set"))
+                    .and_then(positive),
+                Ok(cells) => match cells.scalar().flatten() {
+                    Some(hash) => hashing::verify(&self.hasher, password, hash.into_bytes()).await,
+                    None => Ok(false),
+                },
+                Err(err) => Err(err),
+            };
             self.report(
                 if self.jwt {
                     "local JWT get user"

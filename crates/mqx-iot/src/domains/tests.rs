@@ -53,6 +53,29 @@ fn apply(store: &mut crate::Store, r: &Request, code: u16) -> Value {
 }
 
 #[test]
+fn reaching_domain_capacity_does_not_insert_a_row() {
+    let mut store = Store::default();
+    for i in 0..MAX_DOMAINS {
+        let name = format!("domain-{i}");
+        let create = call(
+            "POST",
+            Some(&name),
+            Some(fixture(&format!("ws.{name}.example"))),
+        );
+        assert_eq!(store.apply(&create).status, 200);
+    }
+    let create = call("POST", Some("extra"), Some(fixture("ws.extra.example")));
+    let rejected = store.apply(&create);
+    assert_eq!(rejected.status, 410);
+    assert_eq!(
+        rejected.headers["x-amzn-errortype"],
+        "LimitExceededException"
+    );
+    assert_eq!(store.domains.len(), MAX_DOMAINS);
+    assert!(store.binding("extra").is_none());
+}
+
+#[test]
 fn sdk_lifecycle_tags_and_binding_survive_serialization() {
     let mut store = crate::Store::default();
     let request = call("POST", Some("alpha"), Some(fixture("Wss.Alpha.Example")));

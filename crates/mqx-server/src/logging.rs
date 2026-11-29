@@ -207,10 +207,7 @@ impl Sinks {
                 LogDestination::Topic => sinks.topics = true,
                 #[cfg(unix)]
                 LogDestination::Syslog => {
-                    sinks.syslog = Some(Syslog {
-                        facility: config.facility,
-                        socket: None,
-                    })
+                    sinks.syslog = Some(Syslog::new(config.facility));
                 }
                 // Mosquitto src/conf.c parses dlt even without WITH_DLT; this
                 // build has no DLT runtime, as in src/logging.c without WITH_DLT.
@@ -436,13 +433,25 @@ impl<const N: usize> fmt::Write for Line<N> {
 }
 
 #[cfg(unix)]
+const SYSLOG_RETRY: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
 struct Syslog {
     facility: u8,
     socket: Option<UnixDatagram>,
+    retry_at: Option<Instant>,
 }
 
 #[cfg(unix)]
 impl Syslog {
+    fn new(facility: u8) -> Self {
+        Self {
+            facility,
+            socket: None,
+            retry_at: None,
+        }
+    }
+
     fn write(&mut self, kind: LogType, line: &[u8]) {
         let packet = syslog_packet(self.facility, kind, Local::now(), std::process::id(), line);
         self.write_packet(Path::new("/dev/log"), packet.bytes());
@@ -460,11 +469,28 @@ impl Syslog {
                 Err(_) => self.socket = None,
             }
         }
-        self.socket = UnixDatagram::unbound()
-            .ok()
-            .filter(|socket| socket.set_nonblocking(true).is_ok() && socket.connect(path).is_ok());
-        if let Some(socket) = &self.socket {
-            let _ = socket.send(packet);
+        let now = Instant::now();
+        if self.retry_at.is_some_and(|retry| now < retry) {
+            return;
+        }
+        let connect = || {
+            let socket = UnixDatagram::unbound()?;
+            socket.set_nonblocking(true)?;
+            socket.connect(path)?;
+            match socket.send(packet) {
+                Ok(_) => Ok(socket),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(socket),
+                Err(error) => Err(error),
+            }
+        };
+        match connect() {
+            Ok(socket) => {
+                self.socket = Some(socket);
+                self.retry_at = None;
+            }
+            // An unavailable daemon must not cause socket creation and a
+            // failed connect for every event while holding the sink lock.
+            Err(_) => self.retry_at = Some(now + SYSLOG_RETRY),
         }
     }
 }
@@ -697,9 +723,8 @@ fn open_log_file(path: &Path, create_only: bool) -> io::Result<(File, u64)> {
         // and creates the file with 0600 (independent of UMASK_SET).
         let allow = !create_only && std::env::var_os("MOSQUITTO_UNSAFE_ALLOW_SYMLINKS").is_some();
         options.mode(0o600);
-        if !allow {
-            options.custom_flags(nix::libc::O_NOFOLLOW);
-        }
+        let flags = if allow { 0 } else { nix::libc::O_NOFOLLOW };
+        options.custom_flags(flags | nix::libc::O_NONBLOCK);
         allow
     };
     #[cfg(not(unix))]
@@ -1003,6 +1028,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn log_reopen_rejects_named_pipes_without_a_reader() {
+        use nix::{sys::stat::Mode, unistd::mkfifo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.log");
+        mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        assert!(open_log_file(&path, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn file_rotation_retries_after_the_active_path_is_restored() {
         let dir = tempfile::tempdir().unwrap();
         let active = dir.path().join("broker.log");
@@ -1042,10 +1078,7 @@ mod tests {
             .with_ymd_and_hms(2026, 1, 2, 3, 4, 5)
             .single()
             .unwrap();
-        let mut sink = Syslog {
-            facility: log.facility,
-            socket: None,
-        };
+        let mut sink = Syslog::new(log.facility);
         for (kind, pri) in [
             (LogType::Error, 187),
             (LogType::Warning, 188),
@@ -1074,10 +1107,7 @@ mod tests {
         let path = dir.path().join("log.sock");
         let receiver = UnixDatagram::bind(&path).unwrap();
         receiver.set_nonblocking(true).unwrap();
-        let mut sink = Syslog {
-            facility: 3,
-            socket: None,
-        };
+        let mut sink = Syslog::new(3);
         sink.write_packet(&path, b"initial");
         let socket = sink.socket.as_ref().unwrap();
         assert!(
@@ -1101,5 +1131,31 @@ mod tests {
         sink.write_packet(&path, b"resumed");
         let length = receiver.recv(&mut bytes).unwrap();
         assert_eq!(&bytes[..length], b"resumed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syslog_reconnect_waits_until_retry_after_a_missing_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sock");
+        let mut sink = Syslog::new(3);
+        sink.write_packet(&path, b"unavailable");
+        assert!(sink.retry_at.is_some());
+
+        let receiver = UnixDatagram::bind(&path).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        sink.retry_at = Some(Instant::now() + Duration::from_secs(3600));
+        sink.write_packet(&path, b"discarded");
+        let mut bytes = [0; 32];
+        assert_eq!(
+            receiver.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        sink.retry_at = Some(Instant::now());
+        sink.write_packet(&path, b"resumed");
+        let length = receiver.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..length], b"resumed");
+        assert!(sink.retry_at.is_none());
     }
 }

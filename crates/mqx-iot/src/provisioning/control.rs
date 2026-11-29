@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ops::Bound::{Excluded, Unbounded},
 };
@@ -190,11 +191,11 @@ impl Service {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredTemplate")]
 pub(super) struct Template {
     description: Option<String>,
     pub(super) enabled: bool,
     pub(super) role: String,
-    #[serde(default)]
     pub(super) kind: Kind,
     default_version: i32,
     next_version: i32,
@@ -202,6 +203,48 @@ pub(super) struct Template {
     modified: u64,
     tags: BTreeMap<String, String>,
     versions: BTreeMap<i32, Version>,
+    #[serde(skip)]
+    document: Document,
+}
+
+#[derive(Deserialize)]
+struct StoredTemplate {
+    description: Option<String>,
+    enabled: bool,
+    role: String,
+    kind: Kind,
+    default_version: i32,
+    next_version: i32,
+    created: u64,
+    modified: u64,
+    tags: BTreeMap<String, String>,
+    versions: BTreeMap<i32, Version>,
+}
+
+impl TryFrom<StoredTemplate> for Template {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredTemplate) -> std::result::Result<Self, Self::Error> {
+        let version = stored
+            .versions
+            .get(&stored.default_version)
+            .ok_or("Provisioning default template version is missing")?;
+        let document = Document::parse(&version.body, Some(stored.kind))
+            .map_err(|_| "Invalid stored provisioning template")?;
+        Ok(Self {
+            description: stored.description,
+            enabled: stored.enabled,
+            role: stored.role,
+            kind: stored.kind,
+            default_version: stored.default_version,
+            next_version: stored.next_version,
+            created: stored.created,
+            modified: stored.modified,
+            tags: stored.tags,
+            versions: stored.versions,
+            document,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,8 +254,8 @@ struct Version {
 }
 
 impl Template {
-    pub(super) fn current(&self) -> Result<Document> {
-        Document::parse(&self.versions[&self.default_version].body, Some(self.kind))
+    pub(super) fn current(&self) -> &Document {
+        &self.document
     }
 
     fn summary(&self, r: &Request, name: &str) -> Value {
@@ -370,7 +413,8 @@ impl crate::Store {
                     .roles
                     .get(&c.provisioning_role_arn)
                     .ok_or_else(denied)?;
-                Document::parse(&c.template_body, Some(c.kind))?.authorize(role)?;
+                let document = Document::parse(&c.template_body, Some(c.kind))?;
+                document.authorize(role)?;
                 if s.templates.contains_key(&c.template_name) {
                     return Err(conflict("Template already exists"));
                 }
@@ -403,6 +447,7 @@ impl crate::Store {
                                 body: c.template_body,
                             },
                         )]),
+                        document,
                     },
                 );
                 return Ok(Response::json(
@@ -442,7 +487,7 @@ impl crate::Store {
                 if t.kind != Kind::FleetProvisioning || !t.enabled {
                     return Err(denied());
                 }
-                t.current()?
+                t.current()
                     .authorize(roles.roles.get(&t.role).ok_or_else(denied)?)?;
                 if s.claims.len() >= MAX_PENDING {
                     return Err(limited("Temporary claim capacity reached"));
@@ -455,7 +500,7 @@ impl crate::Store {
                     return Err(conflict("Provisioning claim certificate already exists"));
                 }
                 let cert_arn = arn(&r.region, &r.account, "cert", &id);
-                s.claims.insert(
+                s.insert_claim(
                     id.clone(),
                     Claim {
                         arn: cert_arn,
@@ -463,7 +508,6 @@ impl crate::Store {
                         expires,
                     },
                 );
-                s.expiry.insert((expires, super::Expiry::Claim(id.clone())));
                 Ok(Response::json(
                     200,
                     json!({"certificateId": id, "certificatePem": issued.pem(), "expiration": expires}),
@@ -488,8 +532,13 @@ impl crate::Store {
                 let role_arn = u.provisioning_role_arn.as_deref().unwrap_or(&t.role);
                 let role = roles.roles.get(role_arn).ok_or_else(denied)?;
                 let version = u.default_version_id.unwrap_or(t.default_version);
-                let body = &t.versions.get(&version).ok_or_else(missing)?.body;
-                Document::parse(body, Some(t.kind))?.authorize(role)?;
+                let document = if version == t.default_version {
+                    None
+                } else {
+                    let body = &t.versions.get(&version).ok_or_else(missing)?.body;
+                    Some(Document::parse(body, Some(t.kind))?)
+                };
+                document.as_ref().unwrap_or(&t.document).authorize(role)?;
                 if let Some(d) = u.description {
                     t.description = Some(d);
                 }
@@ -500,6 +549,9 @@ impl crate::Store {
                     t.enabled = enabled;
                 }
                 t.default_version = version;
+                if let Some(document) = document {
+                    t.document = document;
+                }
                 t.modified = r.now.max(t.modified);
                 Ok(Response::empty(200))
             }
@@ -508,14 +560,7 @@ impl crate::Store {
                 no_body(&r)?;
                 s.templates.remove(name);
                 // A replacement template with the same name must not inherit claims.
-                s.claims.retain(|id, claim| {
-                    if claim.template != name {
-                        return true;
-                    }
-                    s.expiry
-                        .remove(&(claim.expires, super::Expiry::Claim(id.clone())));
-                    false
-                });
+                s.remove_template_claims(name);
                 Ok(Response::empty(200))
             }
             "CreateProvisioningTemplateVersion" => {
@@ -526,8 +571,8 @@ impl crate::Store {
                     _ => return Err(invalid("Invalid setAsDefault")),
                 };
                 let v: Body = body(&r)?;
-                Document::parse(&v.template_body, Some(t.kind))?
-                    .authorize(roles.roles.get(&t.role).ok_or_else(denied)?)?;
+                let document = Document::parse(&v.template_body, Some(t.kind))?;
+                document.authorize(roles.roles.get(&t.role).ok_or_else(denied)?)?;
                 if t.versions.len() >= MAX_VERSIONS {
                     return Err(limited("A provisioning template can have five versions"));
                 }
@@ -544,6 +589,7 @@ impl crate::Store {
                 );
                 if default {
                     t.default_version = id;
+                    t.document = document;
                 }
                 t.modified = r.now.max(t.modified);
                 Ok(Response::json(
@@ -601,16 +647,19 @@ impl super::Store {
     pub(super) fn jitp_document<'a>(
         &'a self,
         config: &'a RegistrationConfig,
-    ) -> Result<(&'a str, Document)> {
+    ) -> Result<(&'a str, Cow<'a, Document>)> {
         match config {
             RegistrationConfig::Named { template_name } => {
                 let template = self.jitp_template(template_name)?;
-                Ok((&template.role, template.current()?))
+                Ok((&template.role, Cow::Borrowed(template.current())))
             }
             RegistrationConfig::Inline {
                 role_arn,
                 template_body,
-            } => Ok((role_arn, Document::parse(template_body, Some(Kind::Jitp))?)),
+            } => Ok((
+                role_arn,
+                Cow::Owned(Document::parse(template_body, Some(Kind::Jitp))?),
+            )),
         }
     }
 

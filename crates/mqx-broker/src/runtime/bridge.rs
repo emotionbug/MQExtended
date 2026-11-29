@@ -9,7 +9,6 @@ use mqx_codec::{
     LastWill, PacketId, Publish, QoS,
     v5::{Property, Publish as Publish5, ReasonCode as R},
 };
-use tokio::time;
 
 use super::{
     Broker, BrokerError, ClaimResult, Live, Log, Operation, Publication, Reply, SecurityHandle,
@@ -145,7 +144,15 @@ impl Broker {
     }
 
     pub fn bridge_receive_maximum(&self) -> u16 {
-        u16::try_from(self.0.config.startup().max_inflight_messages).unwrap_or(u16::MAX)
+        // Mosquitto copies an unlimited `max_inflight_messages 0` into the
+        // bridge's MQTT 5 CONNECT (lib/send_connect.c: send__connect), which
+        // every MQTT 5 broker refuses as a protocol error. Send the maximum.
+        let maximum = self.0.config.startup().max_inflight_messages;
+        if maximum == 0 {
+            u16::MAX
+        } else {
+            u16::try_from(maximum).unwrap_or(u16::MAX)
+        }
     }
 }
 
@@ -181,10 +188,16 @@ impl BridgeSession {
                 }
             } => {},
             _ = async {
-                while !self.live.taken.load(Ordering::Acquire) {
-                    time::sleep(Duration::from_millis(100)).await;
+                loop {
+                    // Live::close broadcasts to drain waiters; unlike ready,
+                    // this does not consume an outbound or lazy-start wake.
+                    let closed = self.live.drained.notified();
+                    if self.live.taken.load(Ordering::Acquire) {
+                        return;
+                    }
+                    closed.await;
                 }
-            }, if self.membership.is_some() => {},
+            } => {},
             _ = shutdown.wait_for(|closed| *closed) => {},
         };
     }
@@ -505,6 +518,48 @@ fn subscriptions(filters: Vec<(String, QoS)>, replay: bool) -> Vec<SubscriptionR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_receive_maximum_is_nonzero_when_local_inflight_is_unlimited() {
+        for (limit, expected) in [(0, u16::MAX), (16, 16), (usize::MAX, u16::MAX)] {
+            let broker = Broker::new(crate::BrokerConfig {
+                max_inflight_messages: limit,
+                ..crate::BrokerConfig::default()
+            });
+            assert_eq!(broker.bridge_receive_maximum(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_lost_is_notified_on_live_session_close() {
+        let broker = Broker::new(crate::BrokerConfig::default());
+        let bridge = broker
+            .claim_bridge(
+                BridgeIdentity {
+                    name: "bridge",
+                    client_id: "local-bridge",
+                    remote_client_id: "remote-bridge",
+                    reuse_local_client_id: false,
+                    reuse_remote_client_id: false,
+                    username: None,
+                    local_clean: false,
+                    lazy: true,
+                    mqtt5: false,
+                    max_qos: QoS::AtLeastOnce,
+                },
+                &SecurityHandle::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut lost = std::pin::pin!(bridge.lost());
+        assert!(futures_util::poll!(&mut lost).is_pending());
+        bridge.live.bridge_queued(1);
+        assert!(futures_util::poll!(&mut lost).is_pending());
+        assert!(futures_util::poll!(std::pin::pin!(bridge.wait_for_lazy_restart(1))).is_ready());
+        bridge.live.close();
+        assert!(futures_util::poll!(&mut lost).is_ready());
+    }
 
     #[tokio::test]
     async fn bridge_control_packet_ids_exhaust_and_recover_without_reuse_in_flight() {

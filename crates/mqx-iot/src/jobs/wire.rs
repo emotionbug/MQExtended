@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::Bound;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::digest::{Context, SHA256};
@@ -319,15 +320,22 @@ impl Page {
         URL_SAFE_NO_PAD.encode(&raw[..len])
     }
 
+    pub(super) fn bounds(&self) -> (Bound<&str>, Bound<&str>) {
+        (
+            self.after
+                .as_deref()
+                .map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        )
+    }
+
     // Keyset pages remain deterministic as rows are inserted/deleted. A cursor never grants access.
     pub(super) fn render<'a, T>(
         &self,
         key: &str,
-        rows: impl Iterator<Item = (&'a str, T)>,
+        mut rows: impl Iterator<Item = (&'a str, T)>,
         mut render: impl FnMut(&str, T) -> Value,
     ) -> Value {
-        let mut rows =
-            rows.filter(|(key, _)| self.after.as_deref().is_none_or(|after| *key > after));
         let mut last = None;
         let items: Vec<_> = rows
             .by_ref()

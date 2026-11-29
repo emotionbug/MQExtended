@@ -3,7 +3,7 @@
 //! Parsing mirrors `plugins/acl-file/acl_parse.c` and checking mirrors
 //! `plugins/acl-file/acl_check.c` from Mosquitto 2.1.4.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use mqx_topic::{matches, matches_with_pattern, validate_topic_filter};
@@ -33,7 +33,123 @@ pub enum Access {
 #[derive(Debug, Clone)]
 struct Entry {
     topic: String,
+    rule: Rule,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rule {
     access: u8,
+    line: usize,
+}
+
+impl Rule {
+    // acl_parse.c: acl__add_to_user prepends denies and appends grants,
+    // even across repeated sections. Preserve that precedence in the index.
+    fn order(self) -> (bool, usize) {
+        if self.access == ACL_DENY {
+            (false, usize::MAX - self.line)
+        } else {
+            (true, self.line)
+        }
+    }
+
+    fn allows(self) -> bool {
+        self.access != ACL_DENY
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExactRules {
+    // File precedence uses one-based line numbers; 0 means no rule.
+    deny: usize,
+    read: usize,
+    write: usize,
+}
+
+impl ExactRules {
+    fn add(&mut self, rule: Rule) {
+        if rule.access == ACL_DENY {
+            self.deny = rule.line; // Latest deny was prepended.
+        } else {
+            if rule.access & ACL_READ != 0 && self.read == 0 {
+                self.read = rule.line;
+            }
+            if rule.access & ACL_WRITE != 0 && self.write == 0 {
+                self.write = rule.line;
+            }
+        }
+    }
+
+    fn first(&self, wanted: u8) -> Option<Rule> {
+        if self.deny != 0 {
+            return Some(Rule {
+                access: ACL_DENY,
+                line: self.deny,
+            });
+        }
+        let line = if wanted == ACL_READ {
+            self.read
+        } else {
+            self.write
+        };
+        (line != 0).then_some(Rule {
+            access: wanted,
+            line,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct TopicRules {
+    exact: HashMap<String, ExactRules>,
+    wildcards: VecDeque<Entry>,
+}
+
+impl TopicRules {
+    fn add(&mut self, topic: &str, access: u8, line: usize) {
+        let rule = Rule { access, line };
+        if topic.contains(['+', '#']) {
+            let entry = Entry {
+                topic: topic.to_owned(),
+                rule,
+            };
+            if rule.allows() {
+                self.wildcards.push_back(entry);
+            } else {
+                self.wildcards.push_front(entry);
+            }
+        } else if let Some(rules) = self.exact.get_mut(topic) {
+            rules.add(rule);
+        } else {
+            let mut rules = ExactRules::default();
+            rules.add(rule);
+            self.exact.insert(topic.to_owned(), rules);
+        }
+    }
+
+    fn check(&self, topic: &str, wanted: u8) -> Option<bool> {
+        let exact = if self.exact.is_empty() {
+            None
+        } else {
+            let topic = topic.split_once('\0').map_or(topic, |(prefix, _)| prefix);
+            self.exact.get(topic).and_then(|rules| rules.first(wanted))
+        };
+        for entry in &self.wildcards {
+            if let Some(rule) = exact
+                && rule.order() < entry.rule.order()
+            {
+                return Some(rule.allows());
+            }
+            if entry.rule.allows() && entry.rule.access & wanted == 0 {
+                continue;
+            }
+            // acl_check.c ignores the matcher's return code.
+            if matches(&entry.topic, topic).unwrap_or(false) {
+                return Some(entry.rule.allows());
+            }
+        }
+        exact.map(Rule::allows)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,10 +193,10 @@ pub enum AclFileError {
 pub struct AclFile {
     /// Topic lines before the first `user` line; they apply to clients
     /// without a username only.
-    anonymous: Vec<Entry>,
+    anonymous: TopicRules,
     /// Keyed by raw bytes: Mosquitto does not require the file to be UTF-8.
-    users: HashMap<Vec<u8>, Vec<Entry>>,
-    patterns: Vec<PatternEntry>,
+    users: HashMap<Vec<u8>, TopicRules>,
+    patterns: VecDeque<PatternEntry>,
     warnings: Vec<AclWarning>,
 }
 
@@ -98,7 +214,7 @@ impl AclFile {
     pub fn parse(text: &[u8]) -> Result<Self, AclFileError> {
         let mut acl = Self::default();
         // `None` until the first `user` line: entries go to `anonymous`.
-        let mut user: Option<Vec<u8>> = None;
+        let mut user: Option<&[u8]> = None;
 
         // `while(mosquitto_fgets(..))`: a NULL ends the file, even before EOF.
         for (index, raw) in Fgets::new(text).map_while(|line| line).enumerate() {
@@ -125,33 +241,37 @@ impl AclFile {
                         }
                         None => (ACL_READ | ACL_WRITE, access_word),
                     };
-                    // The C check runs on raw bytes and only looks at the ASCII
-                    // `+`, `#` and `/`. Replacing every non-ASCII byte with one
-                    // ASCII byte keeps those positions and the byte length;
-                    // a lossy UTF-8 view would triple invalid bytes.
-                    let ascii: String = topic
-                        .iter()
-                        .map(|&b| if b.is_ascii() { char::from(b) } else { '?' })
-                        .collect();
-                    validate_topic_filter(&ascii)
-                        .map_err(|_| AclFileError::InvalidTopic { line: line_no })?;
-                    // A non-UTF-8 topic can never match a validated UTF-8 MQTT
-                    // topic, so dropping it is observably identical.
-                    let Ok(topic) = std::str::from_utf8(topic) else {
-                        continue;
+                    let topic = match std::str::from_utf8(topic) {
+                        Ok(topic) => {
+                            validate_topic_filter(topic)
+                                .map_err(|_| AclFileError::InvalidTopic { line: line_no })?;
+                            topic
+                        }
+                        Err(_) => {
+                            // The C check only looks at the ASCII `+`, `#` and `/`.
+                            // One ASCII byte per input byte preserves the length.
+                            let ascii: String = topic
+                                .iter()
+                                .map(|&b| if b.is_ascii() { char::from(b) } else { '?' })
+                                .collect();
+                            validate_topic_filter(&ascii)
+                                .map_err(|_| AclFileError::InvalidTopic { line: line_no })?;
+                            // This topic cannot match valid UTF-8.
+                            continue;
+                        }
                     };
                     if keyword == b"topic" {
-                        let entries = match &user {
-                            Some(name) => acl.users.entry(name.clone()).or_default(),
-                            None => &mut acl.anonymous,
-                        };
-                        add_entry(
-                            entries,
-                            Entry {
-                                topic: topic.to_owned(),
-                                access,
-                            },
-                        );
+                        if let Some(name) = user {
+                            if let Some(entries) = acl.users.get_mut(name) {
+                                entries.add(topic, access, line_no);
+                            } else {
+                                let mut entries = TopicRules::default();
+                                entries.add(topic, access, line_no);
+                                acl.users.insert(name.to_vec(), entries);
+                            }
+                        } else {
+                            acl.anonymous.add(topic, access, line_no);
+                        }
                     } else {
                         let username_refs = count(topic, "%u");
                         if username_refs == 0 && count(topic, "%c") == 0 {
@@ -160,14 +280,17 @@ impl AclFile {
                                 topic: topic.to_owned(),
                             });
                         }
-                        add_entry(
-                            &mut acl.patterns,
-                            PatternEntry {
-                                topic: topic.to_owned(),
-                                access,
-                                username_refs,
-                            },
-                        );
+                        let entry = PatternEntry {
+                            topic: topic.to_owned(),
+                            access,
+                            username_refs,
+                        };
+                        // acl_parse.c: acl__add_pattern prepends denies.
+                        if access == ACL_DENY {
+                            acl.patterns.push_front(entry);
+                        } else {
+                            acl.patterns.push_back(entry);
+                        }
                     }
                 }
                 b"user" => {
@@ -175,7 +298,7 @@ impl AclFile {
                         .rest()
                         .map(trim_blanks)
                         .ok_or(AclFileError::MissingUsername { line: line_no })?;
-                    user = Some(name.to_vec());
+                    user = Some(name);
                 }
                 _ => return Err(AclFileError::InvalidLine { line: line_no }),
             }
@@ -210,23 +333,8 @@ impl AclFile {
             Some(name) => self.users.get(name.as_bytes()),
             None => Some(&self.anonymous),
         };
-        if user_entries.is_none() && self.patterns.is_empty() {
-            return false;
-        }
-
-        for entry in user_entries.into_iter().flatten() {
-            if topic.starts_with('$') && !entry.topic.starts_with('$') {
-                continue;
-            }
-            // acl_check.c ignores the matcher's return code.
-            if matches(&entry.topic, topic).unwrap_or(false) {
-                if entry.access == ACL_DENY {
-                    return false;
-                }
-                if entry.access & wanted != 0 {
-                    return true;
-                }
-            }
+        if let Some(allowed) = user_entries.and_then(|rules| rules.check(topic, wanted)) {
+            return allowed;
         }
 
         if !self.patterns.is_empty() {
@@ -266,31 +374,6 @@ fn parse_access(word: &[u8]) -> Option<u8> {
         b"readwrite" => Some(ACL_READ | ACL_WRITE),
         b"deny" => Some(ACL_DENY),
         _ => None,
-    }
-}
-
-trait HasAccess {
-    fn access(&self) -> u8;
-}
-
-impl HasAccess for Entry {
-    fn access(&self) -> u8 {
-        self.access
-    }
-}
-
-impl HasAccess for PatternEntry {
-    fn access(&self) -> u8 {
-        self.access
-    }
-}
-
-/// `deny` entries are prepended so they are checked first; others appended.
-fn add_entry<T: HasAccess>(entries: &mut Vec<T>, entry: T) {
-    if entry.access() == ACL_DENY {
-        entries.insert(0, entry);
-    } else {
-        entries.push(entry);
     }
 }
 
@@ -338,6 +421,97 @@ mod tests {
         assert!(a.check("c", Some("bob"), "a/open", Read));
         assert!(!a.check("c", Some("bob"), "a/secret", Read));
         assert!(!a.check("c", Some("bob"), "a/secret", Write));
+    }
+
+    #[test]
+    fn acl_file_keeps_prepend_and_append_order_across_user_sections() {
+        let a = acl(concat!(
+            "topic anon\n",
+            "topic deny anon/first\n",
+            "topic deny anon/second\n",
+            "user   john doe \n",
+            "topic read one\n",
+            "topic deny first\n",
+            "pattern read p/%u/#\n",
+            "pattern deny p/%u/first\n",
+            "user other\n",
+            "topic other\n",
+            "user john doe\n",
+            "topic write one\n",
+            "topic deny second\n",
+            "pattern deny p/%u/second\n",
+            "pattern write p/%u/#\n",
+        ));
+        let rules = a.users.get(b"john doe".as_slice()).unwrap();
+        assert_eq!(rules.exact.len(), 3);
+        assert_eq!(rules.exact["one"].first(ACL_READ).unwrap().line, 5);
+        assert_eq!(rules.exact["one"].first(ACL_WRITE).unwrap().line, 12);
+        assert_eq!(
+            a.patterns
+                .iter()
+                .map(|entry| entry.topic.as_str())
+                .collect::<Vec<_>>(),
+            ["p/%u/second", "p/%u/first", "p/%u/#", "p/%u/#"]
+        );
+        assert!(a.check("c", Some("john doe"), "one", Write));
+        assert!(a.check("c", Some("john doe"), "p/john doe/other", Write));
+        assert!(!a.check("c", Some("john doe"), "p/john doe/first", Read));
+    }
+
+    #[test]
+    fn acl_literal_index_agrees_with_linear_mosquitto_order() {
+        let a = acl(concat!(
+            "topic read a/exact\n",
+            "topic deny a/blocked\n",
+            "topic write a/#\n",
+            "topic a/blocked\n",
+            "topic deny a/private/#\n",
+            "topic read a/private/info\n",
+            "topic write a/exact\n",
+            "topic read $SYS/ok\n",
+        ));
+        let linear = [
+            ("a/private/#", ACL_DENY),
+            ("a/blocked", ACL_DENY),
+            ("a/exact", ACL_READ),
+            ("a/#", ACL_WRITE),
+            ("a/blocked", ACL_READ | ACL_WRITE),
+            ("a/private/info", ACL_READ),
+            ("a/exact", ACL_WRITE),
+            ("$SYS/ok", ACL_READ),
+        ];
+        for topic in [
+            "a/exact",
+            "a/exact\0/other",
+            "a/blocked",
+            "a/private/info",
+            "a",
+            "/a",
+            "a/+",
+            "$SYS/ok",
+            "$SYS/no",
+            "",
+        ] {
+            for (access, wanted) in [(Read, ACL_READ), (Write, ACL_WRITE)] {
+                let expected = linear
+                    .iter()
+                    .find_map(|&(filter, grant)| {
+                        if (grant == ACL_DENY || grant & wanted != 0)
+                            && matches(filter, topic).unwrap_or(false)
+                        {
+                            Some(grant != ACL_DENY)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(false);
+                assert_eq!(
+                    a.check("c", None, topic, access),
+                    expected,
+                    "{topic:?} {access:?}"
+                );
+            }
+        }
     }
 
     #[test]

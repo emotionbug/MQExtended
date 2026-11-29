@@ -147,29 +147,30 @@ fn session<'a>(
     client: String,
     security: u64,
 ) -> &'a mut PersistentSession {
+    if let Some(&index) = sessions.get(client.as_str()) {
+        return &mut state.sessions[index];
+    }
     let client: Arc<str> = client.into();
-    let index = sessions.entry(client.clone()).or_insert_with(|| {
-        let index = state.sessions.len();
-        state.sessions.push(PersistentSession {
-            publisher: Publisher {
-                id: client,
-                username: None,
-                security,
-                dynamic_security: None,
-                external: None,
-                device_target: None,
-            },
-            last_mid: 0,
-            expiry_interval: None,
-            expires: None,
-            bridge: None,
-            subscriptions: Vec::new(),
-            outgoing: Vec::new(),
-            incoming: Vec::new(),
-        });
-        index
+    let index = state.sessions.len();
+    sessions.insert(client.clone(), index);
+    state.sessions.push(PersistentSession {
+        publisher: Publisher {
+            id: client,
+            username: None,
+            security,
+            dynamic_security: None,
+            external: None,
+            device_target: None,
+        },
+        last_mid: 0,
+        expiry_interval: None,
+        expires: None,
+        bridge: None,
+        subscriptions: Vec::new(),
+        outgoing: Vec::new(),
+        incoming: Vec::new(),
     });
-    &mut state.sessions[*index]
+    &mut state.sessions[index]
 }
 
 struct Record(Bytes);
@@ -597,6 +598,7 @@ mod tests {
             let mut state = read(&db[..], |_| 1).unwrap();
             assert_eq!(state.messages[0].payload, b"msg"[..]);
             assert_eq!(state.retained, [0]);
+            assert_eq!(state.sessions.len(), 1);
             let session = &state.sessions[0];
             assert_eq!(session.publisher.id.as_ref(), "c");
             assert_eq!(session.last_mid, 9);

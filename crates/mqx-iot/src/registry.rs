@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,13 +20,56 @@ mod types;
 mod tests;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredRegistry")]
 pub(super) struct Store {
     things: BTreeMap<String, things::Thing>,
     types: BTreeMap<String, types::ThingType>,
     groups: BTreeMap<String, groups::Group>,
     data_bytes: usize,
-    #[serde(default)]
     billing_groups: BTreeMap<String, billing::BillingGroup>,
+    #[serde(skip)]
+    things_by_type: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip)]
+    descendants: BTreeMap<String, groups::Descendants>,
+    #[serde(skip)]
+    things_by_attribute: things::AttributeIndex,
+}
+
+// Snapshot payload; derived indexes are reconstructed from these records.
+#[derive(Deserialize)]
+struct StoredRegistry {
+    things: BTreeMap<String, things::Thing>,
+    types: BTreeMap<String, types::ThingType>,
+    groups: BTreeMap<String, groups::Group>,
+    data_bytes: usize,
+    billing_groups: BTreeMap<String, billing::BillingGroup>,
+}
+
+impl From<StoredRegistry> for Store {
+    fn from(stored: StoredRegistry) -> Self {
+        let mut things_by_type = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut things_by_attribute = things::AttributeIndex::default();
+        for (name, thing) in &stored.things {
+            if let Some(ty) = &thing.type_name {
+                things_by_type
+                    .entry(ty.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+            things_by_attribute.add_thing(name, thing);
+        }
+        let descendants = groups::build_descendants(&stored.groups);
+        Self {
+            things: stored.things,
+            types: stored.types,
+            groups: stored.groups,
+            data_bytes: stored.data_bytes,
+            billing_groups: stored.billing_groups,
+            things_by_type,
+            descendants,
+            things_by_attribute,
+        }
+    }
 }
 
 pub(super) fn action(method: &str, path: &[String]) -> Option<&'static str> {
@@ -360,6 +403,7 @@ impl AttributePayload {
         current: &mut Attributes,
         max: usize,
         total: &mut usize,
+        mut change: impl FnMut(&str, Option<&str>, Option<&str>),
     ) -> Result<bool> {
         let Some((mut proposed, merge)) =
             payload.and_then(|p| p.attributes.map(|attrs| (attrs, p.merge.unwrap_or(false))))
@@ -400,6 +444,11 @@ impl AttributePayload {
             }
             *total = updated_data_bytes(*total, removed_bytes, added_bytes)?;
             for (key, value) in proposed {
+                let old = current.get(&key).map(String::as_str);
+                let new = (!value.is_empty()).then_some(value.as_str());
+                if old != new {
+                    change(&key, old, new);
+                }
                 if value.is_empty() {
                     current.remove(&key);
                 } else {
@@ -413,6 +462,17 @@ impl AttributePayload {
                 return Ok(false);
             }
             *total = updated_data_bytes(*total, field_bytes(current), field_bytes(&proposed))?;
+            for (key, old) in current.iter() {
+                let new = proposed.get(key).map(String::as_str);
+                if new != Some(old.as_str()) {
+                    change(key, Some(old), new);
+                }
+            }
+            for (key, new) in &proposed {
+                if !current.contains_key(key) {
+                    change(key, None, Some(new));
+                }
+            }
             *current = proposed;
         }
         Ok(true)

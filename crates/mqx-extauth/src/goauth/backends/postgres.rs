@@ -299,7 +299,9 @@ impl Connector for Connection {
         username: &str,
         access: Option<i32>,
     ) -> Result<Cells, BackendError> {
-        let mut live = self.live.lock().await;
+        let mut live = tokio::time::timeout(BACKEND_TIMEOUT, self.live.lock())
+            .await
+            .map_err(|err| BackendError::new(err.to_string()))?;
         // db.go: OpenDatabase sets the connection's maximum lifetime. Drop a
         // cancelled connection as well, so an outstanding query is never reused.
         let (born, mut client) = match live.take() {

@@ -6,6 +6,7 @@ mod tags;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{self, Excluded, Unbounded};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::digest::{Context as Digest, SHA256};
@@ -18,13 +19,81 @@ use document::{Arn, Context, Document, Effect};
 pub(super) use tags::{Tag, apply_tags, tag_arn, validate as validate_tags};
 
 const MAX_VERSIONS: usize = 5;
-const MAX_CERT_POLICIES: usize = 10;
+const MAX_TARGET_POLICIES: usize = 10;
+const MAX_POLICIES: usize = 4_096;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "StoredPolicies")]
 pub(super) struct Store {
     policies: BTreeMap<String, Policy>,
     attachments: BTreeMap<String, BTreeSet<String>>,
     generation: u64,
+    #[serde(skip)]
+    targets_by_policy: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip)]
+    group_targets: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(skip)]
+    creation_order: BTreeMap<String, BTreeMap<u64, String>>,
+}
+
+// Snapshot payload; derived indexes are reconstructed from these records.
+#[derive(Deserialize)]
+struct StoredPolicies {
+    policies: BTreeMap<String, Policy>,
+    attachments: BTreeMap<String, BTreeSet<String>>,
+    generation: u64,
+}
+
+impl From<StoredPolicies> for Store {
+    fn from(stored: StoredPolicies) -> Self {
+        let mut targets_by_policy = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut group_targets = BTreeMap::new();
+        let mut creation_order = BTreeMap::<String, BTreeMap<u64, String>>::new();
+        for (arn, policy) in &stored.policies {
+            creation_order
+                .entry(policy_prefix(arn).to_owned())
+                .or_default()
+                .insert(policy.generation, arn.clone());
+        }
+        for (target, policies) in &stored.attachments {
+            index_group_target(&mut group_targets, target);
+            for arn in policies {
+                targets_by_policy
+                    .entry(arn.clone())
+                    .or_default()
+                    .insert(target.clone());
+            }
+        }
+        Self {
+            policies: stored.policies,
+            attachments: stored.attachments,
+            generation: stored.generation,
+            targets_by_policy,
+            group_targets,
+            creation_order,
+        }
+    }
+}
+
+fn policy_prefix(arn: &str) -> &str {
+    arn.rfind('/').map_or(arn, |i| &arn[..=i])
+}
+
+fn group_target(arn: &str) -> Option<(&str, &str)> {
+    let resource = Arn::parse(arn)?.name;
+    Some((
+        arn.strip_suffix(resource)?,
+        resource.strip_prefix("thinggroup/")?,
+    ))
+}
+
+fn index_group_target(index: &mut BTreeMap<String, BTreeMap<String, String>>, target: &str) {
+    if let Some((scope, name)) = group_target(target) {
+        index
+            .entry(scope.to_owned())
+            .or_default()
+            .insert(name.to_owned(), target.to_owned());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +267,7 @@ impl Store {
             resource,
             Context::get_connection(include_socket_information),
             false,
+            None,
         ) == Some(Effect::Allow)
     }
 
@@ -221,6 +291,7 @@ impl Store {
             resource,
             context,
             action.eq_ignore_ascii_case("iot:AssumeRoleWithCertificate"),
+            None,
         ) == Some(Effect::Allow)
     }
 
@@ -237,6 +308,7 @@ impl Store {
             resource,
             Context::certificate_api(thing),
             true,
+            None,
         ) == Some(Effect::Deny)
     }
 
@@ -247,6 +319,7 @@ impl Store {
         resource: &str,
         context: Context<'_>,
         conservative_denies: bool,
+        target_scope: Option<Arn<'_>>,
     ) -> Option<Effect> {
         let Some((service, name)) = action.split_once(':') else {
             return Some(Effect::Deny);
@@ -267,7 +340,9 @@ impl Store {
                 continue;
             };
             if resource_arn.is_some_and(|resource| {
-                Arn::parse(target).is_none_or(|target| !target.same_scope(&resource))
+                target_scope
+                    .or_else(|| Arn::parse(target))
+                    .is_none_or(|target| !target.same_scope(&resource))
             }) {
                 return Some(Effect::Deny);
             }
@@ -316,14 +391,56 @@ impl Store {
     }
 
     pub(super) fn attach_provisioned(&mut self, target: String, approved: Vec<String>) {
-        if !approved.is_empty() {
-            self.attachments
-                .insert(target, approved.into_iter().collect());
+        if approved.is_empty() {
+            return;
+        }
+        self.remove_target(&target);
+        for arn in approved {
+            self.attach_one(&target, arn);
         }
     }
 
     pub(super) fn remove_target(&mut self, target: &str) {
-        self.attachments.remove(target);
+        if let Some(policies) = self.attachments.remove(target) {
+            for arn in policies {
+                self.unindex_attachment(target, &arn);
+            }
+            self.unindex_group_target(target);
+        }
+    }
+
+    fn attach_one(&mut self, target: &str, arn: String) {
+        if !self.attachments.contains_key(target) {
+            index_group_target(&mut self.group_targets, target);
+        }
+        let attached = self.attachments.entry(target.to_owned()).or_default();
+        if !attached.contains(&arn) {
+            self.targets_by_policy
+                .entry(arn.clone())
+                .or_default()
+                .insert(target.to_owned());
+            attached.insert(arn);
+        }
+    }
+
+    fn unindex_attachment(&mut self, target: &str, arn: &str) {
+        if let Some(targets) = self.targets_by_policy.get_mut(arn) {
+            targets.remove(target);
+            if targets.is_empty() {
+                self.targets_by_policy.remove(arn);
+            }
+        }
+    }
+
+    fn unindex_group_target(&mut self, target: &str) {
+        if let Some((scope, group)) = group_target(target)
+            && let Some(groups) = self.group_targets.get_mut(scope)
+        {
+            groups.remove(group);
+            if groups.is_empty() {
+                self.group_targets.remove(scope);
+            }
+        }
     }
 
     fn create(&mut self, r: &Request, name: &str, arn: String) -> Result<Response, Response> {
@@ -340,6 +457,9 @@ impl Store {
             );
             return Err(error);
         }
+        if self.policies.len() >= MAX_POLICIES {
+            return Err(exhausted("The policy quota is exhausted"));
+        }
         let body: CreatePolicy = decode(r)?;
         let tags = tags::validate(body.tags)?;
         let version = Version::new(body.policy_document, r.now)?;
@@ -354,6 +474,10 @@ impl Store {
             }),
         );
         self.generation = generation;
+        self.creation_order
+            .entry(policy_prefix(&arn).to_owned())
+            .or_default()
+            .insert(generation, arn.clone());
         self.policies.insert(
             arn,
             Policy {
@@ -387,10 +511,17 @@ impl Store {
 
     fn delete(&mut self, arn: &str) -> Result<Response, Response> {
         let policy = self.policies.get(arn).ok_or_else(policy_missing)?;
-        if policy.versions.len() != 1 || self.attachments.values().any(|p| p.contains(arn)) {
+        if policy.versions.len() != 1 || self.targets_by_policy.contains_key(arn) {
             return Err(conflict(
                 "Detach the policy and delete non-default versions before deleting it",
             ));
+        }
+        let scope = policy_prefix(arn);
+        if let Some(ordered) = self.creation_order.get_mut(scope) {
+            ordered.remove(&policy.generation);
+            if ordered.is_empty() {
+                self.creation_order.remove(scope);
+            }
         }
         self.policies.remove(arn);
         Ok(Response::empty(200))
@@ -486,18 +617,23 @@ impl Store {
                 return Err(policy_missing());
             }
             let certificate = Arn::parse(&target).is_some_and(|arn| is_certificate(arn.name));
-            let policies = self.attachments.entry(target).or_default();
-            if certificate && policies.len() >= MAX_CERT_POLICIES && !policies.contains(&arn) {
-                return Err(exhausted(
-                    "A certificate can have at most ten policies attached",
-                ));
+            if self.attachments.get(&target).is_some_and(|policies| {
+                policies.len() >= MAX_TARGET_POLICIES && !policies.contains(&arn)
+            }) {
+                return Err(exhausted(if certificate {
+                    "A certificate can have at most ten policies attached"
+                } else {
+                    "A thing group can have at most ten policies attached"
+                }));
             }
-            policies.insert(arn);
-        } else if let Some(policies) = self.attachments.get_mut(&target) {
-            policies.remove(&arn);
+            self.attach_one(&target, arn);
+        } else if let Some(policies) = self.attachments.get_mut(&target)
+            && policies.remove(&arn)
+        {
             if policies.is_empty() {
                 self.remove_target(&target);
             }
+            self.unindex_attachment(&target, &arn);
         }
         Ok(Response::empty(200))
     }
@@ -506,20 +642,34 @@ impl Store {
         let ascending = query_bool(r, "isAscendingOrder")?;
         let page = Page::parse(r, "marker", ascending)?;
         let prefix = format!("arn:aws:iot:{}:{}:policy/", r.region, r.account);
-        let mut policies: Vec<_> = self
-            .policies
-            .range(prefix.clone()..)
-            .take_while(|(arn, _)| arn.starts_with(&prefix))
-            .collect();
-        policies.sort_unstable_by_key(|(_, policy)| policy.generation);
-        if !ascending {
-            policies.reverse();
-        }
-        Ok(page.response(
-            "policies",
-            "nextMarker",
-            policies.into_iter().map(|(arn, _)| descriptor(arn)),
-        ))
+        let cursor = page
+            .after
+            .as_deref()
+            .map(|key| {
+                key.try_into()
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| invalid("Invalid pagination token"))
+            })
+            .transpose()?;
+        let cursor = cursor.map_or(Unbounded, Excluded);
+        let rows = self
+            .creation_order
+            .get(&prefix)
+            .into_iter()
+            .flat_map(|ordered| {
+                ordered.range(if ascending {
+                    (cursor, Unbounded)
+                } else {
+                    (Unbounded, cursor)
+                })
+            });
+        let render =
+            |(generation, arn): (&u64, &String)| (generation.to_be_bytes(), descriptor(arn));
+        Ok(if ascending {
+            page.response("policies", "nextMarker", rows.map(render))
+        } else {
+            page.response("policies", "nextMarker", rows.rev().map(render))
+        })
     }
 
     pub(super) fn list_attached(&self, r: &Request, ancestors: Option<&[&str]>) -> Response {
@@ -537,16 +687,37 @@ impl Store {
             &[]
         };
         let page = Page::parse(r, "marker", recursive)?;
-        let mut policies = BTreeSet::new();
-        for target in std::iter::once(target.as_str()).chain(ancestors.iter().copied()) {
-            if let Some(arns) = self.attachments.get(target) {
-                policies.extend(arns.iter());
-            }
+        let start = page.start()?;
+        let sources = std::iter::once(target.as_str())
+            .chain(ancestors.iter().copied())
+            .filter_map(|target| self.attachments.get(target))
+            .map(|arns| arns.range::<str, _>((start, Unbounded)));
+        if ancestors.is_empty() {
+            return Ok(page.response(
+                "policies",
+                "nextMarker",
+                sources.flatten().map(|arn| (arn.as_str(), descriptor(arn))),
+            ));
         }
+        // A hierarchy has at most seven groups. Merge cursor-positioned ranges
+        // lazily and emit each policy only once even when several groups attach it.
+        let mut sources: Vec<_> = sources.map(Iterator::peekable).collect();
+        let merged = std::iter::from_fn(|| {
+            let next = sources
+                .iter_mut()
+                .filter_map(|rows| rows.peek().copied())
+                .min()?;
+            for rows in &mut sources {
+                if rows.peek().copied() == Some(next) {
+                    rows.next();
+                }
+            }
+            Some(next)
+        });
         Ok(page.response(
             "policies",
             "nextMarker",
-            policies.into_iter().map(|arn| descriptor(arn)),
+            merged.map(|arn| (arn.as_str(), descriptor(arn))),
         ))
     }
 
@@ -555,10 +726,13 @@ impl Store {
             return Err(policy_missing());
         }
         let page = Page::parse(r, "marker", false)?;
+        let start = page.start()?;
         let targets = self
-            .attachments
-            .iter()
-            .filter_map(|(target, policies)| policies.contains(arn).then_some(target));
+            .targets_by_policy
+            .get(arn)
+            .into_iter()
+            .flat_map(|rows| rows.range::<str, _>((start, Unbounded)))
+            .map(|target| (target.as_str(), target));
         Ok(page.response("targets", "nextMarker", targets))
     }
 }
@@ -634,11 +808,13 @@ fn exhausted(message: &str) -> Response {
 
 struct Page {
     scope: [u8; 8],
-    start: usize,
+    after: Option<Vec<u8>>,
     size: usize,
 }
 
 impl Page {
+    const MAX_KEY_BYTES: usize = 1024;
+
     fn parse(r: &Request, token_name: &str, flag: bool) -> Result<Self, Response> {
         let size = match r.query.get("pageSize") {
             None => 250,
@@ -649,6 +825,7 @@ impl Page {
                 .ok_or_else(|| invalid("Page size must be between 1 and 250"))?,
         };
         let mut digest = Digest::new(&SHA256);
+        digest.update(b"mqx-iot-policy-page-v2\0");
         for value in [&r.action, &r.region, &r.account]
             .into_iter()
             .chain(r.path.iter())
@@ -663,37 +840,58 @@ impl Page {
         digest.update(&[u8::from(flag)]);
         let mut scope = [0; 8];
         scope.copy_from_slice(&digest.finish().as_ref()[..8]);
-        let start = if let Some(token) = r.query.get(token_name) {
-            let mut bytes = [0; 18];
-            if token.len() != 24
-                || STANDARD.decode_slice(token, &mut bytes).ok() != Some(16)
-                || bytes[..8] != scope
-            {
-                return Err(invalid("Invalid pagination token"));
-            }
-            let mut offset = [0; 8];
-            offset.copy_from_slice(&bytes[8..16]);
-            usize::try_from(u64::from_be_bytes(offset))
-                .map_err(|_| invalid("Invalid pagination token"))?
-        } else {
-            0
-        };
-        Ok(Self { scope, start, size })
+        let after = r
+            .query
+            .get(token_name)
+            .map(|token| {
+                if token.len() > (Self::MAX_KEY_BYTES + 8).div_ceil(3) * 4 {
+                    return Err(invalid("Invalid pagination token"));
+                }
+                let mut bytes = STANDARD
+                    .decode(token)
+                    .map_err(|_| invalid("Invalid pagination token"))?;
+                if bytes.len() <= 8 || bytes[..8] != scope {
+                    return Err(invalid("Invalid pagination token"));
+                }
+                bytes.drain(..8);
+                Ok(bytes)
+            })
+            .transpose()?;
+        Ok(Self { scope, after, size })
     }
 
-    fn response<T: Serialize>(
-        self,
+    fn start(&self) -> Result<Bound<&str>, Response> {
+        self.after
+            .as_deref()
+            .map(|key| {
+                std::str::from_utf8(key)
+                    .map(Excluded)
+                    .map_err(|_| invalid("Invalid pagination token"))
+            })
+            .unwrap_or(Ok(Unbounded))
+    }
+
+    fn response<T: Serialize, K: AsRef<[u8]>>(
+        &self,
         list_name: &str,
         token_name: &str,
-        entries: impl Iterator<Item = T>,
+        mut entries: impl Iterator<Item = (K, T)>,
     ) -> Response {
-        let mut entries = entries.skip(self.start);
-        let list: Vec<_> = entries.by_ref().take(self.size).collect();
+        let mut last = None;
+        let list: Vec<_> = entries
+            .by_ref()
+            .take(self.size)
+            .map(|(key, entry)| {
+                last = Some(key);
+                entry
+            })
+            .collect();
         let mut result = json!({(list_name): list});
-        if entries.next().is_some() {
-            let mut token = [0; 16];
-            token[..8].copy_from_slice(&self.scope);
-            token[8..].copy_from_slice(&((self.start + self.size) as u64).to_be_bytes());
+        if let Some(last) = last.filter(|_| entries.next().is_some()) {
+            let key = last.as_ref();
+            let mut token = Vec::with_capacity(self.scope.len() + key.len());
+            token.extend_from_slice(&self.scope);
+            token.extend_from_slice(key);
             result[token_name] = json!(STANDARD.encode(token));
         }
         Response::json(200, result)

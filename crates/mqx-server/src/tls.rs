@@ -416,43 +416,48 @@ fn add_ca_file<E: Display>(
     Ok(())
 }
 
+type CapathEntry = (u32, u32, std::path::PathBuf);
+
 pub(crate) fn capath_entries(
     directory: &Path,
-) -> Result<Vec<(u32, u32, std::path::PathBuf)>, String> {
+) -> Result<impl Iterator<Item = Result<CapathEntry, String>>, String> {
     // Mosquitto src/net.c: net__tls_load_verify delegates to OpenSSL's hashed
     // CA directory lookup. Don't trust unindexed or mismatched PEMs there.
-    let err = |error: std::io::Error| format!("capath '{}': {error}", directory.display());
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory).map_err(err)? {
-        let entry = entry.map_err(err)?;
-        let name = entry.file_name();
-        let Some((hash, index)) = name.to_str().and_then(|name| name.split_once('.')) else {
-            continue;
-        };
-        if hash.len() != 8
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !index.bytes().all(|b| b.is_ascii_digit())
-            || (index.len() > 1 && index.starts_with('0'))
-        {
-            continue;
-        }
-        if let Ok(index) = index.parse::<u32>() {
+    let err = move |error: io::Error| format!("capath '{}': {error}", directory.display());
+    Ok(fs::read_dir(directory)
+        .map_err(err)?
+        .filter_map(move |entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return Some(Err(err(error))),
+            };
+            let name = entry.file_name();
+            let (hash, index) = name.to_str()?.split_once('.')?;
+            if hash.len() != 8
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !index.bytes().all(|b| b.is_ascii_digit())
+                || (index.len() > 1 && index.starts_with('0'))
+            {
+                return None;
+            }
+            let index = index.parse::<u32>().ok()?;
             let hash = u32::from_str_radix(hash, 16).expect("eight hex digits");
-            files.push((hash, index, entry.path()));
-        }
-    }
-    files.sort_unstable();
-    Ok(files)
+            Some(Ok((hash, index, entry.path())))
+        }))
 }
 
 fn add_capath<E: Display>(
     directory: &Path,
     mut add: impl FnMut(CertificateDer<'static>) -> Result<(), E>,
 ) -> Result<(), String> {
+    let mut files = capath_entries(directory)?.collect::<Result<Vec<_>, _>>()?;
+    // Check for gaps in OpenSSL's numbered hash entries only when loading
+    // trust roots. Periodic file fingerprints do not depend on entry order.
+    files.sort_unstable_by_key(|&(hash, index, _)| (hash, index));
     let mut previous = None;
-    for (hash, index, file) in capath_entries(directory)? {
+    for (hash, index, file) in files {
         if index > 0 && previous != Some((hash, index - 1)) {
             continue;
         }

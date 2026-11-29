@@ -382,6 +382,45 @@ fn keyset_tokens_survive_deletion_and_are_bound_to_the_filters_and_route() {
     assert_eq!(second["things"][0]["thingName"], "beta");
     assert_eq!(second["things"][1]["thingName"], "gamma");
     assert!(second.get("nextToken").is_none());
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(restored.things_by_attribute, store.things_by_attribute);
+    assert_eq!(
+        ok(invoke(
+            &mut restored,
+            "GET",
+            "/things",
+            &next_query,
+            Value::Null
+        )),
+        second,
+    );
+    ok(invoke(
+        &mut restored,
+        "PATCH",
+        "/things/beta",
+        &[],
+        json!({"attributePayload":{"attributes":{"color":"red"}}}),
+    ));
+    for (color, names) in [
+        ("navy-blue", json!([])),
+        ("red", json!(["beta", "excluded"])),
+    ] {
+        let found = ok(invoke(
+            &mut restored,
+            "GET",
+            "/things",
+            &[("attributeName", "color"), ("attributeValue", color)],
+            Value::Null,
+        ));
+        let entries: Vec<_> = found["things"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|thing| &thing["thingName"])
+            .collect();
+        assert_eq!(json!(entries), names);
+    }
     error(
         &invoke(
             &mut store,
@@ -522,6 +561,20 @@ fn thing_type_search_and_deprecation_follow_registry_rules() {
         ));
         assert_eq!(found["things"].as_array().unwrap().len(), count);
     }
+    let query = request(
+        "GET",
+        "/things",
+        &[("thingTypeName", "meter")],
+        Value::Null,
+        NOW,
+    );
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(restored.things_by_type, store.things_by_type);
+    assert_eq!(
+        apply_quietly(&mut restored, &query),
+        apply_quietly(&mut store, &query),
+    );
     error(
         &invoke(&mut store, "DELETE", path, &[], Value::Null),
         400,
@@ -570,6 +623,8 @@ fn thing_type_search_and_deprecation_follow_registry_rules() {
         &[],
         json!({"removeThingType":true,"attributePayload":{"merge":true,"attributes":{"extra":""}}}),
     ));
+    assert!(store.things_by_type.is_empty());
+    assert_eq!(ok(apply_quietly(&mut store, &query))["things"], json!([]));
     error(
         &apply_quietly(&mut store, &too_early),
         400,
@@ -697,7 +752,7 @@ fn hierarchy_and_membership_updates_are_atomic_and_distinguish_direct_from_inher
     ok(invoke(&mut store, "PUT", add, &[], membership.clone()));
     ok(invoke(&mut store, "PUT", add, &[], membership));
     assert_eq!(
-        store.thing_groups("device"),
+        store.thing_groups("device").collect::<Vec<_>>(),
         vec!["child", "middle", "root"]
     );
     let direct = ok(invoke(
@@ -763,7 +818,7 @@ fn hierarchy_and_membership_updates_are_atomic_and_distinguish_direct_from_inher
         "ResourceNotFoundException",
     );
     assert_eq!(
-        store.thing_groups("device"),
+        store.thing_groups("device").collect::<Vec<_>>(),
         vec!["child", "middle", "root"]
     );
     ok(invoke(
@@ -773,7 +828,7 @@ fn hierarchy_and_membership_updates_are_atomic_and_distinguish_direct_from_inher
         &[],
         json!({"thingName":"device","thingGroupsToAdd":["sibling"],"thingGroupsToRemove":["child"]}),
     ));
-    assert_eq!(store.thing_groups("device"), vec!["sibling", "root"]);
+    assert!(store.thing_groups("device").eq(["sibling", "root"]));
     ok(invoke(
         &mut store,
         "PUT",
@@ -781,7 +836,7 @@ fn hierarchy_and_membership_updates_are_atomic_and_distinguish_direct_from_inher
         &[],
         json!({"thingName":"device","thingGroupName":"sibling"}),
     ));
-    assert!(store.thing_groups("device").is_empty());
+    assert_eq!(store.thing_groups("device").next(), None);
     ok(invoke(
         &mut store,
         "PUT",
@@ -797,7 +852,7 @@ fn hierarchy_and_membership_updates_are_atomic_and_distinguish_direct_from_inher
         Value::Null,
     ));
     assert!(store.has_thing("device"));
-    assert!(store.thing_groups("device").is_empty());
+    assert_eq!(store.thing_groups("device").next(), None);
 
     for thing in ["second", "first"] {
         ok(invoke(
@@ -823,6 +878,31 @@ fn hierarchy_and_membership_updates_are_atomic_and_distinguish_direct_from_inher
         store.recursive_group_members("root", 1),
         Some(vec!["first".to_owned(), "second".to_owned()])
     );
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    let restored: Store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(rmp_serde::to_vec(&restored).unwrap(), snapshot);
+    assert_eq!(restored.descendants, store.descendants);
+    for mut state in [store, restored] {
+        let page = [("recursive", "true"), ("maxResults", "1")];
+        let listing = "/thing-groups/root/things";
+        let first = ok(invoke(&mut state, "GET", listing, &page, Value::Null));
+        assert_eq!(first["things"], json!(["first"]));
+        ok(invoke(
+            &mut state,
+            "DELETE",
+            "/things/first",
+            &[],
+            Value::Null,
+        ));
+        let next = [
+            page[0],
+            page[1],
+            ("nextToken", first["nextToken"].as_str().unwrap()),
+        ];
+        let last = ok(invoke(&mut state, "GET", listing, &next, Value::Null));
+        assert_eq!(last["things"], json!(["second"]));
+        assert!(last.get("nextToken").is_none());
+    }
 }
 
 #[test]
@@ -956,7 +1036,7 @@ fn tag_and_group_properties_persist_through_named_messagepack_snapshot_and_repla
             ["attributes"],
         json!({"line":"7","site":"north"})
     );
-    assert_eq!(restored.thing_groups("device"), vec!["g"]);
+    assert!(restored.thing_groups("device").eq(["g"]));
     let command = request(
         "POST",
         "/thing-groups/next",
@@ -1031,7 +1111,7 @@ fn hierarchy_membership_and_tag_quotas_reject_updates_without_partial_changes() 
         400,
         "InvalidRequestException",
     );
-    assert!(store.thing_groups("device").is_empty());
+    assert_eq!(store.thing_groups("device").next(), None);
     ok(invoke(
         &mut store,
         "PUT",
@@ -1039,7 +1119,7 @@ fn hierarchy_membership_and_tag_quotas_reject_updates_without_partial_changes() 
         &[],
         json!({"thingName":"device","thingGroupsToAdd":roots[..10]}),
     ));
-    assert_eq!(store.thing_groups("device").len(), 10);
+    assert_eq!(store.thing_groups("device").count(), 10);
 
     let group_arn = "arn:aws:iot:us-east-1:123456789012:thinggroup/root1";
     let tags: Vec<_> = (0..50)
@@ -1440,7 +1520,7 @@ fn registry_events_track_only_real_changes_with_symmetric_relationship_ids() {
         NOW + 4,
     );
     assert_eq!(unmember["membershipId"], member["membershipId"]);
-    assert!(restored.thing_groups("device").is_empty());
+    assert_eq!(restored.thing_groups("device").next(), None);
 
     let (_, deleted) = apply_with_events(
         &mut store,

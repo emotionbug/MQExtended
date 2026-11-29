@@ -407,7 +407,7 @@ fn logging_configuration_and_bounded_outbox_survive_snapshot_round_trip() {
         assert!(store.record_logging(DEVICE, event(EventKind::Connect)));
     }
     assert!(!store.record_logging(DEVICE, event(EventKind::Connect)));
-    let bytes = rmp_serde::to_vec_named(&store).unwrap();
+    let bytes = rmp_serde::to_vec(&store).unwrap();
     let mut restored: crate::Store = rmp_serde::from_slice(&bytes).unwrap();
     let (id, dispatch) = restored.pending().unwrap();
     let record = serde_json::from_slice::<Value>(&dispatch.payload).unwrap();
@@ -421,4 +421,118 @@ fn logging_configuration_and_bounded_outbox_survive_snapshot_round_trip() {
     );
     assert!(restored.complete(id));
     assert!(restored.record_logging(DEVICE, event(EventKind::Connect)));
+}
+
+#[test]
+fn logging_outbox_reserves_bytes_before_admission() {
+    let mut store = crate::Store::default();
+    let sink = sink();
+    assert_eq!(
+        store
+            .apply_logging(Control::parse(&initial(Level::Info)).unwrap(), Some(&sink))
+            .status,
+        200
+    );
+    let event = event(EventKind::Connect);
+    let bytes = store
+        .logging
+        .as_ref()
+        .unwrap()
+        .record(ACCOUNT, event, |_| None)
+        .unwrap()
+        .payload
+        .len();
+    let mut create = request(
+        "CreateTopicRule",
+        &[],
+        Some(json!({
+            "sql": "SELECT * FROM 'load'",
+            "actions": [{"lambda": {"functionArn": "arn:aws:lambda:us-east-1:123456789012:function:load"}}]
+        })),
+        0,
+    );
+    create.path = vec!["rules".into(), "load".into()];
+    let mut events = Vec::new();
+    assert_eq!(store.apply(&create, &mut events).status, 200);
+
+    let limit = crate::MAX_PENDING_PAYLOAD / 2;
+    let block = vec![b'x'; 128 * 1024];
+    for chunk in (0..limit - bytes).step_by(block.len()) {
+        let len = (limit - bytes - chunk).min(block.len());
+        assert!(store.ingest("load", &block[..len], "sender", 0, &mut events));
+    }
+    assert!(store.ingest("load", b"x", "sender", 0, &mut events));
+    assert_eq!(store.pending_payload, limit - bytes + 1);
+    let sequence = store.sequence;
+    assert!(!store.record_logging(DEVICE, event));
+    assert_eq!(store.sequence, sequence);
+    assert_eq!(store.pending_payload, limit - bytes + 1);
+
+    assert!(store.complete(1));
+    assert!(store.ingest("load", &block[..block.len() - 1], "sender", 0, &mut events));
+    assert!(store.record_logging(DEVICE, event));
+    assert_eq!(store.pending_payload, limit);
+}
+
+#[test]
+fn full_logging_table_does_not_create_empty_group_overrides() {
+    let mut store = Store::default();
+    let sink = sink();
+    assert_eq!(
+        apply(&mut store, initial(Level::Warn), Some(&sink)).status,
+        200
+    );
+    store.levels.insert(
+        Target::ClientId,
+        (0..MAX_OVERRIDES)
+            .map(|i| (format!("known-{i}"), Level::Info))
+            .collect(),
+    );
+    let bytes = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&bytes).unwrap();
+    for store in [&mut store, &mut restored] {
+        let group = change("THING_GROUP", "fleet", Level::Info);
+        let limit = apply(store, group.clone(), Some(&sink));
+        assert_eq!(limit.headers["x-amzn-errortype"], "LimitExceededException");
+        assert_eq!(rmp_serde::to_vec(&*store).unwrap(), bytes);
+
+        let delete = |kind, name| {
+            request(
+                "DeleteV2LoggingLevel",
+                &[("targetType", kind), ("targetName", name)],
+                None,
+                0,
+            )
+        };
+        assert_eq!(
+            apply(store, delete("CLIENT_ID", "known-0"), None).status,
+            200
+        );
+        assert_eq!(apply(store, group, Some(&sink)).status, 200);
+        assert!(
+            store
+                .record(ACCOUNT, event(EventKind::Publish), |groups| groups
+                    .get("fleet")
+                    .copied())
+                .is_some()
+        );
+        let mut direct = event(EventKind::Publish);
+        direct.client_id = "known-1";
+        assert!(
+            store
+                .record(ACCOUNT, direct, |_| panic!("direct match admits event"))
+                .is_some()
+        );
+        assert_eq!(
+            apply(store, delete("THING_GROUP", "fleet"), None).status,
+            200
+        );
+        assert!(
+            store
+                .record(ACCOUNT, event(EventKind::Publish), |_| panic!(
+                    "no group overrides"
+                ))
+                .is_none()
+        );
+    }
 }

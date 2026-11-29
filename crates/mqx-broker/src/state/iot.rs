@@ -13,7 +13,7 @@ impl Acls<'_> {
         let Some(target) = publisher.device_target.as_deref() else {
             return false;
         };
-        let Some((store, scope @ (region, account))) = self.iot else {
+        let Some((store, scope)) = self.iot else {
             return false;
         };
         if iot_authorizer::is_marker(target) {
@@ -28,15 +28,15 @@ impl Acls<'_> {
                 )
             });
         }
-        let resource = format!("arn:aws:iot:{region}:{account}:{kind}/{key}");
+        let resource = aws::topic_resource(scope, kind, key);
         store.allows_device(
             target,
             &publisher.id,
             action,
             &resource,
             self.context.now.as_secs(),
-            region,
-            account,
+            &scope.0,
+            &scope.1,
         )
     }
 
@@ -89,39 +89,42 @@ impl State {
         message: &Message,
         now: Duration,
     ) -> bool {
+        let now = self.clock.unwrap_or_default().max(now);
         if message.source.id.as_ref() == aws::DIRECT_SOURCE {
             return self.iot_direct_allowed(lease, message, now);
         }
         let Some(session) = self.claimed_session(lease) else {
             return false;
         };
-        let acl = self.acl_at(VerdictContext::new(now));
         let topic = &message.topic;
-        if aws::event_topic(topic) && self.config.iot.is_some() {
-            return message.source.id.as_ref() == aws::SERVICE_SOURCE
-                && session
-                    .publisher
-                    .device_target
-                    .as_deref()
-                    .is_some_and(|target| aws::certificate_principal(target).is_some())
-                && acl.device_allows(&session.publisher, "iot:Receive", "topic", topic);
+        let enrolled = session.publisher.device_target.as_deref();
+        let aws_topic = topic.starts_with("$aws/");
+        if enrolled.is_none() && !aws_topic {
+            return true;
         }
-        if aws::reserved(topic) {
-            if !aws::compatible_namespace(self.iot.as_deref(), self.config.iot.as_ref()) {
-                return false;
+        let acl = self.acl_at(VerdictContext::new(now));
+        let allows_receive =
+            || acl.device_allows(&session.publisher, "iot:Receive", "topic", topic);
+        if aws_topic {
+            let service = message.source.id.as_ref() == aws::SERVICE_SOURCE;
+            if aws::event_topic(topic) && self.config.iot.is_some() {
+                return service
+                    && enrolled.is_some_and(|target| aws::certificate_principal(target).is_some())
+                    && allows_receive();
             }
-            let thing = aws::broadcast_thing(topic)
-                .or_else(|| aws::job_reply(topic).then(|| aws::jobs_topic(topic).unwrap().0));
-            if message.source.id.as_ref() != aws::SERVICE_SOURCE
-                || thing.is_none_or(|thing| !acl.session_owns_shadow(session, thing))
-            {
-                return false;
+            if aws::reserved(topic) {
+                let thing = aws::broadcast_thing(topic).or_else(|| aws::job_reply_thing(topic));
+                if !service
+                    || !aws::compatible_namespace(self.iot.as_deref(), self.config.iot.as_ref())
+                    || thing.is_none_or(|thing| !acl.session_owns_shadow(session, thing))
+                {
+                    return false;
+                }
             }
         }
         // File and external MQTT policies already ran in the delivery paths.
         // Enrolled principals must still be active at the point of send.
-        session.publisher.device_target.is_none()
-            || acl.device_allows(&session.publisher, "iot:Receive", "topic", topic)
+        enrolled.is_none() || allows_receive()
     }
 
     pub(super) fn apply_iot(
@@ -207,6 +210,7 @@ impl State {
                     message.published(now),
                     VerdictContext::new(now),
                     effects,
+                    false,
                 );
                 match reason {
                     R::QUOTA_EXCEEDED => aws::throttled(),
@@ -248,7 +252,16 @@ impl State {
             .iot
             .get_or_insert_with(Box::default)
             .apply(r, &mut events);
-        if (200..300).contains(&response.status) {
+        // Read-only polls route replies without dirtying standalone state.
+        if (200..300).contains(&response.status)
+            && !matches!(
+                r.action.as_str(),
+                "GetThingShadow"
+                    | "ListNamedShadowsForThing"
+                    | "GetPendingJobExecutions"
+                    | "DescribeJobExecutionData"
+            )
+        {
             self.persistence_changes += 1;
         }
         self.publish_iot_events(events, VerdictContext::new(now), effects, true);
@@ -289,7 +302,7 @@ impl State {
         context: VerdictContext<'_>,
         effects: &mut Vec<Effect>,
     ) {
-        let Some((thing, _)) = aws::jobs_topic(&topic).filter(|_| aws::job_reply(&topic)) else {
+        let Some(thing) = aws::job_reply_thing(&topic) else {
             return;
         };
         let Some(session) = self.claimed_session(lease) else {
@@ -301,10 +314,8 @@ impl State {
         {
             return;
         }
-        let mut source = aws::source();
-        source.id = Arc::from(aws::SERVICE_SOURCE);
         let message = Message {
-            source,
+            source: aws::source(aws::SERVICE_SOURCE),
             topic: topic.into_boxed_str(),
             payload: payload.into(),
             qos: QoS::AtMostOnce,
@@ -333,11 +344,13 @@ impl State {
         message: Arc<Message>,
         context: VerdictContext<'_>,
         effects: &mut Vec<Effect>,
+        device_publish_checked: bool,
     ) -> R {
         if message.expired(context.now) {
             return R::NO_MATCHING_SUBSCRIBERS;
         }
-        if message.source.device_target.is_some()
+        if !device_publish_checked
+            && message.source.device_target.is_some()
             && !self.acl_at(context).device_allows(
                 &message.source,
                 "iot:Publish",
@@ -347,14 +360,13 @@ impl State {
         {
             return R::NOT_AUTHORIZED;
         }
-        if let Some((region, account)) = &self.config.iot {
-            let namespace_matches = self
-                .iot
-                .as_ref()
-                .is_none_or(|store| store.accepts_namespace(region, account));
-            let ingest = aws::basic_ingest(&message.topic);
+        let mut ingest = false;
+        if self.config.iot.is_some() && message.topic.starts_with("$aws/") {
+            ingest = aws::basic_ingest(&message.topic);
             if ingest
-                && (!namespace_matches || message.retain || !aws::valid_ingest(&message.topic))
+                && (message.retain
+                    || !aws::valid_ingest(&message.topic)
+                    || !aws::compatible_namespace(self.iot.as_deref(), self.config.iot.as_ref()))
             {
                 return R::NOT_AUTHORIZED;
             }
@@ -363,12 +375,12 @@ impl State {
                 // a reserved publication into an authenticated service request.
                 return R::NOT_AUTHORIZED;
             }
-            if !self.ingest_iot_rules(&message, context, effects) {
-                return R::QUOTA_EXCEEDED;
-            }
-            if ingest {
-                return R::SUCCESS;
-            }
+        }
+        if !self.ingest_iot_rules(&message, context, effects) {
+            return R::QUOTA_EXCEEDED;
+        }
+        if ingest {
+            return R::SUCCESS;
         }
         if self.publish_with_verdicts(message, context, effects) {
             R::SUCCESS
@@ -393,7 +405,7 @@ impl State {
         else {
             return true;
         };
-        let had_work = store.pending().is_some();
+        let pending = store.pending_action_count();
         let mut events = Vec::new();
         if !store.ingest(
             &message.topic,
@@ -404,7 +416,7 @@ impl State {
         ) {
             return false;
         }
-        self.persistence_changes += u64::from(had_work || store.pending().is_some());
+        self.persistence_changes += u64::from(pending != store.pending_action_count());
         self.publish_iot_events(events, context, effects, false);
         true
     }
@@ -442,10 +454,6 @@ impl State {
                 1 => QoS::AtLeastOnce,
                 _ => continue,
             };
-            if mqx_topic::validate_topic_name(&event.topic).is_err() {
-                continue;
-            }
-            let mut source = aws::source();
             let (scoped_thing, alert) = if service {
                 let scoped_thing = aws::broadcast_thing(&event.topic).is_some();
                 let alert = aws::event_topic(&event.topic)
@@ -455,7 +463,6 @@ impl State {
                 if (!scoped_thing && !alert) || event.retain {
                     continue;
                 }
-                source.id = Arc::from(aws::SERVICE_SOURCE);
                 (scoped_thing, alert)
             } else {
                 if !aws::allows_republish(&event.topic) {
@@ -463,8 +470,11 @@ impl State {
                 }
                 (false, false)
             };
+            if mqx_topic::validate_topic_name(&event.topic).is_err() {
+                continue;
+            }
             let message = Message {
-                source,
+                source: aws::source(if service { aws::SERVICE_SOURCE } else { "" }),
                 topic: event.topic.into_boxed_str(),
                 payload: event.payload.into(),
                 qos,
@@ -481,5 +491,119 @@ impl State {
             // Direct routing is deliberate: republish runs for one hop only.
             self.publish_routed(message, context, effects, scoped_thing);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State::new(Arc::new(BrokerConfig {
+            iot: Some(("us-east-1".into(), "123456789012".into())),
+            ..BrokerConfig::default()
+        }))
+    }
+
+    fn apply(state: &mut State, action: &str, path: &[&str], body: &[u8]) {
+        let request = Request {
+            action: action.into(),
+            path: path.iter().map(|segment| (*segment).into()).collect(),
+            body: body.into(),
+            region: "us-east-1".into(),
+            account: "123456789012".into(),
+            now: 1,
+            query: BTreeMap::new(),
+            nonce: [1; 16],
+            mqtt: false,
+        };
+        assert_eq!(state.apply_iot(request, None, &mut Vec::new()).status, 200);
+    }
+
+    #[test]
+    fn unused_iot_keeps_ordinary_publish_and_reserved_topic_behaviour() {
+        let mut state = state();
+        let mut effects = Vec::new();
+        let context = VerdictContext::new(Duration::ZERO);
+        let mut publish = |topic: &str, retain| {
+            let message = Message {
+                source: aws::source("ordinary"),
+                topic: topic.into(),
+                payload: Bytes::from_static(b"x"),
+                qos: QoS::AtMostOnce,
+                retain,
+                properties: Vec::new(),
+                expires: None,
+                broker_expires: None,
+            }
+            .published(context.now);
+            state.publish_application(message, context, &mut effects, true)
+        };
+        assert_eq!(publish("data/topic", true), R::NO_MATCHING_SUBSCRIBERS);
+        assert_eq!(publish("$aws/rules", false), R::NOT_AUTHORIZED);
+        assert_eq!(publish("$aws/rules/valid", true), R::NOT_AUTHORIZED);
+        assert_eq!(publish("$aws/events/example", false), R::NOT_AUTHORIZED);
+        assert_eq!(
+            publish("$aws/things/thing/shadow/update", false),
+            R::NOT_AUTHORIZED
+        );
+        assert_eq!(publish("$aws/rules/valid", false), R::SUCCESS);
+        assert!(state.iot.is_none());
+        assert!(state.retained.get("data/topic").is_some());
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn successful_shadow_and_jobs_polls_do_not_dirty_persistence() {
+        let mut state = state();
+        apply(&mut state, "CreateThing", &["things", "sensor"], b"{}");
+        let shadow = &["things", "sensor", "shadow"];
+        apply(
+            &mut state,
+            "UpdateThingShadow",
+            shadow,
+            br#"{"state":{"reported":{"voltage":12}}}"#,
+        );
+        let persisted = state.persistence_changes;
+        assert!(persisted > 0);
+        apply(&mut state, "GetThingShadow", shadow, b"");
+        apply(
+            &mut state,
+            "GetPendingJobExecutions",
+            &["things", "sensor", "jobs"],
+            b"",
+        );
+        assert_eq!(state.persistence_changes, persisted);
+    }
+
+    #[test]
+    fn nonmatching_publish_does_not_dirty_persistence_with_pending_rule_work() {
+        let mut state = state();
+        apply(
+            &mut state,
+            "CreateTopicRule",
+            &["rules", "forward"],
+            br#"{"sql":"SELECT * FROM 'matched'","actions":[{"http":{"url":"https://example.com/ingest"}}]}"#,
+        );
+        let mut message = Message {
+            source: aws::source("publisher"),
+            topic: "matched".into(),
+            payload: Bytes::from_static(br#"{"value":7}"#),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            properties: Vec::new(),
+            expires: None,
+            broker_expires: None,
+        };
+        let context = VerdictContext::new(Duration::from_secs(1));
+        let mut effects = Vec::new();
+        let before = state.persistence_changes;
+        assert!(state.ingest_iot_rules(&message, context, &mut effects));
+        assert_eq!(state.persistence_changes, before + 1);
+        let first = state.iot.as_ref().unwrap().pending().unwrap().0;
+        message.topic = "unmatched".into();
+        assert!(state.ingest_iot_rules(&message, context, &mut effects));
+        assert_eq!(state.persistence_changes, before + 1);
+        assert_eq!(state.iot.as_ref().unwrap().pending().unwrap().0, first);
     }
 }

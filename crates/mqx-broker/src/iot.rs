@@ -102,9 +102,13 @@ pub(crate) fn broadcast_thing(topic: &str) -> Option<&str> {
     matches!(path, "notify" | "notify-next").then_some(thing)
 }
 
-pub(crate) fn job_reply(topic: &str) -> bool {
-    jobs_topic(topic)
-        .is_some_and(|(_, path)| path.ends_with("/accepted") || path.ends_with("/rejected"))
+pub(crate) fn job_reply_thing(topic: &str) -> Option<&str> {
+    let (thing, path) = jobs_topic(topic)?;
+    (path.ends_with("/accepted") || path.ends_with("/rejected")).then_some(thing)
+}
+
+pub(crate) fn topic_resource(scope: &(String, String), kind: &str, key: &str) -> String {
+    ["arn:aws:iot:", &scope.0, ":", &scope.1, ":", kind, "/", key].concat()
 }
 
 pub(crate) fn basic_ingest(topic: &str) -> bool {
@@ -164,8 +168,12 @@ pub(crate) fn direct_nonce(message: &Message) -> Option<[u8; 16]> {
     (count == nonce.len()).then_some(nonce)
 }
 
-pub(crate) fn allows_republish(topic: &str) -> bool {
+pub(crate) fn retained_topic_visible(topic: &str) -> bool {
     visible_topic(topic) && !aws_topic(topic)
+}
+
+pub(crate) fn allows_republish(topic: &str) -> bool {
+    retained_topic_visible(topic)
 }
 
 fn aws_topic(topic: &str) -> bool {
@@ -173,9 +181,9 @@ fn aws_topic(topic: &str) -> bool {
 }
 
 // These are broker publications, not actions performed as an anonymous MQTT login.
-pub(crate) fn source() -> Publisher {
+pub(crate) fn source(id: &'static str) -> Publisher {
     Publisher {
-        id: Arc::default(),
+        id: Arc::from(id),
         username: None,
         security: 0,
         dynamic_security: None,
@@ -259,7 +267,7 @@ pub(crate) fn publish(request: Request) -> Result<Message, Response> {
     };
     let properties = publish_properties(&request)?;
     Ok(Message {
-        source: source(),
+        source: source(""),
         topic: topic.into_boxed_str(),
         payload: request.body.into(),
         qos,
@@ -327,8 +335,7 @@ pub(crate) fn direct_message(
         ));
     }
     let properties = publish_properties(&request)?;
-    let mut source = source();
-    source.id = Arc::from(DIRECT_SOURCE);
+    let mut source = source(DIRECT_SOURCE);
     // These fields are internal correlation metadata, not an MQTT login.
     source.security = epoch;
     source.username = confirmation.map(|_| Arc::from(STANDARD.encode(request.nonce)));
@@ -454,8 +461,7 @@ pub(crate) fn get_retained(
     if !mqtt_string(&topic) || validate_topic_name(&topic).is_err() {
         return invalid("Invalid MQTT topic");
     }
-    if visible_topic(&topic)
-        && !aws_topic(&topic)
+    if retained_topic_visible(&topic)
         && let Some((message, stored_at)) = retained.get_stored(&topic)
         && !Retained::expired(
             message,
@@ -527,30 +533,16 @@ pub(crate) fn list_retained(
         },
         None => String::new(),
     };
-    let mut page = BTreeMap::new();
     let now = Duration::from_secs(request.now);
-    retained.for_each_stored(|message, stored_at| {
-        let topic = message.topic.as_ref();
-        if topic <= cursor.as_str()
-            || !visible_topic(topic)
-            || aws_topic(topic)
-            || Retained::expired(message, stored_at, now, max_age)
-        {
-            return;
-        }
-        page.insert(topic, (message, stored_at));
-        if page.len() > limit + 1 {
-            page.pop_last();
-        }
-    });
-    let more = page.len() > limit;
-    if more {
-        page.pop_last();
-    }
-    let token = more.then(|| STANDARD.encode(page.last_key_value().unwrap().0));
-    let topics: Vec<_> = page
-        .into_values()
+    let mut entries = retained
+        .stored_after(&cursor)
+        .filter(|(message, stored_at)| !Retained::expired(message, *stored_at, now, max_age));
+    let mut last = "";
+    let topics: Vec<_> = entries
+        .by_ref()
+        .take(limit)
         .map(|(message, stored_at)| {
+            last = &message.topic;
             json!({
                 "topic": message.topic,
                 "qos": message.qos as u8,
@@ -559,5 +551,91 @@ pub(crate) fn list_retained(
             })
         })
         .collect();
+    let token = entries.next().map(|_| STANDARD.encode(last));
     Response::json(200, json!({"retainedTopics": topics, "nextToken": token}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_pages_resume_in_topic_order_after_restore() {
+        let mut retained = Retained::default();
+        for topic in [
+            "a/b",
+            "$aws/events/test",
+            "a-",
+            "a!",
+            "$SYS/state",
+            "a",
+            "$other",
+        ] {
+            let message = Message {
+                source: source("publisher"),
+                topic: topic.into(),
+                payload: bytes::Bytes::from_static(b"x"),
+                qos: QoS::AtLeastOnce,
+                retain: true,
+                properties: Vec::new(),
+                expires: (topic == "a!").then(|| Duration::from_secs(10)),
+                broker_expires: None,
+            }
+            .published(Duration::from_millis(1500));
+            retained.store(&message, Some(Duration::from_millis(1500)));
+        }
+        let snapshot = rmp_serde::to_vec(&retained).unwrap();
+        let restored: Retained = rmp_serde::from_slice(&snapshot).unwrap();
+        let mut request = Request {
+            action: "ListRetainedMessages".into(),
+            path: vec!["retainedTopics".into()],
+            body: Vec::new(),
+            region: "us-east-1".into(),
+            account: "123456789012".into(),
+            now: 10,
+            query: BTreeMap::from([("maxResults".into(), "2".into())]),
+            nonce: [0; 16],
+            mqtt: false,
+        };
+        let page = |retained| {
+            let response = list_retained(&request, retained, None);
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+        let first = page(&retained);
+        assert_eq!(page(&restored), first);
+        assert_eq!(first["retainedTopics"][0]["topic"], "$other");
+        assert_eq!(first["retainedTopics"][1]["topic"], "a");
+        assert_eq!(first["retainedTopics"][1]["lastModifiedTime"], 1500);
+        let cursor = first["nextToken"].as_str().unwrap();
+        request.query.insert("nextToken".into(), cursor.into());
+        let response = list_retained(&request, &restored, None);
+        let second: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(second["retainedTopics"][0]["topic"], "a-");
+        assert_eq!(second["retainedTopics"][1]["topic"], "a/b");
+        assert!(second["nextToken"].is_null());
+
+        let remove = Arc::new(Message {
+            source: source("publisher"),
+            topic: "a".into(),
+            payload: bytes::Bytes::new(),
+            qos: QoS::AtLeastOnce,
+            retain: true,
+            properties: Vec::new(),
+            expires: None,
+            broker_expires: None,
+        });
+        retained.clear_existing(&remove);
+        assert_eq!(list_retained(&request, &retained, None).body, response.body);
+        request.action = "GetRetainedMessage".into();
+        request.path = vec!["retainedTopics".into(), "a".into(), "b".into()];
+        request.query.clear();
+        let response = get_retained(&request, &restored, None);
+        assert_eq!(response.status, 200);
+        let message: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            message["lastModifiedTime"],
+            second["retainedTopics"][1]["lastModifiedTime"]
+        );
+    }
 }

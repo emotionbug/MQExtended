@@ -374,6 +374,16 @@ impl PropertyBlock {
         // length keeps the loop reading until the packet runs out.
         while cur.pos() - start != length {
             let (property, span) = Property::read(cur)?;
+            if cur.pos() - start > length {
+                // The cursor only advances, so the block cannot succeed. Keep
+                // reading to preserve Mosquitto's first wire error, without
+                // retaining every parsed value until the packet is exhausted.
+                drop(block);
+                drop(property);
+                loop {
+                    Property::read(cur)?;
+                }
+            }
             if let Some(span) = span.filter(|span| !span.is_empty()) {
                 block.binary = Some(BinaryProperty {
                     index: block.values.len(),

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -33,44 +34,61 @@ pub(crate) fn allows_device(
     region: &str,
     account: &str,
 ) -> bool {
-    let device = device(state, target, Some(client_id), region, account);
-    state
-        .policy
-        .decision(device.targets(), action, resource, device.context, false)
-        == Some(Effect::Allow)
+    let device = device(state, target, Some(client_id));
+    let scoped = Arn::parse(target)
+        .filter(|arn| arn.partition == "aws" && arn.region == region && arn.account == account);
+    let scope = match scoped {
+        Some(arn) => Cow::Borrowed(&target[..target.len() - arn.name.len()]),
+        None => Cow::Owned(format!("arn:aws:iot:{region}:{account}:")),
+    };
+    let group_targets = state.policy.group_targets.get(scope.as_ref());
+    let groups = device
+        .group_thing
+        .zip(group_targets)
+        .into_iter()
+        .flat_map(|(name, targets)| {
+            state
+                .registry
+                .thing_groups(name)
+                .filter_map(move |group| targets.get(group).map(String::as_str))
+        });
+    state.policy.decision(
+        std::iter::once(target).chain(groups),
+        action,
+        resource,
+        device.context,
+        false,
+        scoped,
+    ) == Some(Effect::Allow)
 }
 
 struct Device<'a> {
     certificate: &'a str,
-    groups: Vec<String>,
+    group_thing: Option<&'a str>,
     context: Context<'a>,
 }
 
 impl Device<'_> {
-    fn targets(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.certificate).chain(self.groups.iter().map(String::as_str))
+    fn targets<'a>(&'a self, groups: &'a [String]) -> impl Iterator<Item = &'a str> {
+        std::iter::once(self.certificate).chain(groups.iter().map(String::as_str))
+    }
+
+    fn group_arns(&self, state: &Store, region: &str, account: &str) -> Vec<String> {
+        self.group_thing
+            .map(|name| group_arns(state, name, region, account))
+            .unwrap_or_default()
     }
 }
 
-fn device<'a>(
-    state: &'a Store,
-    target: &'a str,
-    client_id: Option<&'a str>,
-    region: &str,
-    account: &str,
-) -> Device<'a> {
+fn device<'a>(state: &'a Store, target: &'a str, client_id: Option<&'a str>) -> Device<'a> {
     let thing = client_id.and_then(|id| state.attached_thing(target, id));
     let metadata = thing.and_then(|name| state.registry.thing_policy_context(name));
     // Registry membership and identity must both still exist. Group policy requires
     // the MQTT ID to equal the attached thing name even for exclusive certificates.
     let thing = thing.filter(|_| metadata.is_some());
-    let groups = thing
-        .filter(|name| Some(*name) == client_id)
-        .map(|name| group_arns(state, name, region, account))
-        .unwrap_or_default();
     Device {
         certificate: target,
-        groups,
+        group_thing: thing.filter(|name| Some(*name) == client_id),
         context: Context::native(thing, client_id, metadata),
     }
 }
@@ -79,7 +97,6 @@ fn group_arns(state: &Store, thing: &str, region: &str, account: &str) -> Vec<St
     state
         .registry
         .thing_groups(thing)
-        .into_iter()
         .map(|group| format!("arn:aws:iot:{region}:{account}:thinggroup/{group}"))
         .collect()
 }
@@ -286,11 +303,12 @@ fn test_authorization(state: &Store, r: &Request) -> Result<Response, Response> 
         .as_deref()
         .map(|target| {
             principal(state, r, target, false)?;
-            Ok::<_, Response>(device(state, target, client_id, &r.region, &r.account))
+            Ok::<_, Response>(device(state, target, client_id))
         })
         .transpose()?;
     let mut candidates = if let Some(device) = &device {
-        policies(&state.policy, device.targets())?
+        let groups = device.group_arns(state, &r.region, &r.account);
+        policies(&state.policy, device.targets(&groups))?
     } else {
         if input.policy_names_to_add.is_empty() {
             return Err(invalid(

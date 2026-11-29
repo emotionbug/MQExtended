@@ -79,11 +79,9 @@ impl IotAuthorization {
         now < self.expires
             && self.client.as_deref() == client
             && authorizers::is_current(store, &self.name, self.revision, region, account)
-            && self.policy.allows(
-                client,
-                action,
-                &format!("arn:aws:iot:{region}:{account}:{kind}/{key}"),
-            )
+            && self
+                .policy
+                .allows(client, action, &aws::topic_resource(scope, kind, key))
     }
 }
 

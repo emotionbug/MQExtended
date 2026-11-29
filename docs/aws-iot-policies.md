@@ -1,6 +1,6 @@
 # Local AWS IoT policies
 
-MQExtended's [local AWS IoT endpoint](aws-iot-endpoint.md) stores managed IoT policies, their versions, tags, and attachments in broker state. AWS CLI and SDK clients can create, read, list, version, tag, attach, detach, and delete policies through that endpoint. A policy has at most five versions; only the default is evaluated. A policy can attach to a registered certificate or static thing group in the configured AWS region and account. A certificate can have at most ten attached policies. Delete non-default versions and detach all targets before deleting a policy.
+MQExtended's [local AWS IoT endpoint](aws-iot-endpoint.md) stores managed IoT policies, their versions, tags, and attachments in broker state. AWS CLI and SDK clients can create, read, list, version, tag, attach, detach, and delete policies through that endpoint. The endpoint stores up to 4,096 policies. A policy has at most five versions; only the default is evaluated. A policy can attach to a registered certificate or static thing group in the configured AWS region and account. A certificate or thing group can have at most ten attached policies. Delete non-default versions and detach all targets before deleting a policy.
 
 Use a scoped local SigV4 credential for management. `GetEffectivePolicies` and `TestAuthorization` both require their own account-wide (`"resource": "*"`) grant. They do not contact AWS, call an authorizer or STS, or change attachments or the default version.
 

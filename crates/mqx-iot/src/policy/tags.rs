@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Bound::Unbounded;
 
 use serde::Deserialize;
 
@@ -110,10 +111,15 @@ fn tags_request(
             {
                 return Err(invalid("Resource ARN does not match"));
             }
-            let tags = tags
-                .iter()
-                .map(|(key, value)| serde_json::json!({"Key": key, "Value": value}));
             let page = Page::parse(r, "nextToken", false)?;
+            let tags = tags
+                .range::<str, _>((page.start()?, Unbounded))
+                .map(|(key, value)| {
+                    (
+                        key.as_str(),
+                        serde_json::json!({"Key": key, "Value": value}),
+                    )
+                });
             Ok(page.response("tags", "nextToken", tags))
         }
         "TagResource" => {

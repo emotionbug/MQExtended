@@ -168,6 +168,130 @@ fn error(response: Response, status: u16, kind: &str) {
 }
 
 #[test]
+fn revoked_der_stays_unusable_after_ordered_expiry_and_clock_rewind() {
+    let key = key(Nid::X9_62_PRIME256V1);
+    let first = certificate(&key, None, false, 1, START, END);
+    let second = certificate(&key, None, false, 2, START, END + 120);
+    let live = certificate(&key, None, false, 3, START, END + 240);
+    let register =
+        |cert: &X509| registration(&String::from_utf8(cert.to_pem().unwrap()).unwrap(), None);
+    let mut store = Store::default();
+    let mut revoked_ids = Vec::new();
+    for cert in [&first, &second] {
+        let reply = success_json(do_apply(&mut store, &register(cert)));
+        let id = reply["certificateId"].as_str().unwrap();
+        let mut revoke = request("PUT", &["certificates", id], None);
+        revoke.query.insert("newStatus".into(), "REVOKED".into());
+        assert_eq!(do_apply(&mut store, &revoke), Response::empty(200));
+        let delete = request("DELETE", &["certificates", id], None);
+        assert_eq!(do_apply(&mut store, &delete), Response::empty(200));
+        error(
+            do_apply(&mut store, &register(cert)),
+            406,
+            "CertificateStateException",
+        );
+        revoked_ids.push(id.to_owned());
+    }
+    let live = success_json(do_apply(&mut store, &register(&live)));
+    let live_id = live["certificateId"].as_str().unwrap();
+    assert_eq!(
+        store.remaining_identity_capacity(),
+        MAX_CERTIFICATE_IDENTITIES - 1
+    );
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    let restored: Store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(restored.revoked, store.revoked);
+    assert_eq!(restored.revoked_by_expiry, store.revoked_by_expiry);
+    assert_eq!(rmp_serde::to_vec(&restored).unwrap(), snapshot);
+
+    for mut state in [store, restored] {
+        let mut activate = request("PUT", &["certificates", live_id], None);
+        activate.query.insert("newStatus".into(), "ACTIVE".into());
+        activate.now = END as u64;
+        assert_eq!(do_apply(&mut state, &activate), Response::empty(200));
+        assert!(!state.revoked.contains_key(&revoked_ids[0]));
+        assert_eq!(state.revoked.get(&revoked_ids[1]), Some(&(END + 120)));
+        let snapshot = rmp_serde::to_vec(&state).unwrap();
+        let mut state: Store = rmp_serde::from_slice(&snapshot).unwrap();
+        let mut expired = register(&first);
+        expired.now = END as u64;
+        error(
+            do_apply(&mut state, &expired),
+            400,
+            "CertificateValidationException",
+        );
+        error(
+            do_apply(&mut state, &register(&first)),
+            400,
+            "CertificateValidationException",
+        );
+        assert_eq!(
+            state.active_certificate_id(&first.to_der().unwrap(), NOW),
+            None
+        );
+        assert!(state.active(live_id, END as u64));
+    }
+}
+
+#[test]
+fn revocation_pruning_is_bounded_per_write() {
+    let mut store = Store::default();
+    let total = MAX_REVOCATION_PRUNE_PER_WRITE + 2;
+    for index in 0..total {
+        let id = format!("{index:064x}");
+        store.revoked.insert(id.clone(), END);
+        store.revoked_by_expiry.insert((END, id));
+    }
+    store.prune_revocations(END as u64 - 1);
+    assert_eq!(store.revoked.len(), total);
+    store.prune_revocations(END as u64);
+    assert_eq!(store.revoked.len(), 2);
+    assert_eq!(store.revoked_by_expiry.len(), 2);
+    store.prune_revocations(END as u64);
+    assert!(store.revoked.is_empty() && store.revoked_by_expiry.is_empty());
+}
+
+#[test]
+fn certificate_pem_quota_rejects_without_index_mutation_and_releases_on_delete() {
+    let key = key(Nid::X9_62_PRIME256V1);
+    let pem = String::from_utf8(
+        certificate(&key, None, false, 1, START, END)
+            .to_pem()
+            .unwrap(),
+    )
+    .unwrap();
+    let second = String::from_utf8(
+        certificate(&key, None, false, 2, START, END)
+            .to_pem()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut store = Store {
+        pem_bytes: MAX_CERTIFICATE_PEM_BYTES - pem.len(),
+        ..Store::default()
+    };
+    let reply = success_json(do_apply(&mut store, &registration(&pem, None)));
+    assert_eq!(store.pem_bytes, MAX_CERTIFICATE_PEM_BYTES);
+    error(
+        do_apply(&mut store, &registration(&second, None)),
+        410,
+        "LimitExceededException",
+    );
+    assert_eq!(store.pem_bytes, MAX_CERTIFICATE_PEM_BYTES);
+    assert_eq!(store.certificates.len(), 1);
+    assert_eq!(store.created.len(), 1);
+    let remove = request(
+        "DELETE",
+        &["certificates", reply["certificateId"].as_str().unwrap()],
+        None,
+    );
+    assert_eq!(do_apply(&mut store, &remove), Response::empty(200));
+    assert_eq!(store.pem_bytes, MAX_CERTIFICATE_PEM_BYTES - pem.len());
+    assert!(store.created.is_empty());
+    assert_eq!(do_apply(&mut store, &registration(&pem, None)).status, 200);
+}
+
+#[test]
 fn enrolls_a_real_client_certificate_and_does_not_copy_csr_extensions() {
     let (ca, issuer, _) = make_authority();
     let device_key = key(Nid::SECP384R1);

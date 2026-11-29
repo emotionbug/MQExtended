@@ -378,30 +378,43 @@ impl Client {
             let (id, status, len) = decode_session_header(header);
             // Keep the entry until the entire frame arrives. A connection that
             // stalls after the ID still needs to expire and reclaim its slot.
-            let (op, completion_only) = {
+            let (op, discard, completion_only) = {
                 let replies = pending.replies.lock().unwrap();
                 let entry = replies
                     .get(&id)
                     .ok_or_else(|| invalid_data("unexpected cluster response id"))?;
-                (entry.op, entry.completion_only)
+                (entry.op, entry.reply.is_closed(), entry.completion_only)
             };
             let max = match status {
                 0 => limits.response(op),
                 1 => crate::transport::MAX_CONTROL_FRAME,
                 _ => return Err(invalid_data("unknown cluster response status")),
             };
-            let body = limits.read_frame_body(&mut reader, len, max, false).await?;
-            let result = if status == 0 {
-                // Completion-only calls have no consumer for the payload.
-                Ok(if completion_only {
-                    Bytes::new()
-                } else {
-                    body.bytes
-                })
+            let result = if discard || (status == 0 && completion_only) {
+                // Keep late and completion-only replies aligned without
+                // allocating or reserving their unused bodies.
+                let mut remaining = len as usize;
+                if remaining > max {
+                    return Err(invalid_data("cluster frame exceeds the size limit"));
+                }
+                if remaining != 0 {
+                    let mut scratch = [0; INLINE_FRAME_LEN];
+                    while remaining != 0 {
+                        let chunk = remaining.min(scratch.len());
+                        reader.read_exact(&mut scratch[..chunk]).await?;
+                        remaining -= chunk;
+                    }
+                }
+                Ok(Bytes::new())
             } else {
-                Err(CallError::Remote(io::Error::other(
-                    String::from_utf8_lossy(&body).into_owned(),
-                )))
+                let body = limits.read_frame_body(&mut reader, len, max, false).await?;
+                if status == 0 {
+                    Ok(body.bytes)
+                } else {
+                    Err(CallError::Remote(io::Error::other(
+                        String::from_utf8_lossy(&body).into_owned(),
+                    )))
+                }
             };
             let entry = pending.replies.lock().unwrap().remove(&id).unwrap();
             let _ = entry.reply.send(result);
@@ -592,6 +605,65 @@ mod tests {
             .map_err(io::Error::from)
             .unwrap();
         assert_eq!(second.as_ref(), b"second");
+    }
+
+    #[tokio::test]
+    async fn discarded_replies_drain_bodies_before_reusing_the_reply_window() {
+        let (mut peer, reader) = tokio::io::duplex(53);
+        let limits = Limits {
+            command: 1024,
+            append: 1024,
+            mesh: 2 * INLINE_FRAME_LEN,
+        };
+        let pending = Pending::default();
+        let permits = Arc::new(Semaphore::new(3));
+        let (completed, completion) = oneshot::channel();
+        let (cancelled, abandoned) = oneshot::channel();
+        let (wanted, wanted_reply) = oneshot::channel();
+        drop(abandoned);
+        for (id, reply, completion_only) in [
+            (1, completed, true),
+            (2, cancelled, false),
+            (3, wanted, false),
+        ] {
+            pending.insert(
+                id,
+                PendingReply {
+                    op: Op::MeshRequest,
+                    completion_only,
+                    reply,
+                    _permit: permits.clone().try_acquire_owned().unwrap(),
+                    expires: Instant::now(),
+                },
+            );
+        }
+        let send = async move {
+            let unused = [0x42; INLINE_FRAME_LEN + 1];
+            let mut frame = SessionFrame::default();
+            frame.write(&mut peer, 1, 0, &unused).await.unwrap();
+            frame.write(&mut peer, 2, 1, &unused).await.unwrap();
+            frame.write(&mut peer, 3, 0, b"wanted").await.unwrap();
+        };
+        let ((), end) = tokio::join!(send, Client::read_replies(reader, limits, &pending));
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert!(
+            completion
+                .await
+                .unwrap()
+                .map_err(io::Error::from)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            wanted_reply
+                .await
+                .unwrap()
+                .map_err(io::Error::from)
+                .unwrap(),
+            "wanted"
+        );
+        assert_eq!(permits.available_permits(), 3);
+        assert!(pending.replies.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

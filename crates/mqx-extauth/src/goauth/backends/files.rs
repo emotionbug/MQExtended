@@ -1,7 +1,6 @@
 //! go-auth's files backend and the ACL checker reused by JWT files mode.
 
 use std::{
-    borrow::Cow,
     collections::HashMap,
     fs::File,
     io::{self, BufRead, BufReader},
@@ -14,14 +13,14 @@ use crate::backend::LoadError;
 
 use super::super::{
     backend::{Backend, BackendError, Hasher, Init, Log},
-    topics,
+    hashing, topics,
 };
 
 const READ: i32 = 1;
 const WRITE: i32 = 2;
 const READWRITE: i32 = 3;
 const SUBSCRIBE: i32 = 4;
-const DENY: i32 = 0x11;
+const DENY: u8 = 1;
 
 pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError> {
     // backends/files.go: NewFiles tests the original `files_register`
@@ -78,12 +77,7 @@ impl Backend for Files {
             else {
                 return Ok(false);
             };
-            let hasher = self.hasher.clone();
-            let password = password.to_vec();
-            let matched =
-                tokio::task::spawn_blocking(move || hasher.compare_bytes(&password, &saved))
-                    .await
-                    .map_err(|err| BackendError::new(err.to_string()))?;
+            let matched = hashing::verify(&self.hasher, password, saved).await?;
             if !matched {
                 self.checker
                     .log
@@ -124,18 +118,26 @@ pub(crate) struct Checker {
 #[derive(Default)]
 struct State {
     users: HashMap<String, User>,
-    common: Vec<Rule>,
+    common: Rules,
 }
 
 #[derive(Default)]
 struct User {
     password: Option<Arc<[u8]>>,
-    rules: Vec<Rule>,
+    rules: Rules,
 }
 
 struct Rule {
     pattern: String,
-    access: i32,
+    mask: u8,
+}
+
+#[derive(Default)]
+struct Rules {
+    exact: HashMap<String, u8>,
+    by_root: HashMap<String, Vec<Rule>>,
+    unrooted: Vec<Rule>,
+    dynamic: Vec<Rule>,
 }
 
 impl Checker {
@@ -228,7 +230,11 @@ impl Checker {
         // Replace the whole snapshot so successful reloads also revoke removed
         // grants, and do not publish a partly parsed snapshot on failure.
         let next = State::load(passwords, acl, log)?;
-        *state.write().unwrap_or_else(|err| err.into_inner()) = next;
+        let old = std::mem::replace(
+            &mut *state.write().unwrap_or_else(|err| err.into_inner()),
+            next,
+        );
+        drop(old);
         Ok(())
     }
 
@@ -245,39 +251,23 @@ impl Checker {
             return self.allow_without_acl;
         }
         let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-        let personal = state
-            .users
-            .get(username)
-            .map_or(&[][..], |user| user.rules.as_slice());
-        let mut granted = false;
-        for (rule, common) in personal
-            .iter()
-            .map(|rule| (rule, false))
-            .chain(state.common.iter().map(|rule| (rule, true)))
-        {
-            if rule.access != DENY
-                && (granted
-                    || !(rule.access == READWRITE
-                        || access == rule.access
-                        || access == SUBSCRIBE && topic != "#" && rule.access == READ))
-            {
-                continue;
-            }
-            let pattern = if common {
-                substitute(
-                    substitute(Cow::Borrowed(&rule.pattern), "%c", client_id),
-                    "%u",
-                    username,
-                )
-            } else {
-                Cow::Borrowed(rule.pattern.as_str())
+        let root = topic.split('/').next().unwrap_or_default();
+        let grants = (1 << READWRITE)
+            | match access {
+                READ | WRITE => 1 << access,
+                SUBSCRIBE if topic != "#" => (1 << SUBSCRIBE) | (1 << READ),
+                SUBSCRIBE => 1 << SUBSCRIBE,
+                _ => 0,
             };
-            if topics::matches(&pattern, topic) {
-                if rule.access == DENY {
-                    return false;
-                }
-                granted = true;
-            }
+        let mut granted = false;
+        if state.users.get(username).is_some_and(|user| {
+            user.rules
+                .denies(username, topic, root, client_id, grants, &mut granted)
+        }) || state
+            .common
+            .denies(username, topic, root, client_id, grants, &mut granted)
+        {
+            return false;
         }
         granted
     }
@@ -292,12 +282,92 @@ impl Drop for Checker {
     }
 }
 
-fn substitute<'a>(pattern: Cow<'a, str>, token: &str, value: &str) -> Cow<'a, str> {
-    if pattern.contains(token) {
-        Cow::Owned(pattern.replace(token, value))
-    } else {
-        pattern
+impl Rules {
+    fn add(&mut self, rule: Rule, expand: bool) {
+        if expand && (rule.pattern.contains("%c") || rule.pattern.contains("%u")) {
+            self.dynamic.push(rule);
+        } else if rule
+            .pattern
+            .split('/')
+            .any(|level| matches!(level, "+" | "#"))
+        {
+            let root = rule.pattern.split('/').next().unwrap_or_default();
+            if matches!(root, "+" | "#") {
+                self.unrooted.push(rule);
+            } else if let Some(bucket) = self.by_root.get_mut(root) {
+                bucket.push(rule);
+            } else {
+                self.by_root.insert(root.to_owned(), vec![rule]);
+            }
+        } else {
+            *self.exact.entry(rule.pattern).or_default() |= rule.mask;
+        }
     }
+
+    fn denies(
+        &self,
+        username: &str,
+        topic: &str,
+        root: &str,
+        client_id: &str,
+        grants: u8,
+        granted: &mut bool,
+    ) -> bool {
+        if let Some(&mask) = self.exact.get(topic) {
+            if mask & DENY != 0 {
+                return true;
+            }
+            *granted |= mask & grants != 0;
+        }
+        for rule in self
+            .by_root
+            .get(root)
+            .into_iter()
+            .flatten()
+            .chain(&self.unrooted)
+        {
+            if (!*granted && rule.mask & grants != 0 || rule.mask & DENY != 0)
+                && topics::matches(&rule.pattern, topic)
+            {
+                if rule.mask & DENY != 0 {
+                    return true;
+                }
+                *granted = true;
+            }
+        }
+        let mut client = String::new();
+        let mut user = String::new();
+        for rule in &self.dynamic {
+            if !*granted && rule.mask & grants != 0 || rule.mask & DENY != 0 {
+                let pattern = substitute(&mut client, &rule.pattern, "%c", client_id);
+                let pattern = substitute(&mut user, pattern, "%u", username);
+                if topics::matches(pattern, topic) {
+                    if rule.mask & DENY != 0 {
+                        return true;
+                    }
+                    *granted = true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn substitute<'a>(output: &'a mut String, pattern: &'a str, token: &str, value: &str) -> &'a str {
+    let mut parts = pattern.split(token);
+    let first = parts.next().unwrap_or_default();
+    let Some(second) = parts.next() else {
+        return first;
+    };
+    output.clear();
+    output.push_str(first);
+    output.push_str(value);
+    output.push_str(second);
+    for part in parts {
+        output.push_str(value);
+        output.push_str(part);
+    }
+    output
 }
 
 impl State {
@@ -354,7 +424,7 @@ impl State {
                     username.to_owned(),
                     User {
                         password: Some(hash.into()),
-                        rules: Vec::new(),
+                        rules: Rules::default(),
                     },
                 );
                 count += 1;
@@ -408,34 +478,34 @@ impl State {
                     let word = fields.next().ok_or_else(format_error)?;
                     let rule = if fields.next().is_none() {
                         Rule {
-                            access: READWRITE,
+                            mask: 1 << READWRITE,
                             pattern: word.to_owned(),
                         }
                     } else {
                         // Go uses ASCII space to split explicit permissions.
                         let (permission, pattern) =
                             rest.split_once(' ').ok_or_else(format_error)?;
-                        let access = match permission {
-                            "read" => READ,
-                            "write" => WRITE,
-                            "readwrite" => READWRITE,
-                            "subscribe" => SUBSCRIBE,
+                        let mask = match permission {
+                            "read" => 1 << READ,
+                            "write" => 1 << WRITE,
+                            "readwrite" => 1 << READWRITE,
+                            "subscribe" => 1 << SUBSCRIBE,
                             "deny" => DENY,
                             _ => return Err(format_error()),
                         };
                         Rule {
-                            access,
+                            mask,
                             pattern: pattern.trim().to_owned(),
                         }
                     };
                     match (&current, prefix) {
-                        (_, "pattern") | (CurrentUser::None, _) => self.common.push(rule),
+                        (_, "pattern") | (CurrentUser::None, _) => self.common.add(rule, true),
                         (CurrentUser::Known(user), _) => self
                             .users
                             .get_mut(user)
                             .expect("registered user")
                             .rules
-                            .push(rule),
+                            .add(rule, false),
                         (CurrentUser::Unknown, _) => continue,
                     }
                     count += 1;
@@ -491,7 +561,7 @@ fn scan_line(scanner: &mut BufReader<File>, line: &mut Vec<u8>) -> io::Result<bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::goauth::{backend::Level, hashing};
+    use crate::goauth::backend::Level;
 
     // test-files/acls and associated cases in backends/files/files_test.go.
     const ACLS: &str = "\
@@ -641,6 +711,60 @@ pattern read test/%c
                     .unwrap()
                     .check_acl("unknown", "any", "id", WRITE),
                 allow
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_acl_combines_permissions_and_preserves_wildcard_and_pattern_quirks() {
+        let dir = tempdir();
+        let acl = fixture(
+            &dir,
+            "indexed",
+            "\
+topic read shared/exact
+topic write shared/exact
+topic read other/#
+topic read odd/#/tail
+pattern deny identity/%c
+pattern read identity/%u
+user name
+topic write identity/name
+topic read literal/%u
+topic deny shared/exact
+",
+        );
+        let checker = Checker::from_acl(&acl, log()).unwrap();
+        {
+            let state = checker.state.read().unwrap();
+            assert_eq!(
+                state.common.exact["shared/exact"],
+                (1 << READ) | (1 << WRITE)
+            );
+            assert_eq!(state.common.by_root["other"].len(), 1);
+            assert_eq!(state.common.by_root["odd"].len(), 1);
+            assert_eq!(state.common.dynamic.len(), 2);
+            assert_eq!(state.users["name"].rules.exact["literal/%u"], 1 << READ);
+        }
+        for (user, topic, client, access, allowed) in [
+            ("nobody", "shared/exact", "id", READ, true),
+            ("nobody", "shared/exact", "id", WRITE, true),
+            ("nobody", "shared/exact", "id", SUBSCRIBE, true),
+            ("name", "shared/exact", "id", WRITE, false),
+            ("name", "identity/name", "%u", WRITE, false),
+            ("name", "identity/name", "id", WRITE, true),
+            ("name", "identity/name", "id", READ, true),
+            ("name", "literal/%u", "id", READ, true),
+            ("name", "literal/name", "id", READ, false),
+            ("name", "odd/#/tail", "id", READ, true),
+            ("name", "odd", "id", READ, true),
+            ("name", "odd/x/tail", "id", READ, false),
+            ("name", "other/x", "id", READ, true),
+        ] {
+            assert_eq!(
+                checker.check_acl(user, topic, client, access),
+                allowed,
+                "{topic}"
             );
         }
     }

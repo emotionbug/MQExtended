@@ -1,7 +1,7 @@
 use super::{
-    DynamicSecurityConfig, ExternalPluginConfig, ListenerConfig, ListenerProtocol, ParseError,
-    ParseResult, Parser, Path, PathBuf, ServerConfig, ServerError, Value, empty, member, required,
-    unsupported,
+    Arc, BTreeSet, DynamicSecurityConfig, ExternalPluginConfig, ListenerConfig, ListenerProtocol,
+    ParseError, ParseResult, Parser, Path, PathBuf, ServerConfig, ServerError, Value, empty,
+    member, required, unsupported,
 };
 
 /// Startup-only file callbacks declared through the plugin directives.
@@ -153,10 +153,10 @@ fn check_paths<const N: usize>(name: &str, paths: [Option<&Path>; N]) -> Result<
 }
 
 pub(super) struct Plugin {
-    name: Option<String>,
+    name: Option<Arc<str>>,
     kind: Kind,
     global: bool,
-    listeners: Vec<usize>,
+    listeners: BTreeSet<usize>,
 }
 
 pub(super) struct Reference {
@@ -317,7 +317,7 @@ impl Parser {
         let index = self.load_plugin(value.name, name, path)?;
         let loaded = &mut self.plugins[index];
         if let Some(listener) = listener {
-            loaded.listeners.push(listener);
+            loaded.listeners.insert(listener);
         } else {
             loaded.global = name.is_none();
         }
@@ -337,23 +337,18 @@ impl Parser {
 
     fn attach_plugin(&mut self, name: &str, listener: usize) -> ParseResult<()> {
         let index = self
-            .find_plugin(name)
+            .named_plugins
+            .get(name)
+            .copied()
             .ok_or_else(|| format!("Plugin '{name}' is not declared."))?;
         let loaded = &mut self.plugins[index];
-        if loaded.listeners.contains(&listener) {
+        if !loaded.listeners.insert(listener) {
             if matches!(&loaded.kind, Kind::DynamicSecurity { .. }) {
                 return Err("Dynamic security plugin can currently only be loaded once.".into());
             }
             return Err(format!("Plugin '{name}' is already attached to this listener.").into());
         }
-        loaded.listeners.push(listener);
         Ok(())
-    }
-
-    fn find_plugin(&self, name: &str) -> Option<usize> {
-        self.plugins
-            .iter()
-            .position(|plugin| plugin.name.as_deref() == Some(name))
     }
 
     fn load_plugin(
@@ -363,7 +358,7 @@ impl Parser {
         path: &str,
     ) -> ParseResult<usize> {
         if let Some(name) = name
-            && self.find_plugin(name).is_some()
+            && self.named_plugins.contains_key(name)
         {
             return Err(format!("Duplicate plugin name '{name}'.").into());
         }
@@ -399,11 +394,15 @@ impl Parser {
             },
         };
         let index = self.plugins.len();
+        let name = name.map(Arc::from);
+        if let Some(name) = &name {
+            self.named_plugins.insert(Arc::clone(name), index);
+        }
         self.plugins.push(Plugin {
-            name: name.map(str::to_owned),
+            name,
             kind,
             global: false,
-            listeners: Vec::new(),
+            listeners: BTreeSet::new(),
         });
         Ok(index)
     }
@@ -440,11 +439,7 @@ impl Parser {
                     "Plugin '{label}' requires an active listener."
                 )));
             }
-            let local = if config.local_only {
-                &[][..]
-            } else {
-                plugin.listeners.as_slice()
-            };
+            let local = (!config.local_only).then_some(&plugin.listeners);
             match plugin.kind {
                 Kind::DynamicSecurity {
                     config_file,
@@ -467,40 +462,37 @@ impl Parser {
                         // callbacks first; mosquitto.c loads v5 plugins before built-ins.
                         before_file: plugin.global || config.per_listener_settings,
                     };
-                    for (index, listener) in config.listeners.iter_mut().enumerate() {
-                        if plugin.global || local.contains(&index) {
-                            listener.dynamic_security = Some(dynamic.clone());
-                        }
-                    }
+                    apply_to_listeners(config, plugin.global, local, |listener| {
+                        listener.dynamic_security = Some(dynamic.clone());
+                        Ok(())
+                    })?;
                     config.dynamic_security = Some(dynamic);
                 }
                 Kind::SparkplugAware => {
-                    for (index, listener) in config.listeners.iter_mut().enumerate() {
-                        if plugin.global || local.contains(&index) {
-                            if listener.sparkplug_aware {
-                                return Err(ServerError::Arguments(format!(
-                                    "Cannot combine overlapping sparkplug-aware plugins on listener {}.",
-                                    listener.port,
-                                )));
-                            }
-                            listener.sparkplug_aware = true;
+                    apply_to_listeners(config, plugin.global, local, |listener| {
+                        if listener.sparkplug_aware {
+                            return Err(ServerError::Arguments(format!(
+                                "Cannot combine overlapping sparkplug-aware plugins on listener {}.",
+                                listener.port,
+                            )));
                         }
-                    }
+                        listener.sparkplug_aware = true;
+                        Ok(())
+                    })?;
                     config.sparkplug_aware |= plugin.global;
                 }
                 Kind::External(external) => {
                     let id = config.external_plugins.len();
-                    for (index, listener) in config.listeners.iter_mut().enumerate() {
-                        if plugin.global || local.contains(&index) {
-                            if listener.external_plugin.is_some() {
-                                return Err(ServerError::Arguments(format!(
-                                    "Cannot combine two auth plugins on listener {}.",
-                                    listener.port,
-                                )));
-                            }
-                            listener.external_plugin = Some(id);
+                    apply_to_listeners(config, plugin.global, local, |listener| {
+                        if listener.external_plugin.is_some() {
+                            return Err(ServerError::Arguments(format!(
+                                "Cannot combine two auth plugins on listener {}.",
+                                listener.port,
+                            )));
                         }
-                    }
+                        listener.external_plugin = Some(id);
+                        Ok(())
+                    })?;
                     config.external_plugins.push(external);
                     // broker_control.c: add_plugin_info skips plugins without a
                     // name, which v2-v4 libraries never set.
@@ -539,9 +531,9 @@ impl Parser {
                     if plugin.global {
                         apply(&mut config.security.file_plugins)?;
                     } else {
-                        for &index in local {
-                            apply(&mut config.listeners[index].security.file_plugins)?;
-                        }
+                        apply_to_listeners(config, false, local, |listener| {
+                            apply(&mut listener.security.file_plugins)
+                        })?;
                     }
                 }
             }
@@ -551,4 +543,24 @@ impl Parser {
         }
         config.validate_plugins()
     }
+}
+
+fn apply_to_listeners(
+    config: &mut ServerConfig,
+    global: bool,
+    local: Option<&BTreeSet<usize>>,
+    mut apply: impl FnMut(&mut ListenerConfig) -> Result<(), ServerError>,
+) -> Result<(), ServerError> {
+    if global {
+        for listener in &mut config.listeners {
+            apply(listener)?;
+        }
+    } else if let Some(local) = local {
+        // Match the previous full scan's listener order, even for a mix of
+        // inline declarations and named references resolved after parsing.
+        for &index in local {
+            apply(&mut config.listeners[index])?;
+        }
+    }
+    Ok(())
 }

@@ -65,6 +65,25 @@ fn request(action: &str, path: &[&str], body: impl Into<Vec<u8>>) -> Request {
         mqtt: false,
     }
 }
+#[test]
+fn lambda_rejects_a_nul_in_the_ca_path() {
+    let config = serde_json::from_value(json!({
+        "origin": "https://localhost:9443",
+        "region": REGION,
+        "ca_file": "lambda\0ca.pem",
+        "credentials": {"access_key_id_env":"MQX_TEST_ACCESS", "secret_access_key_env":"MQX_TEST_SECRET"},
+        "bindings": [{"authorizer_name":"signed", "function_arn":ARN}],
+    }))
+    .unwrap();
+    assert!(matches!(
+        Client::load_with(config, Path::new("."), |name| match name {
+            "MQX_TEST_ACCESS" => Some(ACCESS.into()),
+            "MQX_TEST_SECRET" => Some(SECRET.into()),
+            _ => None,
+        }),
+        Err("Cannot load configured Lambda CA file")
+    ));
+}
 
 impl Fixture {
     async fn start() -> Self {
@@ -516,8 +535,7 @@ async fn websocket_and_http_share_authorizer_but_not_unrelated_credentials() {
             .publish_http(
                 &fixture.broker,
                 request("Publish", &["topics", "fixture", topic], b"data"),
-                &uri,
-                &headers,
+                http_input(&uri, &headers).unwrap(),
                 &connection,
             )
             .await;
@@ -529,7 +547,14 @@ async fn websocket_and_http_share_authorizer_but_not_unrelated_credentials() {
     let uri: Uri = format!("/topics/fixture/allowed?{query}&X-Amz-Credential=bad")
         .parse()
         .unwrap();
-    assert!(has_aws_auth(&uri, &headers));
+    assert!(http_input(&uri, &headers).is_err());
+    for target in [
+        "/topics/fixture/allowed?token=one&%74oken=two",
+        "/topics/fixture/allowed?%78-amz-security-token=bad",
+        "/topics/fixture/allowed?token=%0",
+    ] {
+        assert!(http_input(&Uri::from_static(target), &headers).is_err());
+    }
     let test = request("TestInvokeAuthorizer", &["authorizer","signed","test"], json!({
         "token":TOKEN, "tokenSignature":fixture.signed_token, "mqttContext":{"username":"rejected-user"},
     }).to_string());
@@ -579,8 +604,7 @@ async fn http_authorizer_accepts_a_url_encoded_signature_header() {
         .publish_http(
             &fixture.broker,
             request("Publish", &["topics", "fixture", "allowed"], b"data"),
-            &uri,
-            &headers,
+            http_input(&uri, &headers).unwrap(),
             &connection,
         )
         .await;

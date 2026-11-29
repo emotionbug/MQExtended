@@ -291,6 +291,42 @@ async fn step_functions_opensearch_and_location_wire_requests() {
 }
 
 #[tokio::test]
+async fn timestream_discovery_obeys_the_same_send_gate_as_delivery() {
+    use tokio::io::AsyncReadExt as _;
+
+    let capture = Capture::new(&[TIMESTREAM, CELL]).await;
+    let mut binding = bind("timestream", "iot");
+    binding["secondary_resource"] = json!("events");
+    binding["endpoint"] = json!(CELL);
+    let connectors = connectors(&capture, vec![binding]);
+    let action = json!({"timestream": {
+        "roleArn": ROLE, "databaseName": "iot", "tableName": "events",
+        "dimensions": [{"name": "device", "value": "test-01"}],
+    }});
+    let (result, received) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            connectors.deliver_guarded(
+                dispatch(action, br#"{"temperature":22.5}"#),
+                || false,
+                None
+            ),
+            async {
+                let mut tls = capture.stream().await;
+                Pin::new(&mut tls).accept().await.unwrap();
+                tls.read_u8().await
+            },
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(DeliveryError::NotApproved)));
+    assert!(
+        received.is_err(),
+        "a fenced action sent a discovery request"
+    );
+}
+
+#[tokio::test]
 async fn timestream_requires_discovery_to_confirm_the_approved_cell_and_caches_it() {
     const DISCOVERED: &[u8] = br#"{"Endpoints":[{"Address":"ingest-cell1.timestream.us-east-1.amazonaws.com","CachePeriodInMinutes":15}]}"#;
     const UNAPPROVED: &[u8] = br#"{"Endpoints":[{"Address":"ingest-cell2.timestream.us-east-1.amazonaws.com","CachePeriodInMinutes":15}]}"#;

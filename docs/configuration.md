@@ -73,8 +73,10 @@ positive process-wide allocation limit is unsupported. `retry_interval`
 The main file is applied first, followed by the `.json` files under
 `include_dir`, sorted by filename using case-insensitive comparison with a
 case-sensitive tie-breaker at each byte. Other extensions are ignored and
-includes cannot be nested. Listener, plugin, and bridge arrays append across
-files. Most root scalars can be overridden by a later file; `aws_iot_config`,
+includes cannot be nested. The main file and every included file must be
+regular files and together may total up to 64 MiB. Listener, plugin, and
+bridge arrays append across files. Most root scalars can be overridden by a
+later file; `aws_iot_config`,
 `storage_kms`, `auto_recover`, `auto_recover_timeout`, root `auto_id_prefix`,
 `log_timestamp_format`, `pid_file`, `persistence_file`, and `persistence_location`
 can each be set only once. Setting `per_listener_settings` to `true` in any

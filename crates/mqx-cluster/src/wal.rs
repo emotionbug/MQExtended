@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use mqx_atrest::{DataKey, OVERHEAD};
 use openraft::alias::{EntryOf, VoteOf};
 use openraft::entry::RaftEntry;
@@ -374,7 +374,7 @@ impl RaftLogStorage<Types> for Wal {
         let count = encoded.len() as u64;
         log.log.append(encoded)?;
         log.log.flush(true, Some(Flushed::Raft(callback)))?;
-        log.appended_entries += count;
+        log.appended_entries = log.appended_entries.saturating_add(count);
         Ok(())
     }
 
@@ -443,11 +443,23 @@ impl EntryBytes {
         Ok(Self::Encrypted(key.seal(&entry_aad(id), body)?.into()))
     }
 
-    fn open(&self, id: LogId, key: &DataKey) -> io::Result<Self> {
+    fn open(self, id: LogId, key: &DataKey) -> io::Result<Self> {
         let Self::Encrypted(sealed) = self else {
             return Err(denied("plaintext cluster WAL entry in an encrypted store"));
         };
-        Ok(Self::Plain(key.open(&entry_aad(id), sealed)?.into()))
+        let aad = entry_aad(id);
+        let plain = match sealed.try_into_mut() {
+            Ok(mut body) => {
+                // A cold read owns this allocation. Cached data is shared and
+                // must stay sealed for other readers.
+                let plain = key.open_in_place(&aad, &mut body)?;
+                body.truncate(plain.end);
+                body.advance(plain.start);
+                body.freeze()
+            }
+            Err(shared) => key.open(&aad, &shared)?.into(),
+        };
+        Ok(Self::Plain(plain))
     }
 
     fn logical_len(&self, encrypted: bool) -> io::Result<usize> {
@@ -477,7 +489,7 @@ impl EntryBytes {
         }
     }
 
-    fn entry(&self, id: LogId, key: Option<&DataKey>) -> io::Result<Entry> {
+    fn entry(self, id: LogId, key: Option<&DataKey>) -> io::Result<Entry> {
         if let Some(key) = key {
             let entry: Entry = decode(self.open(id, key)?.payload()?)?;
             if entry.log_id() != id {
@@ -847,6 +859,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn encrypted_wal_opens_cold_records_in_place_without_changing_cached_ciphertext() {
+        let key = DataKey::new(&[11; 32]);
+        let entry = app_entry(1, 0);
+        let encoded = version::encode(&entry, 2, true).unwrap();
+        let sealed = EntryBytes::seal(entry.log_id, &key, &encoded).unwrap();
+        let EntryBytes::Encrypted(ciphertext) = &sealed else {
+            unreachable!()
+        };
+        let start = ciphertext.as_ptr() as usize;
+        let allocation = start..start + ciphertext.len();
+        let EntryBytes::Plain(shared) = sealed.clone().open(entry.log_id, &key).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(shared, encoded);
+        assert!(!allocation.contains(&(shared.as_ptr() as usize)));
+        let EntryBytes::Plain(owned) = sealed.open(entry.log_id, &key).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(owned, encoded);
+        assert!(allocation.contains(&(owned.as_ptr() as usize)));
+    }
+
     #[tokio::test]
     async fn encrypted_wal_keeps_bodies_private_and_authenticates_uncommitted_tail_on_open() {
         use openraft::EntryPayload;
@@ -900,7 +935,11 @@ mod tests {
         let sealed = EntryBytes::seal(entry.log_id, &key, &encoded).unwrap();
         assert_eq!(sealed.logical_len(true).unwrap(), encoded.len());
         assert_eq!(
-            sealed.entry(entry.log_id, Some(&key)).unwrap().log_id,
+            sealed
+                .clone()
+                .entry(entry.log_id, Some(&key))
+                .unwrap()
+                .log_id,
             entry.log_id
         );
         for wrong_id in [
@@ -915,12 +954,16 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                sealed.entry(wrong_id, Some(&key)).unwrap_err().kind(),
+                sealed
+                    .clone()
+                    .entry(wrong_id, Some(&key))
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::PermissionDenied
             );
         }
         assert_eq!(
-            sealed.entry(entry.log_id, None).unwrap_err().kind(),
+            sealed.clone().entry(entry.log_id, None).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(

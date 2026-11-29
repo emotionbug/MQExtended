@@ -524,7 +524,11 @@ impl<S: TransportIo> AsyncRead for Replay<S> {
         }
         let len = buf.remaining().min(self.prefix.len());
         buf.put_slice(&self.prefix[..len]);
-        self.prefix.advance(len);
+        if len == self.prefix.len() {
+            self.prefix.clear();
+        } else {
+            self.prefix.advance(len);
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -561,11 +565,51 @@ impl<S: TransportIo> AsyncWrite for Replay<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::PeerAddress;
+    use super::{PeerAddress, Replay};
 
     #[test]
     fn proxied_unix_source_is_shown_with_port_zero() {
         let peer = PeerAddress::Unix(b"/tmp/sock".to_vec().into_boxed_slice());
         assert_eq!(peer.to_string(), "/tmp/sock:0");
+    }
+
+    #[tokio::test]
+    async fn proxy_replay_releases_its_allocation_as_soon_as_it_is_drained() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use bytes::Bytes;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+        struct Prefix(Arc<AtomicBool>);
+
+        impl AsRef<[u8]> for Prefix {
+            fn as_ref(&self) -> &[u8] {
+                b"abc"
+            }
+        }
+
+        impl Drop for Prefix {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let (stream, mut peer) = duplex(8);
+        peer.write_all(b"d").await.unwrap();
+        let mut replay = Replay {
+            stream,
+            prefix: Bytes::from_owner(Prefix(released.clone())),
+        };
+        let mut prefix = [0; 2];
+        replay.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"ab");
+        assert!(!released.load(Ordering::Relaxed));
+        assert_eq!(replay.read_u8().await.unwrap(), b'c');
+        assert!(released.load(Ordering::Relaxed));
+        assert_eq!(replay.read_u8().await.unwrap(), b'd');
     }
 }

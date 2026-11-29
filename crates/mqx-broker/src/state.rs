@@ -45,8 +45,8 @@ use crate::{
     BrokerConfig, ReloadableLimits,
     inbox::{
         Ack, Delivery, Inbox, Message, Offer, OfflineQueue, Outbound, OutboundPrefix,
-        PublishProperty, Publisher, Receive, expire_queued_message, schedule_queue_expiry,
-        trim_queue,
+        PublishProperty, Publisher, Receive, expire_queued_message, queue_expiry_tick,
+        queue_message_expiry, trim_queue,
     },
     iot::{self as aws, MqttScope},
     persistence::PendingImport,
@@ -540,6 +540,10 @@ pub(crate) struct State {
     last_message: u64,
     sessions: BTreeMap<Arc<str>, Session>,
     #[serde(skip)]
+    active_nodes: BTreeMap<u64, BTreeSet<Arc<str>>>,
+    #[serde(skip)]
+    active_users: BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+    #[serde(skip)]
     bridges: BTreeMap<Arc<str>, Arc<str>>,
     #[serde(skip)]
     normal: SubscriptionIndex<Arc<str>, Subscription>,
@@ -547,6 +551,8 @@ pub(crate) struct State {
     shared: SubscriptionIndex<Arc<str>, SharedKey>,
     last_subscription: u64,
     groups: BTreeMap<SharedKey, SharedGroup>,
+    #[serde(skip)]
+    subscriptions: [usize; 2],
     retained: Retained,
     expirations: BTreeMap<(Duration, Epoch), Arc<str>>,
     #[serde(default)]
@@ -603,38 +609,65 @@ pub(crate) struct State {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct QueueExpiry {
     #[serde(skip)]
-    sessions: BTreeSet<Arc<str>>,
+    sessions: BTreeMap<Arc<str>, Duration>,
+    #[serde(skip)]
+    deadlines: BTreeSet<(Duration, Arc<str>)>,
     at: Option<Duration>,
 }
 
 impl QueueExpiry {
-    fn track(&mut self, id: &Arc<str>, at: Duration) {
-        if !self.sessions.contains(id) {
-            self.sessions.insert(id.clone());
+    fn update(&mut self, session: &Session) {
+        let id = &session.publisher.id;
+        let at = session
+            .inbox
+            .as_ref()
+            .and_then(Inbox::next_expiry)
+            .into_iter()
+            .chain(session.next_pending_expiry())
+            .min();
+        if self.sessions.get(id).copied() == at {
+            return;
         }
-        self.at = Some(self.at.map_or(at, |previous| previous.min(at)));
+        if let Some(at) = at {
+            if let Some(old) = self.sessions.insert(id.clone(), at) {
+                let removed = self.deadlines.remove(&(old, id.clone()));
+                debug_assert!(removed, "scheduled session must have its old deadline");
+            }
+            self.deadlines.insert((at, id.clone()));
+            let tick = queue_expiry_tick(at);
+            self.at = Some(self.at.map_or(tick, |previous| previous.min(tick)));
+        } else {
+            self.remove(id);
+        }
     }
 
     fn remove(&mut self, id: &str) {
-        self.sessions.remove(id);
+        if let Some((id, at)) = self.sessions.remove_entry(id) {
+            let removed = self.deadlines.remove(&(at, id));
+            debug_assert!(removed, "scheduled session must have a deadline");
+        }
         if self.sessions.is_empty() {
             self.at = None;
         }
     }
 
-    fn update(&mut self, session: &Session) {
-        if let Some(at) = session.inbox.as_ref().and_then(Inbox::next_expiry) {
-            self.track(&session.publisher.id, at);
-        } else if session.pending.is_empty() {
-            self.remove(&session.publisher.id);
+    fn take_due(&mut self, now: Duration) -> BTreeSet<Arc<str>> {
+        // Process due sessions in client ID order, as in the full sweep.
+        let mut due = BTreeSet::new();
+        while self.deadlines.first().is_some_and(|(at, _)| *at <= now) {
+            let Some((at, id)) = self.deadlines.pop_first() else {
+                debug_assert!(false, "due deadline must still be present");
+                break;
+            };
+            if self.sessions.get(&id) == Some(&at) {
+                self.sessions.remove(&id);
+                due.insert(id);
+            } else {
+                debug_assert!(false, "deadline must match its tracked session");
+            }
         }
-    }
-
-    fn track_pending(&mut self, session: &Session, message: &Message) {
-        schedule_queue_expiry(&mut self.at, message);
-        if !self.sessions.contains(&session.publisher.id) {
-            self.sessions.insert(session.publisher.id.clone());
-        }
+        self.at = self.deadlines.first().map(|(at, _)| queue_expiry_tick(*at));
+        due
     }
 }
 
@@ -663,6 +696,8 @@ struct Session {
     pending: VecDeque<PendingDelivery>,
     #[serde(skip)]
     pending_bytes: usize,
+    #[serde(skip)]
+    pending_deadlines: BTreeMap<Duration, usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     username_verified: bool,
 }
@@ -690,6 +725,46 @@ impl Session {
             && self.v5.is_none()
             && self.persistent()
             && self.owner.is_some_and(|owner| owner != Owner::LOCAL)
+    }
+
+    fn next_pending_expiry(&self) -> Option<Duration> {
+        self.pending_deadlines.first_key_value().map(|(&at, _)| at)
+    }
+
+    fn pop_pending(&mut self) -> PendingDelivery {
+        let pending = self.pending.pop_front().unwrap();
+        let message = &pending.packet.message;
+        let bytes = message.payload.len();
+        debug_assert!(
+            self.pending_bytes >= bytes,
+            "queued payload must be accounted for"
+        );
+        self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
+        Self::remove_pending_deadline(&mut self.pending_deadlines, queue_message_expiry(message));
+        pending
+    }
+
+    fn remove_pending_deadline(deadlines: &mut BTreeMap<Duration, usize>, at: Duration) {
+        let Some(count) = deadlines.get_mut(&at) else {
+            debug_assert!(false, "queued payload must have a deadline");
+            return;
+        };
+        debug_assert!(*count > 0, "pending deadline must have a live entry");
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            deadlines.remove(&at);
+        }
+    }
+
+    fn rebuild_pending_index(&mut self) {
+        self.pending_bytes = 0;
+        self.pending_deadlines.clear();
+        for pending in &self.pending {
+            let message = &pending.packet.message;
+            self.pending_bytes = self.pending_bytes.saturating_add(message.payload.len());
+            let at = queue_message_expiry(message);
+            increment_index_count(self.pending_deadlines.entry(at).or_default());
+        }
     }
 }
 
@@ -1175,10 +1250,75 @@ impl State {
     }
 
     pub(crate) fn owned_leases(&self, owner: Owner) -> impl Iterator<Item = (&Arc<str>, Epoch)> {
-        self.sessions
-            .iter()
-            .filter(move |(_, session)| session.owner == Some(owner))
-            .map(|(id, session)| (id, session.epoch))
+        self.active_nodes
+            .get(&owner.node)
+            .into_iter()
+            .flatten()
+            .filter_map(move |id| {
+                let session = self.sessions.get(id);
+                debug_assert!(
+                    session.is_some_and(|session| session
+                        .owner
+                        .is_some_and(|active| active.node == owner.node)),
+                    "owner index must contain live sessions on the indexed node"
+                );
+                let session = session?;
+                (session.owner == Some(owner)).then_some((id, session.epoch))
+            })
+    }
+
+    fn index_owner(
+        nodes: &mut BTreeMap<u64, BTreeSet<Arc<str>>>,
+        users: &mut BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+        owner: Owner,
+        session: &Session,
+    ) {
+        let id = &session.publisher.id;
+        nodes.entry(owner.node).or_default().insert(id.clone());
+        if session.internal_bridge.is_none() {
+            let username = &session.publisher.username;
+            if let Some(ids) = users.get_mut(username.as_deref().unwrap_or("")) {
+                ids.insert(id.clone());
+            } else {
+                users.insert(
+                    username.clone().unwrap_or_default(),
+                    BTreeSet::from([id.clone()]),
+                );
+            }
+        }
+    }
+
+    fn unindex_user(users: &mut BTreeMap<Arc<str>, BTreeSet<Arc<str>>>, session: &Session) {
+        if session.internal_bridge.is_none() {
+            let username = session.publisher.username.as_deref().unwrap_or("");
+            let Some(ids) = users.get_mut(username) else {
+                debug_assert!(false, "active session must have a username bucket");
+                return;
+            };
+            let removed = ids.remove(&session.publisher.id);
+            debug_assert!(removed, "username bucket must contain the active session");
+            if ids.is_empty() {
+                users.remove(username);
+            }
+        }
+    }
+
+    fn unindex_owner(
+        nodes: &mut BTreeMap<u64, BTreeSet<Arc<str>>>,
+        users: &mut BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+        owner: Owner,
+        session: &Session,
+    ) {
+        if let Some(ids) = nodes.get_mut(&owner.node) {
+            let removed = ids.remove(&session.publisher.id);
+            debug_assert!(removed, "node bucket must contain the active session");
+            if ids.is_empty() {
+                nodes.remove(&owner.node);
+            }
+        } else {
+            debug_assert!(false, "active session must have a node bucket");
+        }
+        Self::unindex_user(users, session);
     }
 
     pub(crate) fn offline_lazy_pending(&self, lease: &Lease) -> Option<usize> {
@@ -1228,15 +1368,18 @@ impl State {
             .map(PendingWill::deadline)
             .min();
         for (id, session) in &mut restored.sessions {
+            if let Some(owner) = session.owner {
+                Self::index_owner(
+                    &mut restored.active_nodes,
+                    &mut restored.active_users,
+                    owner,
+                    session,
+                );
+            }
             if let Some(inbox) = &mut session.inbox {
                 inbox.restore_mids();
             }
             if !session.pending.is_empty() {
-                session.pending_bytes = session
-                    .pending
-                    .iter()
-                    .map(|pending| pending.packet.message.payload.len())
-                    .sum();
                 restored.pending_sessions.invalidate(id);
             }
         }
@@ -1272,6 +1415,7 @@ impl State {
                 }
             }
         }
+        restored.subscriptions[0] = normal.len();
         normal.sort_unstable_by_key(|entry| entry.0);
         for (_, path, id, sub) in normal {
             restored
@@ -1281,6 +1425,7 @@ impl State {
             track_dollar_root(&mut restored.dollar_roots, path);
         }
         let mut groups: Vec<_> = restored.groups.iter().collect();
+        restored.subscriptions[1] = groups.iter().map(|(_, group)| group.members.len()).sum();
         groups.sort_unstable_by_key(|(_, group)| group.order);
         for (key, _) in groups {
             restored
@@ -1579,14 +1724,23 @@ impl State {
         // The failed node's sockets are all gone before any will is routed.
         // Persistent subscribers on it get offline queue limits, not an
         // in-flight allowance merely because their disconnect sorts later.
-        let mut lost = Vec::new();
-        for (id, session) in &mut self.sessions {
-            if session.owner.is_some_and(|owner| owner.node == node) {
-                session.owner = None;
-                effects.push(Effect::Takeover(session.epoch));
-                lost.push(id.clone());
+        let Some(mut lost) = self.active_nodes.remove(&node) else {
+            return;
+        };
+        lost.retain(|id| {
+            let Some(session) = self.sessions.get_mut(id) else {
+                debug_assert!(false, "node bucket must contain an existing session");
+                return false;
+            };
+            if session.owner.is_none_or(|owner| owner.node != node) {
+                debug_assert!(false, "indexed session must be active on the lost node");
+                return false;
             }
-        }
+            Self::unindex_user(&mut self.active_users, session);
+            session.owner = None;
+            effects.push(Effect::Takeover(session.epoch));
+            true
+        });
         for id in lost {
             self.lifecycle_disconnect(&id, now, LifecycleEnd::Lost, effects);
             self.offline(id, now, false, effects);
@@ -1657,60 +1811,50 @@ impl State {
         // The saved tick can still name a drained payload. Keep it for
         // deterministic replay; only legacy snapshots need a new minimum.
         let saved_deadline = self.queue_expiry.at;
-        let mut expiry = QueueExpiry {
-            at: saved_deadline,
-            ..QueueExpiry::default()
-        };
+        let mut expiry = QueueExpiry::default();
         for session in self.sessions.values_mut() {
-            let inbox_at = session.inbox.as_mut().and_then(|inbox| {
+            if let Some(inbox) = &mut session.inbox {
                 inbox.restore_expiry();
-                inbox.next_expiry()
-            });
-            if inbox_at.is_none() && session.pending.is_empty() {
-                continue;
             }
-            expiry.sessions.insert(session.publisher.id.clone());
-            if saved_deadline.is_none() {
-                if let Some(at) = inbox_at {
-                    expiry.at = Some(expiry.at.map_or(at, |old| old.min(at)));
-                }
-                for pending in &session.pending {
-                    schedule_queue_expiry(&mut expiry.at, &pending.packet.message);
-                }
-            }
+            session.rebuild_pending_index();
+            expiry.update(session);
         }
-        if expiry.sessions.is_empty() {
-            expiry.at = None;
+        if !expiry.sessions.is_empty() && saved_deadline.is_some() {
+            expiry.at = saved_deadline;
         }
         self.queue_expiry = expiry;
     }
 
     fn expire_queues(&mut self, now: Duration, effects: &mut Vec<Effect>) {
-        let mut queue_expiry = std::mem::take(&mut self.queue_expiry);
-        queue_expiry.at = None;
-        queue_expiry.sessions.retain(|id| {
-            let session = self.sessions.get_mut(id).unwrap();
-            if let Some(inbox) = &mut session.inbox {
-                if inbox.next_expiry().is_some_and(|at| at <= now) {
-                    let expired = inbox.expire(now);
-                    self.persistence_changes += expired;
-                    if expired != 0
-                        && session.owner.is_some()
-                        && session
-                            .internal_bridge
-                            .as_ref()
-                            .is_none_or(|bridge| bridge.online)
-                        && inbox.has_outbound(&self.config)
-                    {
-                        effects.push(Effect::Ready(Lease {
-                            id: id.clone(),
-                            epoch: session.epoch,
-                        }));
-                    }
+        for id in self.queue_expiry.take_due(now) {
+            let Some(session) = self.sessions.get_mut(&id) else {
+                debug_assert!(false, "due queue must belong to an existing session");
+                continue;
+            };
+            if let Some(inbox) = &mut session.inbox
+                && inbox.next_expiry().is_some_and(|at| at <= now)
+            {
+                let expired = inbox.expire(now);
+                self.persistence_changes += expired;
+                if expired != 0
+                    && session.owner.is_some()
+                    && session
+                        .internal_bridge
+                        .as_ref()
+                        .is_none_or(|bridge| bridge.online)
+                    && inbox.has_outbound(&self.config)
+                {
+                    effects.push(Effect::Ready(Lease {
+                        id: id.clone(),
+                        epoch: session.epoch,
+                    }));
                 }
-                if let Some(at) = inbox.next_expiry() {
-                    queue_expiry.at = Some(queue_expiry.at.map_or(at, |previous| previous.min(at)));
-                }
+            }
+            // Pending ACL deliveries were checked at the exact deadline
+            // whenever any queue tick fired, even before their own rounded tick.
+            if session.next_pending_expiry().is_none_or(|at| at > now) {
+                self.queue_expiry.update(session);
+                continue;
             }
             let needs_age = session
                 .pending
@@ -1719,14 +1863,28 @@ impl State {
             let mut first = true;
             let mut first_expired = false;
             session.pending.retain_mut(|pending| {
-                let expired = expire_queued_message(&mut pending.packet.message, now);
+                let message = &mut pending.packet.message;
+                let undated = message.broker_expires.is_none();
+                let expired = expire_queued_message(message, now);
                 if std::mem::take(&mut first) {
                     first_expired = expired;
                 }
-                if !expired {
-                    schedule_queue_expiry(&mut queue_expiry.at, &pending.packet.message);
-                } else {
-                    session.pending_bytes -= pending.packet.message.payload.len();
+                if expired || undated {
+                    let at = queue_message_expiry(message);
+                    Session::remove_pending_deadline(
+                        &mut session.pending_deadlines,
+                        if undated { Duration::ZERO } else { at },
+                    );
+                    if expired {
+                        let bytes = message.payload.len();
+                        debug_assert!(
+                            session.pending_bytes >= bytes,
+                            "queued payload must be accounted for"
+                        );
+                        session.pending_bytes = session.pending_bytes.saturating_sub(bytes);
+                    } else {
+                        increment_index_count(session.pending_deadlines.entry(at).or_default());
+                    }
                 }
                 !expired
             });
@@ -1749,18 +1907,12 @@ impl State {
                 });
             }
             if session.pending.is_empty() {
-                self.pending_sessions.remove(id);
+                self.pending_sessions.remove(&id);
             } else if first_expired || needs_age {
-                self.pending_sessions.invalidate(id);
+                self.pending_sessions.invalidate(&id);
             }
-            !session.pending.is_empty()
-                || session
-                    .inbox
-                    .as_ref()
-                    .and_then(Inbox::next_expiry)
-                    .is_some()
-        });
-        self.queue_expiry = queue_expiry;
+            self.queue_expiry.update(session);
+        }
     }
 
     fn retained_sweep_interval(&self) -> Duration {
@@ -1839,7 +1991,14 @@ impl State {
             return;
         }
         let session = self.sessions.get_mut(&id).unwrap();
-        session.owner = None;
+        if let Some(owner) = session.owner.take() {
+            Self::unindex_owner(
+                &mut self.active_nodes,
+                &mut self.active_users,
+                owner,
+                session,
+            );
+        }
         if !session.pending.is_empty() {
             self.pending_sessions.invalidate(&id);
         }
@@ -2019,6 +2178,16 @@ impl State {
         self.last_epoch += 1;
         let epoch = self.last_epoch;
         self.bind_authorizer(&id, epoch, &mut claim);
+        if let Some(previous) = self.sessions.get(&id)
+            && let Some(owner) = previous.owner
+        {
+            Self::unindex_owner(
+                &mut self.active_nodes,
+                &mut self.active_users,
+                owner,
+                previous,
+            );
+        }
         let session = self.sessions.entry(id.clone()).or_insert_with(|| Session {
             publisher: claim.publisher.clone(),
             epoch,
@@ -2035,6 +2204,7 @@ impl State {
             clean_start: claim.clean_start,
             pending: VecDeque::new(),
             pending_bytes: 0,
+            pending_deadlines: BTreeMap::new(),
             username_verified: false,
         });
         session.publisher = claim.publisher;
@@ -2054,6 +2224,12 @@ impl State {
             self.bridges.insert(bridge.name.clone(), id.clone());
         }
         session.internal_bridge = claim.internal_bridge;
+        Self::index_owner(
+            &mut self.active_nodes,
+            &mut self.active_users,
+            owner,
+            session,
+        );
         session.clean_start = claim.clean_start;
         if let Some(inbox) = &mut session.inbox {
             inbox.reset_bridge_mids();
@@ -2133,12 +2309,11 @@ impl State {
             session
                 .pending
                 .retain(|entry| !aws::reserved(&entry.packet.message.topic));
-            session.pending_bytes = session
-                .pending
-                .iter()
-                .map(|p| p.packet.message.payload.len())
-                .sum();
-            self.pending_sessions.invalidate(&lease.id);
+            session.rebuild_pending_index();
+            self.queue_expiry.update(session);
+            if session.pending.is_empty() {
+                self.pending_sessions.remove(&lease.id);
+            }
         }
         if present && !self.sessions[&lease.id].pending.is_empty() {
             self.pending_sessions.invalidate(&lease.id);
@@ -2281,6 +2456,7 @@ impl State {
                         &mut self.shared,
                         &mut self.groups,
                         &mut self.dollar_roots,
+                        &mut self.subscriptions,
                         &lease.id,
                         filter,
                     );
@@ -2360,7 +2536,7 @@ impl State {
             }
             Operation::Unsubscribe(filters) | Operation::IotLifecycleUnsubscribe(filters, _) => {
                 let lifecycle = self.iot_lifecycle.contains_key(&lease.epoch);
-                let mut removed = Vec::new();
+                let mut removed = iot_lifecycle::LifecycleTopics::default();
                 let mut reason = R::SUCCESS;
                 let mut reasons = if session.v5.is_some() {
                     Vec::with_capacity(filters.len())
@@ -2400,6 +2576,7 @@ impl State {
                             &mut self.shared,
                             &mut self.groups,
                             &mut self.dollar_roots,
+                            &mut self.subscriptions,
                             &lease.id,
                             &filter,
                         );
@@ -2434,13 +2611,13 @@ impl State {
                     return Reply::ExternalAclError;
                 }
                 let rejection = rejection.or_else(|| {
+                    mqtt_scope.as_ref()?;
                     let shadow = aws::shadow_topic(&publish.topic);
-                    let thing = aws::service_thing(&publish.topic)?;
-                    if mqtt_scope.is_some()
-                        && (qos == QoS::ExactlyOnce
-                            || publish.retain
-                            || shadow.is_some_and(|(_, path)| !aws::shadow_request(path))
-                            || !acl.session_owns_shadow(session, thing))
+                    let (thing, _) = shadow.or_else(|| aws::jobs_topic(&publish.topic))?;
+                    if qos == QoS::ExactlyOnce
+                        || publish.retain
+                        || shadow.is_some_and(|(_, path)| !aws::shadow_request(path))
+                        || !acl.session_owns_shadow(session, thing)
                     {
                         Some(Reply::PublishReason(R::NOT_AUTHORIZED.0))
                     } else {
@@ -2508,7 +2685,7 @@ impl State {
                         self.log_iot_publish_result(&lease.id, &reply, context.now);
                         return reply;
                     }
-                    self.forward(message, context, effects)
+                    self.forward(message, context, effects, true)
                 };
                 if let Some(copy) = copy {
                     self.publish_with_verdicts(copy, context, effects);
@@ -2523,14 +2700,14 @@ impl State {
                     return Reply::LocalInbox;
                 };
                 if let Some(message) = inbox.release(id) {
-                    self.publish_application(message, context, effects);
+                    self.publish_application(message, context, effects, false);
                 }
                 Reply::NoChange
             }
             // handle_publish.c: handle__publish checks WRITE once. A local
             // inbox forwards an admitted PUBLISH, like db__message_release_incoming.
             Operation::Forward(message, _) => {
-                let reply = self.forward(message, context, effects);
+                let reply = self.forward(message, context, effects, false);
                 self.log_iot_publish_result(&lease.id, &reply, context.now);
                 reply
             }
@@ -2560,7 +2737,7 @@ impl State {
             } => {
                 let copy = message.sparkplug_certificate(self.config.retain_available);
                 let reply = if admitted {
-                    self.forward(message, context, effects)
+                    self.forward(message, context, effects, false)
                 } else {
                     Reply::PublishReason(R::QUOTA_EXCEEDED.0)
                 };
@@ -2653,12 +2830,24 @@ impl State {
         message: Arc<Message>,
         context: VerdictContext<'_>,
         effects: &mut Vec<Effect>,
+        device_publish_checked: bool,
     ) -> Reply {
-        Reply::PublishReason(self.publish_application(message, context, effects).0)
+        Reply::PublishReason(
+            self.publish_application(message, context, effects, device_publish_checked)
+                .0,
+        )
     }
 
     fn remove_session(&mut self, id: &Arc<str>) {
         let session = self.sessions.remove(id).unwrap();
+        if let Some(owner) = session.owner {
+            Self::unindex_owner(
+                &mut self.active_nodes,
+                &mut self.active_users,
+                owner,
+                &session,
+            );
+        }
         if session
             .publisher
             .device_target
@@ -2687,6 +2876,7 @@ impl State {
                 &mut self.shared,
                 &mut self.groups,
                 &mut self.dollar_roots,
+                &mut self.subscriptions,
                 id,
                 filter,
             );
@@ -2723,7 +2913,7 @@ impl State {
         };
         let mut codes = Vec::with_capacity(filters.len());
         let lifecycle = self.iot_lifecycle.contains_key(&self.sessions[id].epoch);
-        let mut accepted = Vec::new();
+        let mut accepted = iot_lifecycle::LifecycleTopics::default();
         for request in filters {
             let SubscriptionRequest {
                 filter,
@@ -2834,11 +3024,12 @@ impl State {
             }
             let session = self.sessions.get_mut(id).unwrap();
             if lifecycle {
-                accepted.push(filter.clone());
+                accepted.push(filter.as_str());
             }
             if let Some(entry) = session.filters.get_mut(filter.as_str()) {
                 entry.subscription = subscription;
             } else {
+                increment_index_count(&mut self.subscriptions[usize::from(group.is_some())]);
                 self.last_subscription += 1;
                 session.filters.insert(
                     Arc::from(filter),
@@ -3167,8 +3358,15 @@ impl DeliverySink<'_> {
                     }
                     AclDecision::Deny | AclDecision::Error => unreachable!(),
                 };
-                self.queue_expiry.track_pending(session, &packet.message);
-                session.pending_bytes += packet.message.payload.len();
+                let at = queue_message_expiry(&packet.message);
+                let earliest = session.next_pending_expiry();
+                increment_index_count(session.pending_deadlines.entry(at).or_default());
+                if earliest.is_none_or(|old| at < old) {
+                    self.queue_expiry.update(session);
+                }
+                session.pending_bytes = session
+                    .pending_bytes
+                    .saturating_add(packet.message.payload.len());
                 session.pending.push_back(PendingDelivery { packet, check });
                 return;
             }
@@ -3182,8 +3380,13 @@ impl DeliverySink<'_> {
             self.persistence_changes,
             self.storage_pressure,
         );
-        if let Some(at) = session.inbox.as_ref().and_then(Inbox::next_expiry) {
-            self.queue_expiry.track(&session.publisher.id, at);
+        if session
+            .inbox
+            .as_ref()
+            .and_then(Inbox::next_expiry)
+            .is_some()
+        {
+            self.queue_expiry.update(session);
         }
     }
 }
@@ -3342,15 +3545,24 @@ fn outgoing_qos(publish: QoS, subscribe: QoS, config: &BrokerConfig) -> QoS {
     }
 }
 
+fn increment_index_count(count: &mut usize) {
+    debug_assert!(*count < usize::MAX, "derived index count must fit");
+    *count = count.saturating_add(1);
+}
+
 fn remove_filter(
     normal: &mut SubscriptionIndex<Arc<str>, Subscription>,
     shared: &mut SubscriptionIndex<Arc<str>, SharedKey>,
     groups: &mut BTreeMap<SharedKey, SharedGroup>,
     dollar_roots: &mut BTreeMap<Arc<str>, usize>,
+    subscriptions: &mut [usize; 2],
     id: &Arc<str>,
     filter: &str,
 ) {
     let (group, path) = split_filter(filter).unwrap();
+    let count = &mut subscriptions[usize::from(group.is_some())];
+    debug_assert!(*count > 0, "removed subscription must be counted");
+    *count = count.saturating_sub(1);
     if let Some(group) = group {
         let key = SharedKey {
             name: group.into(),
@@ -3680,6 +3892,31 @@ mod tests {
     }
 
     #[test]
+    fn zero_byte_import_parts_do_not_accumulate() {
+        let mut state = State::default();
+        for bytes in [Bytes::from_static(b"x"), Bytes::new(), Bytes::new()] {
+            let offset = usize::from(bytes.is_empty());
+            assert_eq!(
+                state
+                    .apply(Command::ImportPersistence {
+                        offset,
+                        bytes,
+                        finish: None,
+                        now: Duration::ZERO,
+                    })
+                    .reply,
+                Reply::PersistenceStaged
+            );
+        }
+        let snapshot = state.snapshot();
+        state.restore(&snapshot).unwrap();
+        assert_eq!(
+            state.pending_import.unwrap().parts,
+            [Bytes::from_static(b"x")]
+        );
+    }
+
+    #[test]
     fn clockless_lease_loss_survives_snapshot_revival_and_retirement() {
         let seconds = Duration::from_secs;
         let config = Arc::new(BrokerConfig::default());
@@ -3802,6 +4039,135 @@ mod tests {
                 .reply,
             Reply::Stale
         );
+    }
+
+    #[test]
+    fn active_session_indexes_survive_snapshot_takeover_and_node_loss() {
+        let config = Arc::new(BrokerConfig::default());
+        let mut state = State::new(config.clone());
+        let old = Owner {
+            node: 3,
+            incarnation: [3; 16],
+        };
+        let new = Owner {
+            node: 7,
+            incarnation: [7; 16],
+        };
+        for owner in [old, new] {
+            state.apply(Command::Boot {
+                owner,
+                previous: None,
+                now: Duration::ZERO,
+            });
+        }
+        let connect = |state: &mut State, owner, id: &str, user: &str| {
+            let mut command = make_claim(owner, [0; 16], id.into(), false, None);
+            let Command::Claim { request, .. } = &mut command else {
+                unreachable!();
+            };
+            request.publisher.username = Some(user.into());
+            let Reply::Claimed { lease, .. } = state.apply(command).reply else {
+                panic!("claim failed");
+            };
+            lease
+        };
+        let z = connect(&mut state, old, "z", "alice");
+        let a = connect(&mut state, old, "a", "alice");
+        connect(&mut state, old, "moved", "old-user");
+        let moved = connect(&mut state, new, "moved", "new-user");
+        assert!(!state.active_users.contains_key("old-user"));
+        assert_eq!(
+            state.active_users["alice"],
+            BTreeSet::from([a.id.clone(), z.id.clone()])
+        );
+
+        let mut restored = State::new(config);
+        restored.restore(&state.snapshot()).unwrap();
+        assert_eq!(restored.active_nodes, state.active_nodes);
+        assert_eq!(restored.active_users, state.active_users);
+        let event = mqx_cluster::NodeEvent {
+            index: 1,
+            node_id: old.node,
+            status: mqx_cluster::NodeStatus::Down,
+            occurred_at: Duration::ZERO,
+        };
+        for broker in [&mut state, &mut restored] {
+            assert_eq!(
+                broker
+                    .owned_leases(old)
+                    .map(|(id, epoch)| (id.as_ref(), epoch))
+                    .collect::<Vec<_>>(),
+                [("a", a.epoch), ("z", z.epoch)]
+            );
+            assert_eq!(
+                broker.node_event(event, Some(Duration::ZERO)),
+                [Effect::Takeover(a.epoch), Effect::Takeover(z.epoch)]
+            );
+            assert!(!broker.active_nodes.contains_key(&old.node));
+            assert!(!broker.active_users.contains_key("alice"));
+            assert_eq!(
+                broker.owned_leases(new).next(),
+                Some((&moved.id, moved.epoch))
+            );
+        }
+        assert_eq!(restored.snapshot(), state.snapshot());
+    }
+
+    #[test]
+    fn subscription_gauges_follow_replacement_unsubscribe_and_restore() {
+        let config = Arc::new(BrokerConfig::default());
+        let mut state = State::new(config.clone());
+        let Reply::Claimed { lease, .. } = state.apply(claim("collector".into(), false)).reply
+        else {
+            panic!("claim failed");
+        };
+        for filter in [
+            "normal",
+            "$share/group/shared",
+            "normal",
+            "$share/group/shared",
+        ] {
+            assert!(matches!(
+                state
+                    .apply(Command::Act(
+                        lease.clone(),
+                        Operation::subscribe(
+                            vec![SubscriptionRequest::legacy((
+                                filter.into(),
+                                QoS::AtLeastOnce
+                            ))],
+                            Duration::ZERO,
+                        ),
+                    ))
+                    .reply,
+                Reply::Subscribed(_)
+            ));
+        }
+        let counts = |broker: &State| {
+            let mut values = Values::default();
+            broker.gauges(&mut values);
+            [
+                values.get(Metric::Subscriptions),
+                values.get(Metric::SharedSubscriptions),
+            ]
+        };
+        assert_eq!(counts(&state), [1, 1]);
+        let mut restored = State::new(config.clone());
+        restored.restore(&state.snapshot()).unwrap();
+        assert_eq!(counts(&restored), counts(&state));
+
+        let mut native = State::new(config);
+        assert!(
+            native.restore_persistence(state.persistent_snapshot(Duration::ZERO), Duration::ZERO)
+        );
+        assert_eq!(counts(&native), [1, 0]);
+        restored.apply(Command::Act(
+            lease.clone(),
+            Operation::Unsubscribe(vec!["$share/group/shared".into()]),
+        ));
+        assert_eq!(counts(&restored), [1, 0]);
+        restored.remove_session(&lease.id);
+        assert_eq!(counts(&restored), [0, 0]);
     }
 
     #[test]
@@ -3988,7 +4354,7 @@ mod tests {
             assert_eq!(restored.queue_expiry.at, Some(expected));
             assert_eq!(
                 restored.queue_expiry.sessions,
-                BTreeSet::from([Arc::<str>::from("inbox"), Arc::<str>::from("pending")])
+                BTreeMap::from([("inbox".into(), hours(4)), ("pending".into(), hours(2))])
             );
             if saved.is_some() {
                 assert_eq!(restored.snapshot(), bytes);

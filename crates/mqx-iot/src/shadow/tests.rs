@@ -609,3 +609,53 @@ fn shadow_writes_reclaim_expired_tombstones_in_bounded_batches_after_restore() {
         5
     );
 }
+
+#[test]
+fn shadow_capacity_reserves_tombstone_versions_across_compact_restore() {
+    let stored = MAX_EXPIRATIONS_PER_WRITE + 2;
+    let mut update = request("POST", "/things/thing-1/shadow", 1);
+    update.body = br#"{"state":{}}"#.into();
+    let mut store = Store::from(SnapshotStore {
+        accounts: BTreeMap::from([(
+            update.account.clone(),
+            BTreeMap::from([(
+                update.region.clone(),
+                BTreeMap::from([(
+                    "thing-1".into(),
+                    (0..stored)
+                        .map(|i| (format!("named-{i}"), Record::Deleted { version: 7, at: 1 }))
+                        .collect(),
+                )]),
+            )]),
+        )]),
+    });
+    let bytes = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&bytes).unwrap();
+    for store in [&mut store, &mut restored] {
+        // Restore counts the real records. Simulate a full store without
+        // allocating unrelated shadows that admission will never inspect.
+        assert_eq!(store.records, stored);
+        store.records = MAX_SHADOW_RECORDS;
+        let (rejected, events) = apply(store, &update);
+        assert_eq!(rejected.headers["x-amzn-errortype"], "ThrottlingException");
+        assert!(events.is_empty());
+        assert_eq!(rmp_serde::to_vec(&*store).unwrap(), bytes);
+
+        let mut replace = update.clone();
+        replace.query.insert("name".into(), "named-0".into());
+        assert_eq!(doc(&apply(store, &replace).0.body)["version"], 8);
+        assert_eq!(store.records, MAX_SHADOW_RECORDS);
+
+        let mut later = update.clone();
+        later.now = 1 + VERSION_LIFETIME;
+        assert_eq!(doc(&apply(store, &later).0.body)["version"], 1);
+        assert_eq!(
+            store.records,
+            MAX_SHADOW_RECORDS + 1 - MAX_EXPIRATIONS_PER_WRITE
+        );
+    }
+    assert_eq!(
+        rmp_serde::to_vec(&store).unwrap(),
+        rmp_serde::to_vec(&restored).unwrap()
+    );
+}

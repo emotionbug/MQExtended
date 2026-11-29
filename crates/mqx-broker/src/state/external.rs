@@ -1041,10 +1041,12 @@ impl State {
                             .index(&id, destination, &pending.packet.message, key);
                     }
                     trim_queue(&mut session.pending);
+                    if advanced {
+                        self.queue_expiry.update(session);
+                    }
                     continue 'sessions;
                 }
-                let pending = session.pending.pop_front().unwrap();
-                session.pending_bytes -= pending.packet.message.payload.len();
+                let pending = session.pop_pending();
                 advanced = true;
                 if decision == AclDecision::Allow {
                     deliver(

@@ -106,6 +106,7 @@ impl State {
     ) {
         if let Some(record) = self.iot_connection_record(lease)
             && !record.disconnected
+            && record.keep_alive.is_none()
         {
             record.keep_alive = Some(keep_alive);
             record.socket = socket;
@@ -113,9 +114,12 @@ impl State {
         }
     }
 
-    pub(super) fn record_iot_disconnect_reason(&mut self, lease: &Lease, reason: &str) {
-        if let Some(record) = self.iot_connection_record(lease)
-            && record.disconnect_reason.is_none()
+    pub(super) fn record_iot_disconnect_reason(&mut self, id: &str, epoch: Epoch, reason: &str) {
+        if let Some(record) = self
+            .iot_connections
+            .as_mut()
+            .and_then(|history| history.records.get_mut(id))
+            .filter(|record| record.epoch == epoch && record.disconnect_reason.is_none())
         {
             record.disconnect_reason = Some(reason.into());
         }
@@ -275,7 +279,14 @@ impl State {
         if connected {
             self.lifecycle_disconnect(&id, now, LifecycleEnd::Api, effects);
             let session = self.sessions.get_mut(&id).unwrap();
-            session.owner.take();
+            if let Some(owner) = session.owner.take() {
+                Self::unindex_owner(
+                    &mut self.active_nodes,
+                    &mut self.active_users,
+                    owner,
+                    session,
+                );
+            }
             effects.push(Effect::Kick(session.epoch));
             self.record_iot_disconnect(&id, now, true);
         }

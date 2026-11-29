@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::{self, Cursor, IoSlice};
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -33,7 +35,7 @@ use crate::membership::{MemberRole, MembershipStatus};
 use crate::mtls::{Tls, certificate_node, node_name};
 use crate::mux::{CallError, Client};
 use crate::node::Types;
-use crate::snapshot::{Snapshot, atomic_write};
+use crate::snapshot::{Snapshot, atomic_write, open_private_file};
 use crate::snapshot_file::SnapshotData;
 use crate::survivor::{Incarnation, Probe, ProbeRequest, Record};
 
@@ -185,14 +187,15 @@ pub(crate) struct Endpoint {
     pub(crate) node_id: u64,
     pub(crate) seeds: BTreeMap<u64, SocketAddr>,
     pub(crate) status: watch::Receiver<MembershipStatus>,
-    digest: OnceLock<[u8; 32]>,
-    pin: Mutex<()>,
+    digest: Arc<OnceLock<[u8; 32]>>,
+    pin: Arc<Mutex<()>>,
     dir: PathBuf,
     pub(crate) tls: Option<Tls>,
     pub(crate) max_snapshot_size: u64,
     pub(crate) limits: Limits,
     request_timeout: Duration,
     slots: SyncMutex<BTreeMap<u64, Arc<PeerSlot>>>,
+    closed: AtomicBool,
     recovery_timeout: Option<Duration>,
     incarnation: Option<Record>,
     mismatch_warned: SyncMutex<BTreeSet<u64>>,
@@ -216,14 +219,15 @@ impl Endpoint {
             node_id,
             seeds,
             status,
-            digest,
-            pin: Mutex::new(()),
+            digest: Arc::new(digest),
+            pin: Arc::default(),
             dir,
             tls,
             max_snapshot_size,
             limits,
             request_timeout,
             slots: SyncMutex::default(),
+            closed: AtomicBool::new(false),
             recovery_timeout: None,
             incarnation: None,
             mismatch_warned: SyncMutex::default(),
@@ -317,6 +321,9 @@ impl Endpoint {
 
     fn slot(&self, id: u64) -> io::Result<Arc<PeerSlot>> {
         let mut slots = self.slots.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let status = self.status.borrow();
         if status.retired.contains(&id) {
             return Err(invalid_data("retired node cannot open a cluster session"));
@@ -364,6 +371,9 @@ impl Endpoint {
         let slot = self.slot(node_id)?;
         timeout_at(deadline, async {
             let mut session = slot.outgoing.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             if let Some(live) = session.as_ref().filter(|client| !client.is_closed()) {
                 return Ok(live.clone());
             }
@@ -429,6 +439,9 @@ impl Endpoint {
             // before admitting any requests from the successor.
             let _ = incoming.send(());
             incoming.closed().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             if self.status.borrow().retired.contains(&from) {
                 return Err(invalid_data("retired node cannot open a cluster session"));
             }
@@ -439,6 +452,10 @@ impl Endpoint {
     }
 
     pub(crate) async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        // A join cancelled by the listener's shutdown can still own the pin.
+        // Join its publication before the node releases its data-directory lock.
+        drop(self.pin.lock().await);
         let slots = std::mem::take(&mut *self.slots.lock().unwrap());
         for slot in slots.into_values() {
             if let Some(client) = slot.outgoing.lock().await.take() {
@@ -526,30 +543,69 @@ impl Endpoint {
                     "recovery must establish the cluster identity before replication",
                 ));
             }
-            // Only a configured seed can establish a joining node's identity.
-            let _pin = self.pin.lock().await;
-            if self.digest.get().is_none() {
-                if !matches!(op, Op::Session | Op::Snapshot)
-                    || !self.seeds.contains_key(&from)
-                    || from == self.node_id
-                {
-                    return Err(invalid_data("join sender is not a configured seed"));
-                }
-                let dir = self.dir.clone();
-                tokio::task::spawn_blocking(move || {
-                    atomic_write(&dir, CLUSTER_ID_FILE, |file| {
-                        std::io::Write::write_all(file, &digest)
-                    })
-                })
-                .await
-                .map_err(io::Error::other)??;
-                let _ = self.digest.set(digest);
-            }
+            self.pin_identity(from, op, digest).await?;
         }
         if self.digest.get() != Some(&digest) {
             return Err(invalid_data("wrong cluster identity"));
         }
         Ok((stream, from, op))
+    }
+
+    async fn pin_identity(&self, from: u64, op: Op, digest: [u8; 32]) -> io::Result<()> {
+        let pin = self.pin.clone().lock_owned().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if let Some(known) = self.digest.get() {
+            return if *known == digest {
+                Ok(())
+            } else {
+                Err(invalid_data("wrong cluster identity"))
+            };
+        }
+        // Only a configured seed can establish a joining node's identity.
+        if !matches!(op, Op::Session | Op::Snapshot)
+            || !self.seeds.contains_key(&from)
+            || from == self.node_id
+        {
+            return Err(invalid_data("join sender is not a configured seed"));
+        }
+        let dir = self.dir.clone();
+        let identity = self.digest.clone();
+        tokio::task::spawn_blocking(move || {
+            // The connection's deadline can cancel its waiter, not an active
+            // write. Hold the pin through the matching in-memory update.
+            let _pin = pin;
+            let pinned = match open_private_file(&dir.join(CLUSTER_ID_FILE)) {
+                Ok(mut file) => {
+                    // A past attempt may have renamed the marker before its
+                    // directory sync failed. Finish it; never overwrite it.
+                    use std::io::Read;
+
+                    let mut pinned = [0; 32];
+                    file.read_exact(&mut pinned)?;
+                    if file.read(&mut [0])? != 0 {
+                        return Err(invalid_data("invalid cluster identity"));
+                    }
+                    File::open(&dir)?.sync_all()?;
+                    pinned
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    atomic_write(&dir, CLUSTER_ID_FILE, |file| {
+                        std::io::Write::write_all(file, &digest)
+                    })?;
+                    digest
+                }
+                Err(error) => return Err(error),
+            };
+            let _ = identity.set(pinned);
+            if pinned != digest {
+                return Err(invalid_data("wrong cluster identity"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     pub(crate) async fn header(
@@ -1311,6 +1367,94 @@ mod tests {
         drop(unknown);
         replacement.await.unwrap();
         assert!(endpoint.accept_session(2, deadline).await.is_err());
+    }
+
+    #[test]
+    fn cancelled_join_keeps_the_durable_identity_pinned() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let address = "127.0.0.1:1234".parse().unwrap();
+                let endpoint = || {
+                    Endpoint::new(
+                        1,
+                        BTreeMap::from([(2, address), (3, address)]),
+                        (dir.path().to_path_buf(), None),
+                        watch::channel(MembershipStatus::default()).1,
+                        None,
+                        1,
+                        (
+                            Limits {
+                                command: 1024,
+                                append: 1024,
+                                mesh: 1024,
+                            },
+                            Duration::from_secs(2),
+                        ),
+                    )
+                };
+                let joining = endpoint();
+                let (release, wait) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || wait.recv());
+                let mut first = Box::pin(joining.pin_identity(2, Op::Session, [42; 32]));
+                assert!(futures_util::poll!(&mut first).is_pending());
+                drop(first);
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+
+                // The second endpoint models a previous attempt that renamed
+                // the marker but failed before updating the in-memory value.
+                for endpoint in [&joining, &endpoint()] {
+                    let error = endpoint
+                        .pin_identity(3, Op::Session, [17; 32])
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(endpoint.digest(), Some([42; 32]));
+                }
+                assert_eq!(
+                    std::fs::read(dir.path().join(CLUSTER_ID_FILE)).unwrap(),
+                    [42; 32]
+                );
+            });
+    }
+
+    #[tokio::test]
+    async fn closed_endpoint_cannot_recreate_cached_sessions() {
+        let address = "127.0.0.1:1234".parse().unwrap();
+        let endpoint = Endpoint::new(
+            1,
+            BTreeMap::from([(2, address)]),
+            (PathBuf::new(), Some([42; 32])),
+            watch::channel(MembershipStatus::default()).1,
+            None,
+            1,
+            (
+                Limits {
+                    command: 1024,
+                    append: 1024,
+                    mesh: 1024,
+                },
+                Duration::from_secs(2),
+            ),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut incoming = endpoint.accept_session(2, deadline).await.unwrap();
+        endpoint.close().await;
+        assert!(incoming.changed().await.is_err());
+        assert_eq!(
+            endpoint
+                .accept_session(2, deadline)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(endpoint.slots.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]

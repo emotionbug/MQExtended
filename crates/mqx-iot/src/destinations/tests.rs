@@ -321,3 +321,60 @@ fn store_stamps_current_generation_and_rejects_stale_and_manual_bypass() {
     assert_eq!(store.apply(&delete, &mut events).status, 200);
     assert_eq!(store.dispatch_allowed(next, Some(BINDING_ID)), Some(false));
 }
+
+#[test]
+fn compact_restore_rebuilds_destination_scope_and_challenge_indexes() {
+    let mut store = Store::default();
+    let (first, token, proof) = create("https://hooks.example.test:443/foo/nested/", 10, 1);
+    let (sibling, _, _) = create("https://hooks.example.test/foo-other", 11, 2);
+    let (other_port, _, _) = create("https://hooks.example.test:8443/foo", 12, 3);
+    for request in [&first, &sibling, &other_port] {
+        assert_eq!(store.apply(request).status, 200);
+    }
+    let (parent, _, _) = create("https://hooks.example.test/foo", 13, 4);
+    assert_eq!(store.apply(&parent).status, 409);
+    let bytes = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&bytes).unwrap();
+    let arn = created_arn(&first);
+    for store in [&mut store, &mut restored] {
+        assert_eq!(store.by_challenge(proof).as_deref(), Some(arn.as_str()));
+        for url in [
+            "https://hooks.example.test/foo/nested?x=1",
+            "https://hooks.example.test:443/foo/nested/child",
+            "https://hooks.example.test/foo/nested-other",
+            "https://hooks.example.test:8443/foo/nested/child",
+            "https://hooks.example.test/foo-other",
+            "https://other.example.test/foo/nested",
+        ] {
+            let scanned = store
+                .records
+                .values()
+                .find(|item| within_scope(url, &confirmation_uri(&item.url).unwrap()));
+            assert_eq!(
+                store.covering(url).map(|item| &item.url),
+                scanned.map(|item| &item.url),
+                "{url}"
+            );
+        }
+        let mut delivered = first.clone();
+        delivered.now = first.now + CHALLENGE_TTL_SECONDS;
+        mark_delivered(&mut delivered);
+        let response = reply(store.apply(&delivered));
+        assert_eq!(response["topicRuleDestination"]["status"], "ERROR");
+        assert_eq!(response["topicRuleDestination"]["lastUpdatedAt"], first.now);
+        assert_eq!(
+            store
+                .apply(&confirm_for(&arn, &token, delivered.now))
+                .status,
+            400
+        );
+        assert_eq!(
+            store
+                .apply(&req(DELETE, &["destinations", &arn], b"", 311, 5))
+                .status,
+            200
+        );
+        assert!(store.by_challenge(proof).is_none());
+        assert_eq!(store.apply(&parent).status, 200);
+    }
+}

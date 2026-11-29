@@ -157,6 +157,9 @@ struct Runtime {
     local: Option<LocalLog>,
     live: HashMap<Epoch, Arc<Live>>,
     pending: HashMap<ClaimToken, Pending>,
+    // Only failed or cancelled attempts enter cleanup. Active disconnects
+    // still fence snapshot recovery but the retry worker never scans them.
+    disconnecting: BTreeMap<Epoch, Disconnect>,
     cleanup: BTreeMap<Epoch, Disconnect>,
     cleanup_changed: Option<watch::Sender<()>>,
     connections: usize,
@@ -200,8 +203,6 @@ struct Disconnect {
     expiry: Option<u32>,
     now: Duration,
     lifecycle: Option<LifecycleEnd>,
-    // The live task gets the first attempt; its drop guard hands off retries.
-    retry: bool,
     from_snapshot: bool,
 }
 
@@ -1328,7 +1329,7 @@ impl Broker {
                         if machine.state.has_reserved_outbound(&live.lease) {
                             live.interrupt_outbound();
                         }
-                        runtime.cleanup.remove(&live.lease.epoch);
+                        runtime.clear_disconnect(live.lease.epoch);
                         runtime.live.insert(live.lease.epoch, live.clone());
                         Some(live)
                     })
@@ -1970,7 +1971,6 @@ impl Broker {
                     expiry,
                     now: self.now(),
                     lifecycle,
-                    retry: false,
                     from_snapshot: false,
                 };
                 let running = log.cluster.metrics().running;
@@ -1979,7 +1979,7 @@ impl Broker {
                     if runtime.remove_live(epoch).is_none() || !running {
                         return Ok(());
                     }
-                    runtime.cleanup.insert(epoch, disconnect.clone());
+                    runtime.disconnecting.insert(epoch, disconnect.clone());
                 }
                 let mut attempt = DisconnectAttempt {
                     broker: self,
@@ -2704,12 +2704,18 @@ impl StateMachine for Machine {
         runtime
             .cleanup
             .retain(|_, disconnect| self.state.owns(self.owner, &disconnect.lease));
+        runtime
+            .disconnecting
+            .retain(|_, disconnect| self.state.owns(self.owner, &disconnect.lease));
         if skipped
             && runtime.cleanup_changed.is_some()
             && let Some(now) = self.clock_now()
         {
             for (id, epoch) in self.state.owned_leases(self.owner) {
-                if !runtime.live.contains_key(&epoch) && !runtime.cleanup.contains_key(&epoch) {
+                if !runtime.live.contains_key(&epoch)
+                    && !runtime.disconnecting.contains_key(&epoch)
+                    && !runtime.cleanup.contains_key(&epoch)
+                {
                     runtime.queue_disconnect(
                         Lease {
                             id: id.clone(),
@@ -2767,21 +2773,26 @@ impl Runtime {
         now: Duration,
         from_snapshot: bool,
     ) {
-        self.cleanup.insert(
-            lease.epoch,
-            Disconnect {
-                lease,
-                graceful,
-                expiry,
-                now,
-                lifecycle: None,
-                retry: true,
-                from_snapshot,
-            },
-        );
+        self.retry_disconnect(Disconnect {
+            lease,
+            graceful,
+            expiry,
+            now,
+            lifecycle: None,
+            from_snapshot,
+        });
+    }
+
+    fn retry_disconnect(&mut self, disconnect: Disconnect) {
+        self.cleanup.insert(disconnect.lease.epoch, disconnect);
         if let Some(changed) = &self.cleanup_changed {
             changed.send_replace(());
         }
+    }
+
+    fn clear_disconnect(&mut self, epoch: Epoch) {
+        self.disconnecting.remove(&epoch);
+        self.cleanup.remove(&epoch);
     }
 
     fn apply_local(
@@ -2915,13 +2926,13 @@ impl Runtime {
                     }
                 }
                 Effect::Takeover(owner) => {
-                    self.cleanup.remove(&owner);
+                    self.clear_disconnect(owner);
                     if let Some(live) = self.remove_live(owner) {
                         live.close();
                     }
                 }
                 Effect::Kick(owner) => {
-                    self.cleanup.remove(&owner);
+                    self.clear_disconnect(owner);
                     if let Some(live) = self.remove_live(owner) {
                         live.kicked.store(true, Ordering::Release);
                         live.close();
@@ -3106,11 +3117,10 @@ struct DisconnectAttempt<'a> {
 impl Drop for DisconnectAttempt<'_> {
     fn drop(&mut self) {
         let mut runtime = self.broker.0.runtime.lock().unwrap();
-        if self.done {
-            runtime.cleanup.remove(&self.epoch);
-        } else if let Some(disconnect) = runtime.cleanup.get_mut(&self.epoch) {
-            disconnect.retry = true;
-            runtime.cleanup_changed.as_ref().unwrap().send_replace(());
+        if let Some(disconnect) = runtime.disconnecting.remove(&self.epoch)
+            && !self.done
+        {
+            runtime.retry_disconnect(disconnect);
         }
     }
 }
@@ -3270,9 +3280,6 @@ async fn cleanup_connections(
                 .chain(runtime.cleanup.range(..=start))
             {
                 cursor = epoch;
-                if !disconnect.retry {
-                    continue;
-                }
                 if disconnect.from_snapshot {
                     let (ids, bridge) = pending.get_or_insert_with(|| {
                         let mut ids = BTreeSet::new();
@@ -3384,6 +3391,55 @@ mod tests {
 
     use super::*;
     use crate::{inbox::Publisher, state::SessionSettings};
+
+    #[test]
+    fn disconnect_retry_handoff_excludes_active_and_fenced_attempts() {
+        let broker = Broker::new(BrokerConfig::default());
+        let (changed, received) = watch::channel(());
+        {
+            let mut runtime = broker.0.runtime.lock().unwrap();
+            runtime.cleanup_changed = Some(changed);
+            for epoch in [1, 2, 3] {
+                runtime.disconnecting.insert(
+                    epoch,
+                    Disconnect {
+                        lease: Lease {
+                            id: "client".into(),
+                            epoch,
+                        },
+                        graceful: true,
+                        expiry: Some(7),
+                        now: Duration::from_secs(4),
+                        lifecycle: None,
+                        from_snapshot: false,
+                    },
+                );
+            }
+        }
+        let attempt = |epoch, done| DisconnectAttempt {
+            broker: &broker,
+            epoch,
+            done,
+        };
+        {
+            let runtime = broker.0.runtime.lock().unwrap();
+            assert!(runtime.cleanup.is_empty());
+            assert!(!received.has_changed().unwrap());
+        }
+        drop(attempt(1, true));
+        drop(attempt(2, false));
+        broker.0.runtime.lock().unwrap().clear_disconnect(3);
+        drop(attempt(3, false));
+
+        let runtime = broker.0.runtime.lock().unwrap();
+        assert!(runtime.disconnecting.is_empty());
+        assert_eq!(runtime.cleanup.len(), 1);
+        let retry = &runtime.cleanup[&2];
+        assert!(retry.graceful);
+        assert_eq!(retry.expiry, Some(7));
+        assert_eq!(retry.now, Duration::from_secs(4));
+        assert!(received.has_changed().unwrap());
+    }
 
     async fn wait_for_cluster_ready<const N: usize>(brokers: [&Broker; N]) {
         let logs = brokers.map(|broker| match &broker.0.log {

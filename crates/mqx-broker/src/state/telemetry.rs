@@ -86,14 +86,8 @@ impl<'a> Store<'a> {
 impl State {
     pub(crate) fn gauges(&self, values: &mut Values) {
         values.set(Metric::Sessions, self.sessions.len() as i64);
-        let shared: usize = self.groups.values().map(|group| group.members.len()).sum();
-        let subscriptions: usize = self
-            .sessions
-            .values()
-            .map(|session| session.filters.len())
-            .sum();
-        values.set(Metric::SharedSubscriptions, shared as i64);
-        values.set(Metric::Subscriptions, (subscriptions - shared) as i64);
+        values.set(Metric::SharedSubscriptions, self.subscriptions[1] as i64);
+        values.set(Metric::Subscriptions, self.subscriptions[0] as i64);
         values.set(Metric::Retained, self.retained.count());
     }
 

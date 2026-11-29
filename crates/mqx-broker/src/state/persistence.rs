@@ -99,8 +99,11 @@ impl State {
         let Some(pending) = self.pending_import.as_mut().filter(|p| p.length == offset) else {
             return Reply::InvalidPersistence;
         };
-        pending.length += bytes.len();
-        pending.parts.push(bytes);
+        // Zero-byte parts change neither the stream nor its next offset.
+        if !bytes.is_empty() {
+            pending.length += bytes.len();
+            pending.parts.push(bytes);
+        }
         pending.received_at = now;
         let Some(now) = finish else {
             return Reply::PersistenceStaged;
@@ -304,6 +307,7 @@ impl State {
                     clean_start: false,
                     pending: VecDeque::new(),
                     pending_bytes: 0,
+                    pending_deadlines: BTreeMap::new(),
                     username_verified: false,
                 },
             );
@@ -357,6 +361,9 @@ impl State {
                 track_dollar_root(&mut self.dollar_roots, path);
             }
             self.normal.insert(path, id, subscription).unwrap();
+        }
+        if !session.filters.contains_key(&entry.filter) {
+            increment_index_count(&mut self.subscriptions[usize::from(group.is_some())]);
         }
         self.last_subscription += 1;
         session.filters.insert(

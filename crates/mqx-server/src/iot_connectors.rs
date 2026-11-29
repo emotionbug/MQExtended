@@ -10,7 +10,7 @@ use std::{fmt, time::Duration};
 use mqx_iot::{Dispatch, logging::Sink, rule_actions::Kind};
 use serde::Deserialize;
 
-use self::destination::{Binding, BindingConfig, Service};
+use self::destination::{Binding, BindingConfig, Selector, Service};
 use self::protocol::Action;
 
 const MAX_BINDINGS: usize = 256;
@@ -96,6 +96,25 @@ pub(crate) struct Connectors {
     logging: Option<Sink>,
 }
 
+fn selector_key(
+    (service, role, resource, secondary): Selector<'_>,
+) -> (&'static str, Option<&str>, &str, Option<&str>) {
+    // Some action kinds share a signing service but are distinct selectors.
+    let kind = match service {
+        Service::Extended(kind) => kind.action_name(),
+        service => service.name(),
+    };
+    (kind, role, resource, secondary)
+}
+
+fn find_binding<'a>(bindings: &'a [Binding], selector: Selector<'_>) -> Option<&'a Binding> {
+    let key = selector_key(selector);
+    let index = bindings
+        .binary_search_by(|binding| selector_key(binding.selector()).cmp(&key))
+        .ok()?;
+    Some(&bindings[index])
+}
+
 impl Connectors {
     pub(crate) fn new(config: ConnectorConfig) -> Result<Self, DeliveryError> {
         if !(1..=60_000).contains(&config.timeout_ms) {
@@ -109,22 +128,24 @@ impl Connectors {
         if config.bindings.len() > MAX_BINDINGS {
             return Err(DeliveryError::Configuration("too many bindings"));
         }
-        let mut bindings: Vec<Binding> = Vec::with_capacity(config.bindings.len());
-        for config in config.bindings {
-            let binding = Binding::new(config)?;
-            if bindings
-                .iter()
-                .any(|previous| previous.selector() == binding.selector())
-            {
-                return Err(DeliveryError::Configuration("duplicate binding selector"));
-            }
-            bindings.push(binding);
+        let mut bindings = config
+            .bindings
+            .into_iter()
+            .map(Binding::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        bindings
+            .sort_unstable_by(|a, b| selector_key(a.selector()).cmp(&selector_key(b.selector())));
+        if bindings
+            .windows(2)
+            .any(|pair| pair[0].selector() == pair[1].selector())
+        {
+            return Err(DeliveryError::Configuration("duplicate binding selector"));
         }
         let logging = config.logging.map(|logging| {
             if config.max_payload_bytes < 2048 {
                 return Err(DeliveryError::Configuration("V2 logging requires max_payload_bytes of at least 2048"));
             }
-            bindings.iter().find(|binding| binding.selector() == (
+            find_binding(&bindings, (
                 Service::Extended(Kind::CloudwatchLogs),
                 Some(logging.role_arn.as_str()),
                 logging.log_group_name.as_str(),
@@ -155,18 +176,15 @@ impl Connectors {
     pub(crate) async fn deliver_guarded(
         &self,
         dispatch: Dispatch,
-        gate: impl FnOnce() -> bool + Send,
+        gate: impl FnMut() -> bool + Send,
         certificate_sha256: Option<[u8; 32]>,
     ) -> Result<(), DeliveryError> {
         if dispatch.payload.len() > self.max_payload_bytes {
             return Err(DeliveryError::Payload);
         }
         let action = Action::decode(dispatch.action)?;
-        let binding = self
-            .bindings
-            .iter()
-            .find(|binding| binding.selector() == action.selector())
-            .ok_or(DeliveryError::NotApproved)?;
+        let binding =
+            find_binding(&self.bindings, action.selector()).ok_or(DeliveryError::NotApproved)?;
         let request =
             protocol::request(binding, action, dispatch.payload, dispatch.processed_at_ms)?;
         tokio::time::timeout(

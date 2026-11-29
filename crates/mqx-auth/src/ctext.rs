@@ -82,12 +82,18 @@ impl<'a> Iterator for Fgets<'a> {
         let start = self.pos;
         let mut offset = 0;
         loop {
-            let read = self.fgets(self.buflen - offset);
-            // The buffer holds every chunk read by this call.
-            let buf = &self.text[start..self.pos];
-            let c_str = &buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())];
-            if self.eof || read.is_none() {
-                return Some(read.map(|_| c_str));
+            let Some(read) = self.fgets(self.buflen - offset) else {
+                return Some(None);
+            };
+            // Earlier chunks were already checked and contained no NUL.
+            let start_of_chunk = start + offset;
+            let c_end = read
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(self.pos, |nul| start_of_chunk + nul);
+            let c_str = &self.text[start..c_end];
+            if self.eof {
+                return Some(Some(c_str));
             }
             if c_str.is_empty() || c_str.last() == Some(&b'\n') {
                 return Some(Some(c_str));
@@ -185,6 +191,28 @@ pub(crate) fn atoi(s: &[u8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fgets_checks_only_new_chunks_without_changing_c_string_boundaries() {
+        let mut text = vec![b'a'; 255];
+        text.extend_from_slice(b"b\0ignored\nsecond\n");
+        text.extend([b'c'; 1255]); // Exactly fills the grown buffer, no newline.
+        let mut lines = Fgets::new(&text);
+        assert_eq!(lines.next(), Some(None));
+        assert_eq!(lines.next(), Some(Some(b"second\n".as_slice())));
+        assert_eq!(lines.next(), Some(None));
+        assert_eq!(lines.next(), None);
+
+        let mut text = vec![b'a'; 255];
+        text.extend_from_slice(b"b\0ignored"); // EOF returns the C prefix.
+        let mut lines = Fgets::new(&text);
+        assert_eq!(lines.next(), Some(Some(&text[..256])));
+        assert_eq!(lines.next(), None);
+
+        let mut lines = Fgets::new(b"\0ignored\nnext\n");
+        assert_eq!(lines.next(), Some(Some(b"".as_slice())));
+        assert_eq!(lines.next(), Some(Some(b"next\n".as_slice())));
+    }
 
     #[test]
     fn strtok_skips_empty_tokens_and_exposes_rest() {

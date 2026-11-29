@@ -15,10 +15,17 @@ pub(super) struct Routing {
     user: Vec<&'static str>,
     superuser: Vec<&'static str>,
     acl: Vec<&'static str>,
-    prefixes: Vec<(String, &'static str)>,
-    strip_prefix: bool,
+    registered: HashMap<&'static str, Checks>,
+    prefixes: HashMap<String, (&'static str, bool)>,
     exhaust_first: bool,
     log: Log,
+}
+
+#[derive(Default)]
+struct Checks {
+    user: bool,
+    superuser: bool,
+    acl: bool,
 }
 
 // backends/backends.go: allowedBackendsOptsPrefix.
@@ -65,8 +72,8 @@ impl Routing {
             user: Vec::new(),
             superuser: Vec::new(),
             acl: Vec::new(),
-            prefixes: Vec::new(),
-            strip_prefix: false,
+            registered: HashMap::new(),
+            prefixes: HashMap::new(),
             exhaust_first: exact_true(options, "exhaust_backend_first"),
             log,
         };
@@ -134,23 +141,27 @@ impl Routing {
             let configured = options
                 .get(&format!("{prefix}_register"))
                 .map(|value| value.replace(' ', ""));
+            let registered = self.registered.entry(name).or_default();
             for check in configured
                 .as_deref()
                 .unwrap_or("acl,user,superuser")
                 .split(',')
             {
-                match check {
-                    "acl" => &mut self.acl,
-                    "user" => &mut self.user,
-                    "superuser" if !disable_superuser => &mut self.superuser,
+                let (ordered, enabled) = match check {
+                    "acl" => (&mut self.acl, &mut registered.acl),
+                    "user" => (&mut self.user, &mut registered.user),
+                    "superuser" if !disable_superuser => {
+                        (&mut self.superuser, &mut registered.superuser)
+                    }
                     "superuser" => continue,
                     _ => {
                         return Err(LoadError::new(format!(
                             "unsupported check {check} found for backend {name}"
                         )));
                     }
-                }
-                .push(name);
+                };
+                ordered.push(name);
+                *enabled = true;
                 self.log
                     .info(format_args!("registered {check} checker: {name}"));
             }
@@ -181,14 +192,27 @@ impl Routing {
             ));
             return;
         }
-        self.strip_prefix = exact_true(options, "strip_prefix");
-        for (prefix, &name) in stripped.split(',').zip(&self.order) {
-            if let Some((_, backend)) = self.prefixes.iter_mut().find(|(key, _)| key == prefix) {
-                *backend = name;
-            } else {
-                self.prefixes.push((prefix.to_owned(), name));
+        // Keep the first position for each prefix, even if a later mapping
+        // overwrites its backend. Reverse lookup chooses that first surviving
+        // prefix for each backend, as before.
+        let strip_prefix = exact_true(options, "strip_prefix");
+        let mut by_prefix = HashMap::new();
+        for (index, (prefix, &name)) in stripped.split(',').zip(&self.order).enumerate() {
+            by_prefix.entry(prefix).or_insert((index, name)).1 = name;
+        }
+        let mut first = HashMap::new();
+        for &(index, name) in by_prefix.values() {
+            if strip_prefix || name == "jwt" {
+                let earliest = first.entry(name).or_insert(index);
+                *earliest = (*earliest).min(index);
             }
         }
+        self.prefixes = by_prefix
+            .into_iter()
+            .map(|(prefix, (index, name))| {
+                (prefix.to_owned(), (name, first.get(name) == Some(&index)))
+            })
+            .collect();
         self.log.info(format_args!(
             "prefixes enabled for backends {} with prefixes {prefixes}.",
             options["backends"]
@@ -203,18 +227,10 @@ impl Routing {
         if prefix.is_empty() {
             return None;
         }
-        let name = self.prefixes.iter().find(|(key, _)| key == prefix)?.1;
+        let &(name, strip) = self.prefixes.get(prefix)?;
         self.log.debug(format_args!(
             "Found prefix for user {username}, using backend {name}."
         ));
-        // Go chooses an arbitrary reverse mapping if a backend has several
-        // prefixes. Choose the first configured mapping that survives overwrites.
-        let strip = (name == "jwt" || self.strip_prefix)
-            && self
-                .prefixes
-                .iter()
-                .find(|(_, backend)| *backend == name)
-                .is_some_and(|(key, _)| key == prefix);
         Some((name, if strip { rest } else { username }))
     }
 
@@ -226,7 +242,7 @@ impl Routing {
         client_id: &str,
     ) -> Result<bool, BackendError> {
         if let Some((name, username)) = self.for_prefix(username) {
-            if !self.user.contains(&name) {
+            if !self.registered[name].user {
                 return Err(BackendError::new(format!(
                     "backend {name} not registered to check users"
                 )));
@@ -283,10 +299,11 @@ impl Routing {
     ) -> (bool, Option<BackendError>) {
         let mut error = None;
         if let Some((name, username)) = self.for_prefix(username) {
-            let mut allowed = self.superuser.contains(&name)
+            let registered = &self.registered[name];
+            let mut allowed = registered.superuser
                 && granted(self.super_check(name, username, true).await, &mut error);
             if !allowed {
-                if !self.acl.contains(&name) {
+                if !registered.acl {
                     return (
                         false,
                         Some(BackendError::new(format!(
@@ -306,12 +323,13 @@ impl Routing {
         }
         if self.exhaust_first {
             for &name in &self.order {
-                if self.superuser.contains(&name)
+                let registered = &self.registered[name];
+                if registered.superuser
                     && granted(self.super_check(name, username, false).await, &mut error)
                 {
                     return (true, None);
                 }
-                if self.acl.contains(&name)
+                if registered.acl
                     && granted(
                         self.acl_check(name, username, topic, client_id, access, false)
                             .await,
@@ -529,8 +547,8 @@ mod tests {
             user: Vec::new(),
             acl: Vec::new(),
             superuser: Vec::new(),
-            prefixes: Vec::new(),
-            strip_prefix: false,
+            registered: HashMap::new(),
+            prefixes: HashMap::new(),
             exhaust_first: exact_true(&options, "exhaust_backend_first"),
             log: Log::new(Level::Panic, Box::new(std::io::sink())),
         };
@@ -630,5 +648,42 @@ mod tests {
                 ("files", "user", "name".to_owned())
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn prefix_overwrites_keep_the_first_surviving_reverse_mapping() {
+        let calls = CallLog::default();
+        let router = routing(
+            &[
+                ("backends", "files,files,jwt,jwt"),
+                ("check_prefix", "true"),
+                ("prefixes", "a,b,a,c"),
+                ("strip_prefix", "true"),
+            ],
+            &calls,
+        );
+        assert_eq!(router.for_prefix("a_token"), Some(("jwt", "token")));
+        assert_eq!(router.for_prefix("b_token"), Some(("files", "token")));
+        assert_eq!(router.for_prefix("c_token"), Some(("jwt", "c_token")));
+        assert_eq!(router.for_prefix("unknown_token"), None);
+        assert_eq!(router.check_user("c_token", b"pw", "cid").await, Ok(true));
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [("jwt", "user", "c_token".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn immediately_failing_retries_yield_between_attempts() {
+        let calls = std::cell::Cell::new(0);
+        let retried = retry(2, false, || {
+            calls.set(calls.get() + 1);
+            std::future::ready(Err(BackendError::new("immediate failure")))
+        });
+        tokio::pin!(retried);
+        assert!(futures_util::poll!(&mut retried).is_pending());
+        assert!(futures_util::poll!(&mut retried).is_pending());
+        assert_eq!(retried.await, Err(BackendError::new("immediate failure")));
+        assert_eq!(calls.get(), 3);
     }
 }

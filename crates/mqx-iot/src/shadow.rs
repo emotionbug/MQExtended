@@ -18,6 +18,7 @@ const SHADOW_LIMIT: usize = 8 * 1024;
 const PAYLOAD_LIMIT: usize = 128 * 1024;
 const VERSION_LIFETIME: u64 = 48 * 60 * 60;
 const MAX_EXPIRATIONS_PER_WRITE: usize = 64;
+const MAX_SHADOW_RECORDS: usize = 65_536;
 const MAX_DEPTH: usize = 6;
 const MAX_PAGE: usize = 100;
 
@@ -33,6 +34,8 @@ pub(super) struct Store {
     accounts: Accounts,
     #[serde(skip)]
     tombstones: BTreeSet<Tombstone>,
+    #[serde(skip)]
+    records: usize,
 }
 
 #[derive(Deserialize)]
@@ -44,9 +47,11 @@ impl From<SnapshotStore> for Store {
     fn from(SnapshotStore { accounts }: SnapshotStore) -> Self {
         // Rebuild the derived index without changing the stored snapshot format.
         let mut tombstones = BTreeSet::new();
+        let mut records = 0;
         for (account, regions) in &accounts {
             for (region, things) in regions {
                 for (thing, shadows) in things {
+                    records += shadows.len();
                     for (name, record) in shadows {
                         if let Record::Deleted { at, .. } = record {
                             tombstones.insert((
@@ -64,6 +69,7 @@ impl From<SnapshotStore> for Store {
         Self {
             accounts,
             tombstones,
+            records,
         }
     }
 }
@@ -482,9 +488,6 @@ fn difference(
     let mut delta_meta = Object::new();
     for (key, want) in desired {
         let actual = reported.and_then(|reported| reported.get(key));
-        if actual == Some(want) {
-            continue;
-        }
         if let (Value::Object(want), Some(Value::Object(actual)), Some(Value::Object(meta))) =
             (want, actual, desired_meta.get(key))
         {
@@ -493,7 +496,7 @@ fn difference(
                 delta.insert(key.clone(), Value::Object(sub));
                 delta_meta.insert(key.clone(), Value::Object(sub_meta));
             }
-        } else {
+        } else if actual != Some(want) {
             delta.insert(key.clone(), want.clone());
             if let Some(meta) = desired_meta.get(key) {
                 delta_meta.insert(key.clone(), meta.clone());
@@ -642,6 +645,7 @@ impl Store {
             let things = regions.get_mut(&region).expect("indexed region");
             let shadows = things.get_mut(&thing).expect("indexed thing");
             shadows.remove(&name);
+            self.records -= 1;
             if shadows.is_empty() {
                 things.remove(&thing);
                 if things.is_empty() {
@@ -708,6 +712,22 @@ impl Store {
             _ => (None, 0),
         };
         Failure::version(version(payload)?, current_version)?;
+        // A successful write also reclaims expired tombstones. At capacity a
+        // new record may take one of those slots, but must not evict a live
+        // shadow or a tombstone whose version can still be reused.
+        if record.is_none()
+            && self.records >= MAX_SHADOW_RECORDS
+            && !self
+                .tombstones
+                .first()
+                .is_some_and(|(at, ..)| r.now.saturating_sub(*at) >= VERSION_LIFETIME)
+        {
+            return Err(Failure::new(
+                429,
+                "ThrottlingException",
+                "Local shadow storage limit reached",
+            ));
+        }
         // Bound the patch before expanding its per-leaf metadata, then bound the merged state.
         check_size(
             ["desired", "reported"]
@@ -761,9 +781,13 @@ impl Store {
                 client_token: token,
             }),
         );
-        if let Some(Record::Deleted { at, .. }) = record {
-            let tombstone = target.tombstone(r, *at);
-            self.tombstones.remove(&tombstone);
+        match record {
+            Some(Record::Deleted { at, .. }) => {
+                let tombstone = target.tombstone(r, *at);
+                self.tombstones.remove(&tombstone);
+            }
+            None => self.records += 1,
+            Some(Record::Live(_)) => {}
         }
         self.accounts
             .entry(r.account.clone())

@@ -26,6 +26,7 @@ enum Kind {
 pub(super) struct Action {
     kind: Kind,
     templates: Vec<(extended::Field, Template, usize)>,
+    original_size: usize,
 }
 
 pub(super) enum Target {
@@ -70,6 +71,7 @@ impl Action {
                 return Ok(Self {
                     kind: Kind::Extended(parsed.destination().0),
                     templates,
+                    original_size: action_size(original),
                 });
             }
         };
@@ -175,7 +177,15 @@ impl Action {
                 return Err("a dynamic HTTP action URL requires confirmationUrl");
             }
         }
-        Ok(Self { kind, templates })
+        Ok(Self {
+            kind,
+            templates,
+            original_size: if kind == Kind::Republish {
+                0
+            } else {
+                action_size(original)
+            },
+        })
     }
 
     pub(super) fn is_republish(&self) -> bool {
@@ -189,7 +199,9 @@ impl Action {
                 let topic = template.resolve(input, *limit)?;
                 valid_target("topic", &topic).then_some(topic)?
             } else {
-                config["topic"].as_str()?.to_owned()
+                let topic = config["topic"].as_str()?;
+                input.payload.charge(topic.len())?;
+                topic.to_owned()
             };
             return Some(Target::Republish {
                 topic,
@@ -197,6 +209,7 @@ impl Action {
             });
         }
         let name = self.kind.name();
+        input.payload.charge(self.original_size)?;
         let mut action = original.clone();
         for (field, template, limit) in &self.templates {
             let result = template.resolve(input, *limit)?;
@@ -225,7 +238,11 @@ impl Action {
         {
             return None;
         }
-        let size = action_size(&action);
+        let size = if self.templates.is_empty() {
+            self.original_size
+        } else {
+            action_size(&action)
+        };
         Some(Target::External { action, size })
     }
 }
@@ -326,6 +343,7 @@ impl Template {
             if value.len() > remaining {
                 return None;
             }
+            input.payload.charge(value.len())?;
             output.push_str(value);
         }
         Some(output)

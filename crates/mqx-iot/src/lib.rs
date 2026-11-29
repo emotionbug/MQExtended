@@ -84,10 +84,8 @@ pub struct Dispatch {
     pub rule: String,
     pub action: Value,
     pub payload: Vec<u8>,
-    #[serde(default)]
     pub processed_at_ms: i64,
     /// Stamps a managed HTTP dispatch with the activation that admitted it.
-    #[serde(default)]
     pub destination_generation: Option<[u8; 16]>,
 }
 
@@ -366,26 +364,17 @@ pub struct Store {
     rules: rules::Store,
     certificates: certificates::Store,
     attachments: principals::Attachments,
-    #[serde(default)]
     role_aliases: role_aliases::Store,
-    #[serde(default)]
     jobs: jobs::Store,
     queue: VecDeque<(u64, Dispatch)>,
     sequence: u64,
     pending_payload: usize,
-    #[serde(default)]
     event_configurations: events::Store,
-    #[serde(default)]
     authorizers: authorizers::Store,
-    #[serde(default)]
     provisioning: provisioning::Store,
-    #[serde(default)]
     domains: domains::Store,
-    #[serde(default)]
     destinations: destinations::Store,
-    #[serde(default)]
     certificate_provider: certificate_provider::Store,
-    #[serde(default)]
     logging: Option<Box<logging::Store>>,
 }
 
@@ -450,6 +439,9 @@ impl Store {
         }) else {
             return false;
         };
+        if record.payload.len() > MAX_PENDING_PAYLOAD / 2 - self.pending_payload {
+            return false;
+        }
         self.sequence += 1;
         self.pending_payload += record.payload.len();
         self.queue.push_back((self.sequence, record));
@@ -747,10 +739,7 @@ impl Store {
     }
 
     pub fn device_active(&self, target: &str, now: u64) -> bool {
-        target.rsplit_once('/').is_some_and(|(_, id)| {
-            self.certificates.certificate_arn(id) == Some(target)
-                && self.certificates.active(id, now)
-        })
+        self.certificates.active_arn(target, now)
     }
 
     pub fn attached_thing(&self, target: &str, client_id: &str) -> Option<&str> {
@@ -853,6 +842,10 @@ impl Store {
 
     pub fn pending(&self) -> Option<(u64, &Dispatch)> {
         self.queue.front().map(|(id, work)| (*id, work))
+    }
+
+    pub fn pending_action_count(&self) -> usize {
+        self.queue.len()
     }
 
     /// Re-check the committed outbox head against the current destination activation.

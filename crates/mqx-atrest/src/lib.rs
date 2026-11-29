@@ -1,6 +1,7 @@
 //! Authenticated disk frames. Each seal derives a new AES key from the data key
 //! and a random 256-bit salt; a fixed GCM nonce is used exactly once per derived key.
 //! Callers supply stable AAD binding the frame to its type and logical position.
+use std::ops::Range;
 use std::{fmt, io, sync::Arc};
 
 use ring::{
@@ -47,6 +48,13 @@ impl DataKey {
 
     pub fn seal(&self, aad: &[u8], plaintext: &[u8]) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
+        self.seal_into(aad, plaintext, &mut out)?;
+        Ok(out)
+    }
+
+    /// Replace `out` with a sealed frame, reusing its allocation.
+    pub fn seal_into(&self, aad: &[u8], plaintext: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        out.clear();
         out.try_reserve_exact(plaintext.len().checked_add(OVERHEAD).ok_or_else(denied)?)
             .map_err(io::Error::other)?;
         out.extend_from_slice(MAGIC);
@@ -64,25 +72,43 @@ impl DataKey {
             )
             .map_err(|_| denied())?;
         out.extend_from_slice(tag.as_ref());
-        Ok(out)
+        Ok(())
     }
 
     pub fn open(&self, aad: &[u8], ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+        let key = self.frame_cipher(ciphertext)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(ciphertext.len() - PREFIX)
+            .map_err(io::Error::other)?;
+        body.extend_from_slice(&ciphertext[PREFIX..]);
+        let n = Self::open_body(&key, aad, &mut body)?;
+        body.truncate(n);
+        Ok(body)
+    }
+
+    /// Authenticate a complete frame in place and return the plaintext range.
+    pub fn open_in_place(&self, aad: &[u8], ciphertext: &mut [u8]) -> io::Result<Range<usize>> {
+        let key = self.frame_cipher(ciphertext)?;
+        let n = Self::open_body(&key, aad, &mut ciphertext[PREFIX..])?;
+        Ok(PREFIX..PREFIX + n)
+    }
+
+    fn frame_cipher(&self, ciphertext: &[u8]) -> io::Result<aead::LessSafeKey> {
         if ciphertext.len() < OVERHEAD || !ciphertext.starts_with(MAGIC) {
             return Err(denied());
         }
-        let key = self.cipher(&ciphertext[MAGIC.len()..PREFIX])?;
-        let mut body = ciphertext[PREFIX..].to_vec();
-        let n = key
+        self.cipher(&ciphertext[MAGIC.len()..PREFIX])
+    }
+
+    fn open_body(key: &aead::LessSafeKey, aad: &[u8], body: &mut [u8]) -> io::Result<usize> {
+        Ok(key
             .open_in_place(
                 aead::Nonce::assume_unique_for_key([0; 12]),
                 aead::Aad::from(aad),
-                &mut body,
+                body,
             )
             .map_err(|_| denied())?
-            .len();
-        body.truncate(n);
-        Ok(body)
+            .len())
     }
 }
 
@@ -108,5 +134,28 @@ mod tests {
             );
         }
         assert!(key.open(b"wal:4", &record[..record.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn reusable_disk_frame_buffers_interoperate_with_owned_frames() {
+        let key = DataKey::new(&[17; 32]);
+        let aad = b"multi-chunk snapshot";
+        let mut frame = Vec::with_capacity(OVERHEAD + 27);
+        let allocation = frame.as_ptr();
+        for plaintext in [b"initial snapshot state".as_slice(), b"final chunk", b""] {
+            key.seal_into(aad, plaintext, &mut frame).unwrap();
+            assert_eq!(frame.as_ptr(), allocation);
+            assert_eq!(frame.len(), plaintext.len() + OVERHEAD);
+            assert_eq!(key.open(aad, &frame).unwrap(), plaintext);
+            let range = key.open_in_place(aad, &mut frame).unwrap();
+            assert_eq!(&frame[range], plaintext);
+        }
+        let mut wrong_context = key.seal(aad, b"chunk").unwrap();
+        assert_eq!(
+            key.open_in_place(b"wrong snapshot", &mut wrong_context)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

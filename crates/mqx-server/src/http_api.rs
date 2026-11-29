@@ -555,31 +555,70 @@ async fn static_file(root: Option<&Path>, url: &str) -> Response<Body> {
     if !metadata.is_file() {
         return not_found();
     }
-    let Ok(file) = File::open(path).await else {
-        return not_found();
+    let (file, len) = match open_static_file(&path).await {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return not_found(),
+        Err(_) => {
+            return respond(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error.\n",
+            );
+        }
     };
-    let Ok(metadata) = file.metadata().await else {
-        return respond(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Internal server error.\n",
-        );
-    };
-    if !metadata.is_file() {
-        return not_found();
-    }
-    let stream = ReaderStream::with_capacity(file.take(metadata.len()), 65_536);
+    let stream = ReaderStream::with_capacity(file.take(len), 65_536);
     let stream = tokio_stream::StreamExt::map(stream, |chunk| chunk.map(Frame::data));
     let body = StreamBody::new(stream).map_err(Into::into).boxed_unsync();
     let mut response = Response::new(body);
     response
         .headers_mut()
-        .insert(header::CONTENT_LENGTH, metadata.len().into());
+        .insert(header::CONTENT_LENGTH, len.into());
     response
+}
+
+async fn open_static_file(path: &Path) -> io::Result<Option<(File, u64)>> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // This canonical path can be replaced after the earlier metadata
+        // check. Do not follow a new link or wait for a FIFO writer on
+        // Tokio's blocking pool, even if the request itself times out.
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
+    }
+    let Ok(file) = options.open(path).await else {
+        return Ok(None);
+    };
+    let metadata = file.metadata().await?;
+    Ok(metadata.is_file().then_some((file, metadata.len())))
 }
 
 #[cfg(test)]
 mod metrics_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opening_a_static_file_rejects_a_replacement_fifo_or_symlink() {
+        use nix::{sys::stat::Mode, unistd::mkfifo};
+        use std::{fs, os::unix::fs::symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("static");
+        fs::write(&path, b"file").unwrap();
+        let (mut file, len) = open_static_file(&path).await.unwrap().unwrap();
+        assert_eq!(len, 4);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"file");
+        fs::remove_file(&path).unwrap();
+        mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        assert!(open_static_file(&path).await.unwrap().is_none());
+        fs::remove_file(&path).unwrap();
+        let target = dir.path().join("outside-canonical-path");
+        fs::write(&target, b"not the previously resolved file").unwrap();
+        symlink(target, &path).unwrap();
+        assert!(open_static_file(&path).await.unwrap().is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn idle_http_writer_closes_only_after_last_progress() {

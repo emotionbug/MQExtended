@@ -306,7 +306,17 @@ impl PidFile {
     }
 
     fn write_pid(path: &Path, pid: u32) -> io::Result<Self> {
-        let mut file = fs::File::create(path)?;
+        let mut options = fs::File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            // Verify the opened descriptor without waiting for a reader
+            // if a nonregular entry already occupies the PID path.
+            options.custom_flags(nix::libc::O_NONBLOCK);
+        }
+        let mut file = options.open(path)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("not a regular file"));
         }
@@ -418,6 +428,20 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(
             PidFile::write(dir.path()).err().unwrap().code,
+            ExitCode::from(14)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_creation_rejects_named_pipes_with_the_same_exit_status() {
+        use nix::{sys::stat::Mode, unistd::mkfifo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.pid");
+        mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        assert_eq!(
+            PidFile::write(&path).err().unwrap().code,
             ExitCode::from(14)
         );
     }

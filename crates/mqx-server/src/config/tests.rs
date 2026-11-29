@@ -281,3 +281,142 @@ fn assert_iot_listener_error(input: &Value, option: &str) {
         "{error}"
     );
 }
+
+#[test]
+fn indexed_named_plugins_keep_per_listener_attachments_and_duplicate_rejections() {
+    let input = json!({
+        "listeners": [
+            {"port": 1883, "plugins": ["aware", "custom-acl"]},
+            {"port": 1884, "plugins": [{"name": "aware", "path": "mosquitto_sparkplug_aware.so"}]},
+            {"port": 1885, "plugins": ["custom-acl"]},
+        ],
+        "plugins": [
+            {"name": "custom-acl", "path": "mosquitto_acl_file.so", "options": {"acl_file": "shared.acl"}},
+        ],
+    });
+    let config = ServerConfig::parse(&input.to_string()).unwrap();
+    let listeners = &config.listeners;
+    assert!(listeners[0].sparkplug_aware);
+    assert!(listeners[1].sparkplug_aware);
+    assert!(!listeners[2].sparkplug_aware);
+    assert_eq!(config.plugin_inventory, ["acl-file", "sparkplug-aware"]);
+    assert_eq!(
+        config.credential_paths_for(&listeners[0]).1,
+        Some(std::path::Path::new("shared.acl"))
+    );
+    assert_eq!(config.credential_paths_for(&listeners[1]).1, None);
+    assert_eq!(
+        config.credential_paths_for(&listeners[2]).1,
+        Some(std::path::Path::new("shared.acl"))
+    );
+
+    let mut repeated = input.clone();
+    repeated["listeners"][0]["plugins"] = json!(["aware", "aware"]);
+    let error = ServerConfig::parse(&repeated.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Plugin 'aware' is already attached to this listener."));
+    let mut repeated = input;
+    repeated["plugins"][0]["name"] = json!("aware");
+    let error = ServerConfig::parse(&repeated.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Duplicate plugin name 'aware'."));
+}
+
+#[test]
+fn indexed_bridge_topics_match_mosquittos_asymmetric_duplicate_check() {
+    let rows = [
+        ("value", "", "r/", "out", 0),
+        ("value", "l/", "r/", "out", 0),
+        ("value", "l/", "new/", "out", 0),
+        ("", "l/", "new/", "out", 0),
+        ("other", "l/", "new/", "out", 0),
+        ("other", "l/", "", "out", 0),
+        ("other", "", "old/", "out", 0),
+        ("other", "l/", "new/", "in", 0),
+        ("other", "l/", "new/", "out", 1),
+        ("other", "", "", "out", 0),
+    ];
+    for order in [rows.to_vec(), rows.into_iter().rev().collect()] {
+        let duplicate = |new: (&str, &str, &str, &str, i32), old: (&str, &str, &str, &str, i32)| {
+            let prefixes_match = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
+            (old.0.is_empty() || old.0 == new.0)
+                && prefixes_match(old.1, new.1)
+                && prefixes_match(old.2, new.2)
+                && old.3 == new.3
+                && old.4 == new.4
+        };
+        let mut accepted = Vec::new();
+        let mut notices = Vec::new();
+        for next in &order {
+            if accepted.iter().any(|old| duplicate(*next, *old)) {
+                let pattern = if next.0.is_empty() { "\"\"" } else { next.0 };
+                notices.push(format!("Duplicate bridge topic '{pattern}', skipping"));
+            } else {
+                accepted.push(*next);
+            }
+        }
+        let topics: Vec<_> = order
+            .into_iter()
+            .map(|(pattern, local, remote, direction, qos)| {
+                json!({"pattern": pattern, "local_prefix": local, "remote_prefix": remote, "direction": direction, "qos": qos})
+            })
+            .collect();
+        let input =
+            json!({"bridges": [{"name": "test", "addresses": ["localhost"], "topics": topics}]});
+        let config = ServerConfig::parse(&input.to_string()).unwrap();
+        assert_eq!(config.notices, notices);
+        let topics = &config.bridges[0].topics;
+        assert_eq!(topics.len(), accepted.len());
+        for (actual, (pattern, local, remote, direction, qos)) in topics.iter().zip(accepted) {
+            assert_eq!(actual.pattern.as_deref().unwrap_or(""), pattern);
+            assert_eq!(actual.local_filter, format!("{local}{pattern}"));
+            assert_eq!(actual.remote_filter, format!("{remote}{pattern}"));
+            assert_eq!(
+                actual.direction == mqx_bridge::Direction::In,
+                direction == "in"
+            );
+            assert_eq!(actual.qos as i32, qos);
+        }
+    }
+}
+
+#[test]
+fn duplicate_bridge_name_reports_the_second_declaration() {
+    let bridge = json!({"name": "twice", "addresses": ["localhost"], "topics": [{"pattern": "#"}]});
+    let input = json!({"bridges": [bridge.clone(), bridge]});
+    let error = ServerConfig::parse(&input.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Duplicate bridge name 'twice'.") && error.contains("$.bridges[1]"));
+}
+
+#[test]
+fn configuration_size_limit_includes_the_main_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let include = dir.path().join("overflow.json");
+    std::fs::File::create(&include)
+        .unwrap()
+        .set_len(super::MAX_JSON_BYTES as u64)
+        .unwrap();
+    let input = json!({"include_dir": dir.path()});
+    let error = ServerConfig::parse(&input.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exceeds 64 MiB") && error.contains("overflow.json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_reload_config_with_a_fifo_is_rejected() {
+    use nix::{sys::stat::Mode, unistd::mkfifo};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("broker.json");
+    mkfifo(&config, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+    let error = ServerConfig::load_for_reload(&config)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not a regular file"));
+}

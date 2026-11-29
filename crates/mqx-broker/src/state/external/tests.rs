@@ -937,3 +937,113 @@ fn parked_wills_and_delivery_survive_raft_snapshot_but_not_standalone_persistenc
     assert!(state.pending_wills.is_empty());
     assert_eq!(state.retained.count(), 0);
 }
+
+#[test]
+fn iot_session_resume_never_indexes_an_empty_verdict_queue() {
+    let mut state = state(BrokerConfig::default());
+    state.iot = Some(Box::default());
+    connect(&mut state, claim("subscriber", false, true));
+    connect(&mut state, claim("subscriber", false, true));
+    assert!(state.pending_verdicts(NOW).is_empty());
+    assert!(resolve(&mut state, Vec::new()).effects.is_empty());
+}
+
+#[test]
+fn indexed_queue_sweep_expires_due_acl_deliveries_before_their_own_tick() {
+    let mut state = state(BrokerConfig::default());
+    let first_tick = Duration::from_secs(3600);
+    let sec = Duration::from_secs(1);
+    for (id, expires) in [
+        ("due", first_tick + sec),
+        ("later", first_tick * 2 + sec),
+        ("trigger", first_tick),
+    ] {
+        let lease = connect(&mut state, claim(id, true, true));
+        state.apply(authorized(
+            &lease,
+            subscribe(&[id]),
+            vec![check(
+                id,
+                id,
+                AclAccess::Subscribe,
+                Verdict::Allow,
+                Duration::ZERO,
+            )],
+        ));
+        let Operation::Receive(publication) = receive(id, false) else {
+            unreachable!();
+        };
+        let mut message = publication.into_message(claim("source", true, false).publisher);
+        Arc::make_mut(&mut message).broker_expires = Some(expires);
+        state.publish(message, NOW, &mut Vec::new());
+    }
+    assert_eq!(state.next_expiry(), Some(first_tick));
+    let bytes = state.snapshot();
+    let mut original = state.restore(&bytes).unwrap();
+    assert_eq!(
+        state.queue_expiry.deadlines,
+        original.queue_expiry.deadlines
+    );
+    for broker in [&mut state, &mut original] {
+        broker.apply(Command::Expire(first_tick + sec));
+        assert!(broker.sessions["due"].pending.is_empty());
+        assert!(broker.sessions["trigger"].pending.is_empty());
+        assert_eq!(broker.sessions["later"].pending.len(), 1);
+        assert_eq!(broker.next_expiry(), Some(first_tick * 3));
+        assert_eq!(broker.queue_expiry.deadlines.len(), 1);
+    }
+    assert_eq!(state.snapshot(), original.snapshot());
+}
+
+#[test]
+fn partial_acl_redrive_removes_only_the_drained_head_deadline() {
+    let mut state = state(BrokerConfig::default());
+    let lease = connect(&mut state, claim("subscriber", true, true));
+    state.apply(authorized(
+        &lease,
+        subscribe(&["#"]),
+        vec![check(
+            "subscriber",
+            "#",
+            AclAccess::Subscribe,
+            Verdict::Allow,
+            Duration::ZERO,
+        )],
+    ));
+    let hour = Duration::from_secs(3600);
+    for (topic, expires) in [("head", hour), ("tail", hour * 3)] {
+        let Operation::Receive(publication) = receive(topic, false) else {
+            unreachable!();
+        };
+        let mut message = publication.into_message(claim("source", true, false).publisher);
+        Arc::make_mut(&mut message).broker_expires = Some(expires);
+        state.publish(message, NOW, &mut Vec::new());
+    }
+    resolve(
+        &mut state,
+        vec![check(
+            "subscriber",
+            "head",
+            AclAccess::Read,
+            Verdict::Deny,
+            Duration::ZERO,
+        )],
+    );
+    assert_eq!(
+        state.queue_expiry.deadlines,
+        BTreeSet::from([(hour * 3, lease.id.clone())])
+    );
+    assert_eq!(state.sessions[&lease.id].pending_bytes, b"payload".len());
+    let bytes = state.snapshot();
+    let mut original = state.restore(&bytes).unwrap();
+    assert_eq!(
+        state.queue_expiry.deadlines,
+        original.queue_expiry.deadlines
+    );
+    for broker in [&mut state, &mut original] {
+        broker.apply(Command::Expire(hour));
+        assert_eq!(broker.next_expiry(), Some(hour * 3));
+        assert_eq!(broker.sessions[&lease.id].pending.len(), 1);
+    }
+    assert_eq!(state.snapshot(), original.snapshot());
+}

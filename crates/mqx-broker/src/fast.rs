@@ -73,7 +73,7 @@ impl PeerBatch {
     }
 
     pub(crate) fn can_append(&self, node: u64, body: &Bytes) -> bool {
-        self.node == node && body.len() <= PEER_BATCH_BYTES - self.bytes
+        self.node == node && !self.is_full() && body.len() <= PEER_BATCH_BYTES - self.bytes
     }
 
     pub(crate) fn push(&mut self, body: Bytes) {
@@ -135,4 +135,17 @@ pub(crate) enum Request {
     Fence(u64),
     Publish(Publication),
     SysSample,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_peer_body_never_admits_another_body() {
+        let batch = PeerBatch::new(2, 0, Bytes::from(vec![0; PEER_BATCH_BYTES + 1]));
+        assert!(batch.is_full());
+        assert!(!batch.can_append(2, &Bytes::from_static(b"next")));
+        assert!(!batch.can_append(2, &Bytes::new()));
+    }
 }

@@ -3,7 +3,7 @@ use tokio::sync::Mutex;
 
 use crate::authplug::{atoi, log};
 use crate::backend::{Backend, BackendResult, GetUser, LoadError, Options};
-use crate::net::memcached::Connection;
+use crate::net::{BACKEND_TIMEOUT, memcached::Connection};
 
 struct Memcached {
     host: String,
@@ -34,7 +34,9 @@ pub(crate) async fn create(options: &Options) -> Result<Box<dyn Backend>, LoadEr
 
 impl Memcached {
     async fn query(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut socket = self.socket.lock().await;
+        let mut socket = tokio::time::timeout(BACKEND_TIMEOUT, self.socket.lock())
+            .await
+            .ok()?;
         // Keep the stream out of the slot while a request is in progress:
         // if canceled, another client must not read its pending reply.
         let connected = match socket.take() {

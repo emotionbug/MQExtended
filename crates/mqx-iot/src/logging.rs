@@ -453,20 +453,27 @@ impl Store {
                     return Err(invalid("The logging target thing group does not exist"));
                 }
                 let total = self.levels.values().map(BTreeMap::len).sum::<usize>();
-                let entries = self.levels.entry(target).or_default();
-                if total >= MAX_OVERRIDES && !entries.contains_key(&name) {
+                if total >= MAX_OVERRIDES
+                    && !self
+                        .levels
+                        .get(&target)
+                        .is_some_and(|entries| entries.contains_key(&name))
+                {
                     return Err(Response::error(
                         410,
                         "LimitExceededException",
                         "Too many V2 logging overrides",
                     ));
                 }
-                entries.insert(name, level);
+                self.levels.entry(target).or_default().insert(name, level);
                 Response::empty(200)
             }
             Operation::DeleteLevel(target, name) => {
                 if let Some(entries) = self.levels.get_mut(&target) {
                     entries.remove(&name);
+                    if entries.is_empty() {
+                        self.levels.remove(&target);
+                    }
                 }
                 Response::empty(200)
             }
@@ -539,7 +546,7 @@ impl Store {
                 .and_then(|entries| entries.get(name))
                 .copied()
         };
-        let level = [
+        let direct = [
             lookup(Target::ClientId, event.client_id),
             event
                 .principal_id
@@ -553,15 +560,22 @@ impl Store {
                 };
                 ip_level(entries, ip).max(alternate.and_then(|ip| ip_level(entries, ip)))
             }),
-            self.levels.get(&Target::ThingGroup).and_then(groups),
         ]
         .into_iter()
         .flatten()
-        .max()
-        .unwrap_or(options.level);
+        .max();
         let (event_type, severity, reason) = event.kind.attributes();
-        if severity > level {
-            return None;
+        if direct.is_none_or(|level| level < severity) {
+            // Use the most permissive matching override. A direct match
+            // that already admits this event cannot be vetoed by its groups.
+            let group = self
+                .levels
+                .get(&Target::ThingGroup)
+                .filter(|entries| !entries.is_empty())
+                .and_then(groups);
+            if direct.max(group).unwrap_or(options.level) < severity {
+                return None;
+            }
         }
         let timestamp = chrono::DateTime::from_timestamp_millis(event.timestamp_ms)?;
         let record = Record {

@@ -18,5 +18,8 @@ sha2 = "0.11.1"
 subtle = "2.6.1"
 thiserror.workspace = true
 
+[dev-dependencies]
+rmp-serde = "1"
+
 [lints]
 workspace = true

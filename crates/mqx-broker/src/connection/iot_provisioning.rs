@@ -7,6 +7,53 @@ use tokio::sync::Semaphore;
 use super::*;
 
 static WORK: Semaphore = Semaphore::const_new(4);
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
+    pub(super) async fn while_fleet_publish(
+        &mut self,
+        request: impl Future<Output = Result<Step, BrokerError>>,
+        live: &Live,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Step, BrokerError> {
+        let mut request = pin!(request);
+        loop {
+            // `close` notifies all waiters; subscribe before inspecting `taken`.
+            let closed = live.drained.notified();
+            if live.taken.load(Ordering::Acquire) {
+                return Ok(Step::End(End::Takeover));
+            }
+            if *shutdown.borrow() {
+                return Ok(Step::End(End::Shutdown));
+            }
+            if self.eof {
+                return Ok(Step::End(End::Eof));
+            }
+            let remaining = pipeline::PREFETCH_BYTES.saturating_sub(self.input.len());
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Ok(Step::End(End::Shutdown)),
+                _ = closed => {}
+                result = self.progress(remaining), if remaining != 0 => result?,
+                reply = &mut request => return reply,
+            }
+        }
+    }
+}
+
+async fn await_provider(
+    request: crate::FleetProviderFuture<'_>,
+) -> Result<mqx_iot::certificates::ProviderIssue, Response> {
+    tokio::time::timeout(PROVIDER_TIMEOUT, request)
+        .await
+        .map_err(|_| {
+            Response::error(
+                503,
+                "ServiceUnavailableException",
+                "Certificate provider invocation timed out",
+            )
+        })?
+}
 
 pub(super) fn reserved(topic: &str, mount: Option<&str>) -> bool {
     provisioning::reserved(topic)
@@ -161,9 +208,14 @@ impl Active<'_> {
             let subject = provisioning::bootstrap_arn(target)
                 .and_then(crate::iot::certificate_principal)
                 .ok_or_else(|| crate::iot::forbidden("The MQTT claim is not valid"))?;
-            let issued = provider
-                .issue(&definition, &request, subject, &self.live.lease.id, now)
-                .await?;
+            let issued = await_provider(provider.issue(
+                &definition,
+                &request,
+                subject,
+                &self.live.lease.id,
+                now,
+            ))
+            .await?;
             let (command, secret) = service.prepare_provider_issue(target, definition, issued)?;
             return Ok((command, Some(secret)));
         }
@@ -181,5 +233,66 @@ impl Active<'_> {
                 "Certificate preparation could not complete",
             )
         })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fleet_publish_drops_pending_work_on_transport_eof() {
+        let broker = Broker::new(BrokerConfig {
+            allow_anonymous: true,
+            ..BrokerConfig::default()
+        });
+        let claim = Claim {
+            publisher: crate::iot::source("claim"),
+            clean_start: true,
+            bridge: false,
+            max_qos: QoS::AtLeastOnce,
+            will: None,
+            v5: None,
+            now: broker.now(),
+            internal_bridge: None,
+            dynamic_security_revision: None,
+            verdicts: Vec::new(),
+            username_verified: false,
+            iot_authorization: None,
+        };
+        let ClaimResult::Accepted(live, _) = broker
+            .claim(&SecurityHandle::default(), claim, None)
+            .await
+            .unwrap()
+        else {
+            panic!("claim was not accepted");
+        };
+        let (stream, client) = tokio::io::duplex(16);
+        let mut wire = Wire::new(stream, broker.clone());
+        let mut shutdown = broker.0.shutdown.subscribe();
+        let (complete, decision) = tokio::sync::oneshot::channel::<()>();
+        let mut publication = pin!(wire.while_fleet_publish(
+            async move {
+                decision.await.unwrap();
+                Ok(Step::Continue)
+            },
+            &live,
+            &mut shutdown,
+        ));
+        assert!(futures_util::poll!(&mut publication).is_pending());
+        drop(client);
+        assert!(matches!(publication.await.unwrap(), Step::End(End::Eof)));
+        assert!(complete.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_provider_timeout_releases_pending_work() {
+        let (complete, decision) = tokio::sync::oneshot::channel();
+        let response = await_provider(Box::pin(async move { decision.await.unwrap() })).await;
+        let Err(error) = response else {
+            panic!("a pending callback must time out");
+        };
+        assert_eq!(error.status, 503);
+        assert!(complete.is_closed());
     }
 }

@@ -148,13 +148,9 @@ impl Store {
         }
         let version = current.next_version()?;
         let id = id.to_owned();
-        let job = tenant.jobs.get_mut(&id).expect("job already checked");
-        let exec = job
-            .executions
-            .get_mut(thing)
-            .expect("execution already checked");
-        exec.transition(Status::InProgress, version, details, r.now, false);
-        job.touch(r.now);
+        let (job, _) = tenant.transition(&id, thing, r.now, |exec| {
+            exec.transition(Status::InProgress, version, details, r.now, false);
+        });
         // Starting the first queued execution preserves the pending membership and queue head.
         let response = job.executions[thing].data_details(&id, thing, job, true, r.mqtt);
         Ok(execution_envelope(response))
@@ -220,12 +216,10 @@ impl Store {
         let status_changed = current.status != status;
         let change =
             status_changed.then(|| tenant.queue_change(thing, thing_id, !status.pending()));
-        let job = tenant.jobs.get_mut(id).expect("job already checked");
-        let exec = job
-            .executions
-            .get_mut(thing)
-            .expect("execution already checked");
-        exec.transition(status, version, details, r.now, false);
+        let (job, completed) = tenant.transition(id, thing, r.now, |exec| {
+            exec.transition(status, version, details, r.now, false);
+        });
+        let exec = &job.executions[thing];
         let mut body = Object::new();
         if include_state {
             body.insert("executionState".into(), exec.state());
@@ -234,7 +228,7 @@ impl Store {
         if include_doc {
             body.insert("jobDocument".into(), job.data_document(r.mqtt));
         }
-        if job.touch(r.now) {
+        if completed {
             publications.job(id, job, JobOperation::Completed);
         }
         if let Some(change) = change {

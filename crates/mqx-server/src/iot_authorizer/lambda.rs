@@ -4,7 +4,7 @@ use std::{
 };
 
 use hyper::Uri;
-use mqx_iot::authorizers::{self, Callback, Definition, Event};
+use mqx_iot::authorizers::{self, Callback, Definition};
 use serde::Deserialize;
 
 pub(super) use crate::iot_lambda::InvokeError;
@@ -88,7 +88,7 @@ impl Lambda {
     pub(super) async fn invoke(
         &self,
         definition: &Definition,
-        event: &Event,
+        event: Vec<u8>,
     ) -> Result<Callback, InvokeError> {
         let (arn, uri) = self
             .bindings
@@ -97,7 +97,6 @@ impl Lambda {
         if *arn != definition.function_arn {
             return Err(InvokeError::Unbound);
         }
-        let event = serde_json::to_vec(event).map_err(|_| InvokeError::Unavailable)?;
         let reply = self
             .transport
             .invoke(uri, event, Callback::MAX_BYTES)

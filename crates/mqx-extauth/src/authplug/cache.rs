@@ -227,7 +227,8 @@ impl AuthCache {
                 log(format_args!(" Cached  [<redacted>] for ({username})"));
             }
         }
-        records.prune(now);
+        // The sweeper expires unrelated keys; a credential check must not
+        // walk a backlog of expired entries while holding the cache lock.
         if records.entries.len() > MAX_ENTRIES
             && let Some((_, victim)) = records.expiries.pop_first()
         {
@@ -311,7 +312,15 @@ mod tests {
         assert_eq!(cache.query_at(queried, "a", 111), None);
 
         cache.insert_at(replaced, "a", Verdict::Defer, 111, 10);
-        let records = cache.records.lock().unwrap();
+        // A write touches its own record, leaving the unrelated idle key
+        // for the sweeper. Both indexes must still agree.
+        let mut records = cache.records.lock().unwrap();
+        assert_eq!(
+            records.expiries,
+            BTreeSet::from([(110, swept), (111, live)])
+        );
+        assert_eq!(records.entries.len(), 2);
+        records.prune(111);
         assert_eq!(records.entries.len(), 1);
         assert_eq!(records.entries.get(&live), Some(&(Verdict::Allow, 111)));
         assert_eq!(records.expiries, BTreeSet::from([(111, live)]));

@@ -17,7 +17,7 @@ use crate::{
     backend::LoadError,
     goauth::{
         backend::{Backend, BackendError, Hasher, Init, Log},
-        topics,
+        hashing, topics,
     },
 };
 
@@ -120,9 +120,9 @@ impl Backend for Mongo {
             let Some(doc) = self.lookup(username, "get user").await? else {
                 return Ok(false);
             };
-            Ok(self
-                .hasher
-                .compare(password, &self.decode(&doc, "get user")?.password))
+            let hash = self.decode(&doc, "get user")?.password.into_owned();
+            drop(doc);
+            hashing::verify(&self.hasher, password, hash.into_bytes()).await
         })
     }
 

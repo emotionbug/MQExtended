@@ -50,6 +50,8 @@ Without `--ca-certificate-pem`, the registry discovers the issuer by its subject
 
 Deactivating a CA prevents new client registrations through it; it does not deactivate or revoke clients already enrolled. For a compromised CA, revoke the affected client certificates and remove its trust from the operator's TLS bundle as applicable. A CA can only be deleted when inactive and after its associated client records have been deleted. `TagResource`, `UntagResource`, and `ListTagsForResource` work on exact local CA and client ARNs. Tags do not confer authority or change certificate identity.
 
+The registry holds up to 1,024 CA certificates and 65,536 device certificate records, and the registered device certificate PEMs share a 128 MiB budget. Deleting a revoked certificate leaves a revocation record that blocks registering the same certificate again until that certificate's own expiry; these records do not count against the device certificate quota.
+
 ## Just-in-time enrollment
 
 Just-in-time registration (JITR) and provisioning (JITP) are off by default. On every broker node serving the enrollment listener, pin one dedicated device CA by its lowercase SHA-256 DER fingerprint. `cafile` must contain exactly that certificate; an intermediate is supported only when it directly signs the leaf and is explicitly installed as the trust anchor. Use a TCP listener with `aws_iot_certificate`, `require_certificate`, client certificate date checks, and a server certificate covering the exact DNS SNI. For example, add this listener to `listeners`:

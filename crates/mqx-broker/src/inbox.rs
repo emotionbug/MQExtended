@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
+    hash::{BuildHasherDefault, DefaultHasher},
     sync::Arc,
     time::Duration,
 };
@@ -297,6 +298,164 @@ impl Counters {
     }
 }
 
+// Logical deque positions let front removals advance an origin without
+// reindexing the remaining messages. For a middle removal only the same
+// shorter side that VecDeque shifts needs updating. Never iterate the map.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct QueuePositions {
+    ids: HashMap<PacketId, usize, BuildHasherDefault<DefaultHasher>>,
+    origin: usize,
+    duplicates: bool,
+}
+
+impl QueuePositions {
+    fn rebuild(&mut self, queue: &VecDeque<Outgoing>) {
+        self.ids.clear();
+        self.origin = 0;
+        self.duplicates = false;
+        for (index, entry) in queue.iter().enumerate() {
+            self.insert(index, entry.id);
+        }
+        self.trim();
+    }
+
+    fn insert(&mut self, index: usize, id: Option<PacketId>) {
+        if let Some(id) = id {
+            match self.ids.entry(id) {
+                Entry::Vacant(slot) => {
+                    slot.insert(self.origin.wrapping_add(index));
+                }
+                // Imported databases can contain duplicate MIDs; preserve
+                // the first-match behavior of their original deque.
+                Entry::Occupied(_) => self.duplicates = true,
+            }
+        }
+    }
+
+    fn get(&self, queue: &VecDeque<Outgoing>, id: PacketId) -> Option<usize> {
+        let index = self.ids.get(&id)?.wrapping_sub(self.origin);
+        let matches = queue.get(index).is_some_and(|entry| entry.id == Some(id));
+        debug_assert!(matches, "indexed MID must match its deque position");
+        matches.then_some(index)
+    }
+
+    fn removed(&mut self, queue: &VecDeque<Outgoing>, index: usize, id: Option<PacketId>) {
+        debug_assert!(
+            index <= queue.len(),
+            "removed position must be in the old deque"
+        );
+        if self.duplicates || index > queue.len() {
+            self.rebuild(queue);
+            return;
+        }
+        if let Some(id) = id {
+            let removed = self.ids.remove(&id);
+            debug_assert!(removed.is_some(), "removed MID must have a deque position");
+        }
+        let moved = if index < queue.len() - index {
+            self.origin = self.origin.wrapping_add(1);
+            0..index
+        } else {
+            index..queue.len()
+        };
+        for (index, entry) in queue.iter().enumerate().skip(moved.start).take(moved.len()) {
+            if let Some(id) = entry.id {
+                let Some(position) = self.ids.get_mut(&id) else {
+                    debug_assert!(false, "shifted MID must have a deque position");
+                    self.rebuild(queue);
+                    return;
+                };
+                *position = self.origin.wrapping_add(index);
+            }
+        }
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        if self.ids.capacity() > 32 && self.ids.len() < self.ids.capacity() / 4 {
+            self.ids.shrink_to(self.ids.len().max(8));
+        }
+    }
+}
+
+// Consecutive occupied packet IDs are one run, so wrapping past a stalled
+// inbox doesn't probe every MID while holding the broker state lock.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MidRuns {
+    ranges: BTreeMap<u16, u16>,
+    // Mosquitto's database can contain repeated outgoing IDs after wrap.
+    // Count only the extra holders so dropping one doesn't free the ID.
+    extra_holders: BTreeMap<PacketId, usize>,
+}
+
+impl MidRuns {
+    fn before(&self, id: u16) -> Option<(u16, u16)> {
+        self.ranges
+            .range(..=id)
+            .next_back()
+            .map(|(&start, &end)| (start, end))
+    }
+
+    fn next_free(&self, id: u16) -> Option<u16> {
+        match self.before(id) {
+            Some((_, end)) if end >= id => end.checked_add(1),
+            _ => Some(id),
+        }
+    }
+
+    fn insert(&mut self, id: PacketId) {
+        let mid = id.get();
+        let before = self.before(mid);
+        if before.is_some_and(|(_, end)| end >= mid) {
+            let extra = self.extra_holders.entry(id).or_default();
+            debug_assert!(*extra < usize::MAX, "MID holder count must fit");
+            *extra = extra.saturating_add(1);
+            return;
+        }
+        let end = mid
+            .checked_add(1)
+            .and_then(|next| self.ranges.remove(&next))
+            .unwrap_or(mid);
+        if let Some((start, _)) = before.filter(|&(_, prev)| prev.checked_add(1) == Some(mid)) {
+            let Some(previous_end) = self.ranges.get_mut(&start) else {
+                debug_assert!(false, "adjacent MID range must exist");
+                return;
+            };
+            *previous_end = end;
+        } else {
+            self.ranges.insert(mid, end);
+        }
+    }
+
+    fn remove(&mut self, id: PacketId) {
+        if let Some(extra) = self.extra_holders.get_mut(&id) {
+            debug_assert!(*extra > 0, "extra MID holder count must be nonzero");
+            *extra = extra.saturating_sub(1);
+            if *extra == 0 {
+                self.extra_holders.remove(&id);
+            }
+            return;
+        }
+        let mid = id.get();
+        let Some((start, end)) = self.before(mid).filter(|&(_, end)| mid <= end) else {
+            debug_assert!(false, "removed MID must belong to an occupied range");
+            return;
+        };
+        if start == mid {
+            self.ranges.remove(&start);
+        } else {
+            let Some(previous_end) = self.ranges.get_mut(&start) else {
+                debug_assert!(false, "occupied MID range must exist");
+                return;
+            };
+            *previous_end = mid - 1;
+        }
+        if mid < end {
+            self.ranges.insert(mid + 1, end);
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Inbox {
     last_mid: u16,
@@ -323,7 +482,11 @@ pub(crate) struct Inbox {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     bridge_mids: BTreeSet<PacketId>,
     #[serde(skip)]
-    outgoing_mids: BTreeSet<PacketId>,
+    occupied_mids: MidRuns,
+    #[serde(skip)]
+    flight_positions: QueuePositions,
+    #[serde(skip)]
+    queue_positions: QueuePositions,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,23 +518,29 @@ pub(crate) enum Receive {
     Duplicate,
 }
 
-pub(crate) fn schedule_queue_expiry(expiry: &mut Option<Duration>, message: &Message) {
-    // Coalesce busy queues to at most one replicated sweep per hour. Legacy
-    // snapshots without a clock need an initial, replicated time anchor.
-    let at = if let Some(at) = message.broker_expires {
-        let at = message.expires.map_or(at, |mqtt| {
-            at.min(Duration::from_secs(mqtt.as_secs().saturating_add(1)))
-        });
-        const HOUR: u64 = 3600;
-        let elapsed = Duration::new(at.as_secs() % HOUR, at.subsec_nanos());
-        if elapsed.is_zero() {
-            at
-        } else {
-            at.saturating_add(Duration::from_secs(HOUR) - elapsed)
-        }
+pub(crate) fn queue_message_expiry(message: &Message) -> Duration {
+    // Legacy snapshots without a clock need an initial, replicated time anchor.
+    message.broker_expires.map_or(Duration::ZERO, |at| {
+        message
+            .expires
+            .and_then(|mqtt| mqtt.as_secs().checked_add(1))
+            .map_or(at, |mqtt| at.min(Duration::from_secs(mqtt)))
+    })
+}
+
+pub(crate) fn queue_expiry_tick(at: Duration) -> Duration {
+    // Coalesce busy queues to at most one replicated sweep per hour.
+    const HOUR: u64 = 3600;
+    let elapsed = Duration::new(at.as_secs() % HOUR, at.subsec_nanos());
+    if elapsed.is_zero() {
+        at
     } else {
-        Duration::ZERO
-    };
+        at.saturating_add(Duration::from_secs(HOUR) - elapsed)
+    }
+}
+
+fn schedule_queue_expiry(expiry: &mut Option<Duration>, message: &Message) {
+    let at = queue_expiry_tick(queue_message_expiry(message));
     *expiry = Some(expiry.map_or(at, |previous| previous.min(at)));
 }
 
@@ -516,12 +685,18 @@ impl Inbox {
     }
 
     pub(crate) fn restore_mids(&mut self) {
-        self.outgoing_mids = self
+        self.occupied_mids = MidRuns::default();
+        for id in self
             .in_flight
             .iter()
             .chain(&self.queued)
             .filter_map(|entry| entry.id)
-            .collect();
+            .chain(self.bridge_mids.iter().copied())
+        {
+            self.occupied_mids.insert(id);
+        }
+        self.flight_positions.rebuild(&self.in_flight);
+        self.queue_positions.rebuild(&self.queued);
     }
 
     pub(crate) fn restore_expiry(&mut self) {
@@ -547,6 +722,7 @@ impl Inbox {
         let mut expiry = None;
         let mut index = 0;
         let next_unsent = self.next_unsent;
+        let flight_len = self.in_flight.len();
         self.in_flight.retain_mut(|entry| {
             let reserved = index < next_unsent;
             index += 1;
@@ -574,10 +750,11 @@ impl Inbox {
                 self.send_used = self.send_used.saturating_sub(1);
             }
             if let Some(id) = entry.id {
-                self.outgoing_mids.remove(&id);
+                self.occupied_mids.remove(id);
             }
             false
         });
+        let queue_len = self.queued.len();
         self.queued.retain_mut(|entry| {
             let Some(delivery) = entry.delivery.as_mut() else {
                 return true;
@@ -595,11 +772,17 @@ impl Inbox {
                 true
             } else {
                 if let Some(id) = entry.id {
-                    self.outgoing_mids.remove(&id);
+                    self.occupied_mids.remove(id);
                 }
                 false
             }
         });
+        if self.in_flight.len() != flight_len {
+            self.flight_positions.rebuild(&self.in_flight);
+        }
+        if self.queued.len() != queue_len {
+            self.queue_positions.rebuild(&self.queued);
+        }
         trim_queue(&mut self.in_flight);
         trim_queue(&mut self.queued);
         for entry in self.incoming.values_mut() {
@@ -654,31 +837,34 @@ impl Inbox {
     }
 
     fn allocate_mid(&mut self) -> Option<PacketId> {
-        if self.outgoing_mids.len() + self.bridge_mids.len() == usize::from(u16::MAX) {
-            return None;
-        }
         // util_mosq.c: mosquitto__mid_generate wraps to one. A stalled
         // outgoing exchange or queued message must keep its ID across wraps.
-        loop {
-            self.last_mid = self.last_mid.wrapping_add(1).max(1);
-            let id = PacketId::new(self.last_mid).unwrap();
-            if !self.outgoing_mids.contains(&id) && !self.bridge_mids.contains(&id) {
-                return Some(id);
-            }
-        }
+        let first = self.last_mid.wrapping_add(1).max(1);
+        let id = self
+            .occupied_mids
+            .next_free(first)
+            .or_else(|| self.occupied_mids.next_free(1))?;
+        self.last_mid = id;
+        PacketId::new(id)
     }
 
     pub(crate) fn reserve_bridge_mid(&mut self) -> Option<PacketId> {
         let id = self.allocate_mid()?;
         self.bridge_mids.insert(id);
+        self.occupied_mids.insert(id);
         Some(id)
     }
 
     pub(crate) fn release_bridge_mid(&mut self, id: PacketId) {
-        self.bridge_mids.remove(&id);
+        if self.bridge_mids.remove(&id) {
+            self.occupied_mids.remove(id);
+        }
     }
 
     pub(crate) fn reset_bridge_mids(&mut self) {
+        for &id in &self.bridge_mids {
+            self.occupied_mids.remove(id);
+        }
         self.bridge_mids.clear();
     }
 
@@ -744,7 +930,7 @@ impl Inbox {
         }
         schedule_queue_expiry(&mut self.expiry, &delivery.message);
         if let Some(id) = id {
-            self.outgoing_mids.insert(id);
+            self.occupied_mids.insert(id);
         }
         let entry = Outgoing {
             delivery: Some(delivery),
@@ -757,6 +943,7 @@ impl Inbox {
             Offer::Ready
         } else {
             self.queue_stats.change(&entry, true);
+            self.queue_positions.insert(self.queued.len(), entry.id);
             self.queued.push_back(entry);
             Offer::Queued
         }
@@ -803,6 +990,7 @@ impl Inbox {
             self.send_used = (self.send_used + 1).min(usize::from(max));
         }
         self.flight_stats.change(&entry, true);
+        self.flight_positions.insert(self.in_flight.len(), entry.id);
         self.in_flight.push_back(entry);
     }
 
@@ -829,6 +1017,7 @@ impl Inbox {
             .is_some_and(|entry| self.flight_available(entry.qos(), config))
         {
             let entry = self.queued.pop_front().unwrap();
+            self.queue_positions.removed(&self.queued, 0, entry.id);
             self.queue_stats.change(&entry, false);
             self.push_flight(entry);
         }
@@ -1018,15 +1207,20 @@ impl Inbox {
     }
 
     pub(crate) fn iot_direct_nonce(&self, id: PacketId) -> Option<[u8; 16]> {
-        let entry = self
-            .in_flight
-            .iter()
-            .find(|entry| entry.id == Some(id) && entry.phase == Phase::AwaitAck)?;
+        let entry = if self.flight_positions.duplicates {
+            self.in_flight
+                .iter()
+                .find(|entry| entry.id == Some(id) && entry.phase == Phase::AwaitAck)?
+        } else {
+            let index = self.flight_positions.get(&self.in_flight, id)?;
+            let entry = self.in_flight.get(index)?;
+            (entry.phase == Phase::AwaitAck).then_some(entry)?
+        };
         crate::iot::direct_nonce(&entry.delivery.as_ref()?.message)
     }
 
     pub(crate) fn in_flight(&self, id: PacketId) -> bool {
-        self.in_flight.iter().any(|entry| entry.id == Some(id))
+        self.flight_positions.get(&self.in_flight, id).is_some()
     }
 
     // Promotions during this batch must not make an input ID eligible for
@@ -1068,20 +1262,21 @@ impl Inbox {
         ) {
             self.send_used = self.send_used.saturating_sub(1);
         }
-        if let Some(index) = self.in_flight.iter().position(|entry| entry.id == Some(id)) {
+        if let Some(index) = self.flight_positions.get(&self.in_flight, id) {
+            let Some(entry) = self.in_flight.get_mut(index) else {
+                debug_assert!(false, "indexed flight entry must still exist");
+                return true;
+            };
             // The local expiration notice can outlive the reservation (for
             // example, across a bridge transport reset). It cannot expire
             // an unattempted packet that happens to have the same MID.
             if kind == Ack::Expired
                 && (index >= self.next_unsent
-                    || !matches!(
-                        self.in_flight[index].phase,
-                        Phase::AwaitAck | Phase::AwaitRec
-                    ))
+                    || !matches!(entry.phase, Phase::AwaitAck | Phase::AwaitRec))
             {
                 return true;
             }
-            if !ack_entry(&mut self.in_flight[index], kind) {
+            if !ack_entry(entry, kind) {
                 return false;
             }
             if kind == Ack::Expired {
@@ -1092,16 +1287,24 @@ impl Inbox {
             }
         } else if kind != Ack::Expired
             && (queued_pubrec || kind != Ack::Received)
-            && let Some(index) = self.queued.iter().position(|entry| entry.id == Some(id))
+            && let Some(index) = self.queue_positions.get(&self.queued, id)
         {
             // handle_pubrec.c: handle__pubrec calls db__message_update_outgoing
             // with persist = true, which never looks at queued messages, so a
             // PUBREC naming a queued id only gets its PUBREL.
-            if !ack_entry(&mut self.queued[index], kind) {
+            let Some(entry) = self.queued.get_mut(index) else {
+                debug_assert!(false, "indexed queued entry must still exist");
+                return true;
+            };
+            if !ack_entry(entry, kind) {
                 return false;
             }
             if kind != Ack::Received {
-                let entry = self.queued.remove(index).unwrap();
+                let Some(entry) = self.queued.remove(index) else {
+                    debug_assert!(false, "indexed queued entry must still exist after ACK");
+                    return true;
+                };
+                self.queue_positions.removed(&self.queued, index, entry.id);
                 self.remove_queued_stats(&entry);
                 trim_queue(&mut self.queued);
             }
@@ -1114,11 +1317,13 @@ impl Inbox {
 
     fn remove_flight(&mut self, index: usize) -> Outgoing {
         let entry = self.in_flight.remove(index).unwrap();
+        self.flight_positions
+            .removed(&self.in_flight, index, entry.id);
         if index < self.next_unsent {
             self.next_unsent -= 1;
         }
         if let Some(id) = entry.id {
-            self.outgoing_mids.remove(&id);
+            self.occupied_mids.remove(id);
         }
         trim_queue(&mut self.in_flight);
         self.payloadless -= usize::from(entry.delivery.is_none());
@@ -1128,7 +1333,7 @@ impl Inbox {
 
     fn remove_queued_stats(&mut self, entry: &Outgoing) {
         if let Some(id) = entry.id {
-            self.outgoing_mids.remove(&id);
+            self.occupied_mids.remove(id);
         }
         self.payloadless -= usize::from(entry.delivery.is_none());
         self.queue_stats.change(entry, false);
@@ -1137,18 +1342,22 @@ impl Inbox {
     pub(crate) fn reset_outbound(&mut self) {
         self.dropped = false;
         self.next_unsent = 0;
+        let len = self.in_flight.len();
         self.in_flight.retain(|entry| {
             if entry.delivery.is_none() && !entry.is_release() {
                 self.payloadless -= 1;
                 self.flight_stats.change(entry, false);
                 if let Some(id) = entry.id {
-                    self.outgoing_mids.remove(&id);
+                    self.occupied_mids.remove(id);
                 }
                 false
             } else {
                 true
             }
         });
+        if self.in_flight.len() != len {
+            self.flight_positions.rebuild(&self.in_flight);
+        }
         trim_queue(&mut self.in_flight);
         for entry in &mut self.in_flight {
             entry.phase = if matches!(entry.phase, Phase::AwaitComp | Phase::Release) {
@@ -1172,7 +1381,9 @@ impl Inbox {
                 .count();
             self.in_flight = VecDeque::new();
             self.queued = VecDeque::new();
-            self.outgoing_mids.clear();
+            self.occupied_mids = MidRuns::default();
+            self.flight_positions = QueuePositions::default();
+            self.queue_positions = QueuePositions::default();
             self.flight_stats = Counters::default();
             self.queue_stats = Counters::default();
             self.last_delivered = None;
@@ -1206,6 +1417,8 @@ impl Inbox {
         if self.receive_maximum.is_none() {
             self.promote(config);
         }
+        let flight_len = self.in_flight.len();
+        let queue_len = self.queued.len();
         self.in_flight.retain(|entry| {
             let allowed = entry
                 .delivery
@@ -1214,7 +1427,7 @@ impl Inbox {
             if !allowed {
                 self.flight_stats.change(entry, false);
                 if let Some(id) = entry.id {
-                    self.outgoing_mids.remove(&id);
+                    self.occupied_mids.remove(id);
                 }
             }
             allowed
@@ -1227,11 +1440,17 @@ impl Inbox {
             if !allowed {
                 self.queue_stats.change(entry, false);
                 if let Some(id) = entry.id {
-                    self.outgoing_mids.remove(&id);
+                    self.occupied_mids.remove(id);
                 }
             }
             allowed
         });
+        if self.in_flight.len() != flight_len {
+            self.flight_positions.rebuild(&self.in_flight);
+        }
+        if self.queued.len() != queue_len {
+            self.queue_positions.rebuild(&self.queued);
+        }
         trim_queue(&mut self.in_flight);
         trim_queue(&mut self.queued);
         self.incoming_slots = self.incoming.len().min(self.incoming_maximum(config));
@@ -1642,6 +1861,119 @@ mod tests {
         inbox.release_bridge_mid(control);
         inbox.last_mid = 2;
         assert_eq!(inbox.reserve_bridge_mid(), Some(control));
+    }
+
+    #[test]
+    fn occupied_mid_runs_split_merge_and_find_the_same_next_gap_across_wrap() {
+        let mut inbox = Inbox {
+            last_mid: 4,
+            occupied_mids: MidRuns {
+                ranges: BTreeMap::from([(1, 2), (4, u16::MAX)]),
+                ..MidRuns::default()
+            },
+            ..Inbox::default()
+        };
+        let gap = inbox.reserve_bridge_mid().unwrap();
+        assert_eq!(gap.get(), 3);
+        assert_eq!(inbox.occupied_mids.ranges, BTreeMap::from([(1, u16::MAX)]));
+        assert_eq!(inbox.allocate_mid(), None);
+
+        inbox.occupied_mids.remove(PacketId::new(500).unwrap());
+        assert_eq!(
+            inbox.occupied_mids.ranges,
+            BTreeMap::from([(1, 499), (501, u16::MAX)])
+        );
+        assert_eq!(inbox.allocate_mid().unwrap().get(), 500);
+        inbox.release_bridge_mid(gap);
+        assert_eq!(inbox.allocate_mid(), Some(gap));
+    }
+
+    #[test]
+    fn ack_positions_preserve_deque_order_and_rebuild_on_restore() {
+        let config = BrokerConfig {
+            max_inflight_messages: 6,
+            ..BrokerConfig::default()
+        };
+        let mut inbox = Inbox::default();
+        let message = delivery(b"payload", QoS::AtLeastOnce);
+        for _ in 0..12 {
+            inbox.offer(message.clone(), true, QoS::ExactlyOnce, &config);
+        }
+        let id = |n| PacketId::new(n).unwrap();
+        assert_publish_id(&mut inbox, &config, 1);
+        assert!(inbox.ack(id(10), Ack::Acknowledged, &config)); // queued middle
+        assert!(inbox.ack(id(2), Ack::Acknowledged, &config)); // shift shorter front
+        assert!(inbox.ack(id(6), Ack::Acknowledged, &config)); // shift shorter back
+        assert!(inbox.ack(id(1), Ack::Acknowledged, &config)); // advance head and promote
+
+        let bytes = rmp_serde::to_vec(&inbox).unwrap();
+        let mut restored: Inbox = rmp_serde::from_slice(&bytes).unwrap();
+        restored.restore_mids();
+        assert_eq!(rmp_serde::to_vec(&restored).unwrap(), bytes);
+        for mut broker in [inbox, restored] {
+            for (queue, positions) in [
+                (&broker.in_flight, &broker.flight_positions),
+                (&broker.queued, &broker.queue_positions),
+            ] {
+                for (index, entry) in queue.iter().enumerate() {
+                    assert_eq!(positions.get(queue, entry.id.unwrap()), Some(index));
+                }
+            }
+            for expected in [3, 4, 5, 7, 8, 9, 11, 12] {
+                assert_publish_id(&mut broker, &config, expected);
+                assert!(broker.ack(id(expected), Ack::Acknowledged, &config));
+            }
+            assert_eq!(broker.outgoing_count(), 0);
+            assert!(broker.occupied_mids.ranges.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_imported_mid_remains_occupied_until_last_delivery_is_removed() {
+        let config = BrokerConfig::default();
+        let message = delivery(b"publish", QoS::AtLeastOnce);
+        let id = PacketId::new(1).unwrap();
+        let record = PersistentOutgoing {
+            message: Some(0),
+            id: Some(id),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            dup: false,
+            release: false,
+            queued: false,
+            identifier: 0,
+        };
+        let mut session = PersistentSession {
+            publisher: message.message.source.clone(),
+            last_mid: u16::MAX,
+            expiry_interval: None,
+            expires: None,
+            bridge: None,
+            subscriptions: Vec::new(),
+            outgoing: vec![record.clone(), record],
+            incoming: Vec::new(),
+        };
+        let mut inbox = Inbox::restore_persisted(
+            &mut session,
+            std::slice::from_ref(&message.message),
+            &config,
+            Duration::ZERO,
+        );
+        assert_publish_id(&mut inbox, &config, 1);
+        assert!(inbox.ack(id, Ack::Acknowledged, &config));
+        let bytes = rmp_serde::to_vec(&inbox).unwrap();
+        let mut restored: Inbox = rmp_serde::from_slice(&bytes).unwrap();
+        restored.restore_mids();
+
+        for mut inbox in [inbox, restored] {
+            let bridge_id = inbox.reserve_bridge_mid().unwrap();
+            assert_eq!(bridge_id.get(), 2);
+            assert_publish_id(&mut inbox, &config, 1);
+            assert!(inbox.ack(id, Ack::Acknowledged, &config));
+            inbox.release_bridge_mid(bridge_id);
+            inbox.last_mid = u16::MAX;
+            assert_eq!(inbox.reserve_bridge_mid(), Some(id));
+        }
     }
 
     #[test]

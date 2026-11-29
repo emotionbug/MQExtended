@@ -1198,17 +1198,18 @@ impl<S: StateMachine> Core<S> {
             && membership.membership().get_joint_config().len() == 1
         {
             asking
-                .filter(|asking| {
-                    membership
-                        .membership()
-                        .non_write_voter_ids()
-                        .any(|id| id == *asking)
+                .filter(|id| {
+                    membership.get_node(id).is_some() && !config_voter(membership.membership(), *id)
                 })
                 .and_then(|_| membership.log_id().map(|id| id.index))
         } else {
             None
         };
-        let voters = membership.voter_ids().count();
+        let voters = match membership.membership().get_joint_config().as_slice() {
+            [] => 0,
+            [voters] => voters.len(),
+            _ => membership.voter_ids().count(),
+        };
         let voters = if voters == 0 {
             self.store
                 .status
@@ -1808,7 +1809,6 @@ impl<S: StateMachine> Core<S> {
         }
         let membership = stored.membership();
         let joint = membership.get_joint_config();
-        let mut voters: BTreeSet<_> = membership.voter_ids().collect();
         let preconditions = || {
             [
                 Precondition::CommittedLeaderId {
@@ -1834,6 +1834,10 @@ impl<S: StateMachine> Core<S> {
             }
             return Ok(true);
         }
+        if candidates.is_empty() {
+            return Ok(true);
+        }
+        let mut voters: BTreeSet<_> = membership.voter_ids().collect();
         let deadline = Instant::now() + self.request_timeout.min(Duration::from_millis(200));
         let mut probes: FuturesUnordered<_> = candidates
             .into_iter()
@@ -2517,13 +2521,14 @@ impl<S: StateMachine> Core<S> {
             op,
             Op::Write | Op::ReadIndex | Op::MeshRequest | Op::MeshSend
         ) && !self.is_voter(from)
-            && !self
-                .raft
-                .metrics()
-                .borrow_watched()
-                .committed_membership_config
-                .voter_ids()
-                .any(|id| id == from)
+            && !config_voter(
+                self.raft
+                    .metrics()
+                    .borrow_watched()
+                    .committed_membership_config
+                    .membership(),
+                from,
+            )
         {
             if matches!(op, Op::Write) {
                 let reply: Route<Option<Bytes>> = if established {
@@ -2560,13 +2565,13 @@ impl<S: StateMachine> Core<S> {
                 encode(&result).map(Bytes::from)
             }
             Op::Vote | Op::PreVote => {
-                let effective = self
-                    .raft
-                    .metrics()
-                    .borrow_watched()
-                    .membership_config
-                    .clone();
-                if effective.log_id().is_some() && !effective.voter_ids().any(|id| id == from) {
+                let known = {
+                    let receiver = self.raft.metrics();
+                    let metrics = receiver.borrow_watched();
+                    let effective = &metrics.membership_config;
+                    effective.log_id().is_none() || config_voter(effective.membership(), from)
+                };
+                if !known {
                     return Err(invalid_data("candidate is not a known voter"));
                 }
                 let request: VoteRequest<Types> = decode(frame)?;
@@ -2856,12 +2861,30 @@ fn check_vote_sender(vote: VoteOf<Types>, from: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn config_voter(membership: &MembershipOf<Types>, node_id: u64) -> bool {
+    membership
+        .get_joint_config()
+        .iter()
+        .any(|voters| voters.contains(&node_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ClusterSecurity;
     use openraft::alias::EntryOf;
     use openraft::storage::{RaftLogStorage, RaftStateMachine};
+
+    #[test]
+    fn voter_lookup_matches_the_joint_configuration_union() {
+        let joint = vec![BTreeSet::from([1, 2]), BTreeSet::from([2, 3])];
+        let membership = MembershipOf::<Types>::new_with_defaults(joint, 1..=4);
+        let voters: BTreeSet<_> = membership.voter_ids().collect();
+        for id in 1..=5 {
+            assert_eq!(config_voter(&membership, id), voters.contains(&id));
+        }
+        assert!(!config_voter(&MembershipOf::<Types>::default(), 1));
+    }
 
     #[derive(Default)]
     struct Counter(u64);

@@ -1,6 +1,5 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
 use std::ops::Bound::Unbounded;
+use std::sync::Arc;
 
 use super::*;
 
@@ -21,6 +20,59 @@ pub(super) struct Group {
     pub(super) tags: tags::Tags,
     children: BTreeSet<String>,
     members: BTreeMap<String, uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Descendants {
+    groups: BTreeSet<String>,
+    // Includes direct members. Names are shared with their ancestor indexes.
+    members: BTreeSet<Arc<str>>,
+}
+
+pub(super) fn build_descendants(groups: &BTreeMap<String, Group>) -> BTreeMap<String, Descendants> {
+    let mut index: BTreeMap<_, _> = groups
+        .keys()
+        .map(|name| (name.clone(), Descendants::default()))
+        .collect();
+    for (name, group) in groups {
+        for ancestor in parents(groups, name) {
+            index
+                .get_mut(ancestor)
+                .expect("existing ancestor")
+                .groups
+                .insert(name.clone());
+        }
+        for thing in group.members.keys() {
+            change_indexed_membership(groups, &mut index, name, thing, true);
+        }
+    }
+    index
+}
+
+fn change_indexed_membership(
+    groups: &BTreeMap<String, Group>,
+    index: &mut BTreeMap<String, Descendants>,
+    group_name: &str,
+    thing: &str,
+    add: bool,
+) {
+    let key = add.then(|| Arc::<str>::from(thing));
+    for group in std::iter::once(group_name).chain(parents(groups, group_name)) {
+        let members = &mut index.get_mut(group).expect("existing group index").members;
+        if let Some(key) = &key {
+            members.insert(Arc::clone(key));
+        } else {
+            members.remove(thing);
+        }
+    }
+}
+
+fn parents<'a>(
+    groups: &'a BTreeMap<String, Group>,
+    group: &str,
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    let parent = move |name: &str| groups.get(name).and_then(|group| group.parent.as_deref());
+    std::iter::successors(parent(group), move |name| parent(name))
 }
 
 impl Group {
@@ -138,10 +190,19 @@ impl Store {
         let response = Response::json(200, group.identity(r, name));
         self.group_event(name, &group, Operation::Created, events);
         if let Some(parent) = group.parent.as_deref() {
+            for ancestor in std::iter::once(parent).chain(parents(&self.groups, parent)) {
+                self.descendants
+                    .get_mut(ancestor)
+                    .expect("existing ancestor")
+                    .groups
+                    .insert(name.to_owned());
+            }
             let parent_group = self.groups.get_mut(parent).expect("validated parent group");
             parent_group.children.insert(name.to_owned());
             hierarchy_event(parent, parent_group, name, &group, Operation::Added, events);
         }
+        self.descendants
+            .insert(name.to_owned(), Descendants::default());
         self.groups.insert(name.to_owned(), group);
         Ok(response)
     }
@@ -196,6 +257,7 @@ impl Store {
             &mut group.attributes,
             MAX_GROUP_ATTRIBUTES,
             &mut self.data_bytes,
+            |_, _, _| {},
         )?;
         if !description_changed && !attrs_changed {
             return Ok(Response::json(200, json!({"version": group.version})));
@@ -227,7 +289,18 @@ impl Store {
                 .expect("thing group already checked");
             self.data_bytes -= field_bytes(&group.attributes) + field_bytes(&group.tags);
             self.group_event(name, &group, Operation::Deleted, events);
+            self.descendants.remove(name);
             if let Some(parent) = group.parent.as_deref() {
+                for ancestor in std::iter::once(parent).chain(parents(&self.groups, parent)) {
+                    let descendants = self
+                        .descendants
+                        .get_mut(ancestor)
+                        .expect("existing ancestor");
+                    descendants.groups.remove(name);
+                    for thing in group.members.keys() {
+                        descendants.members.remove(thing.as_str());
+                    }
+                }
                 let parent_group = self.groups.get_mut(parent).expect("existing parent group");
                 parent_group.children.remove(name);
                 hierarchy_event(
@@ -291,9 +364,9 @@ impl Store {
 
     pub(super) fn list_groups(&self, r: &Request) -> Result<Response> {
         let parent = query(r, "parentGroup");
-        if let Some(parent) = parent {
-            self.require_group(parent, "parentGroup")?;
-        }
+        let group = parent
+            .map(|parent| self.require_group(parent, "parentGroup"))
+            .transpose()?;
         let prefix = query(r, "namePrefixFilter");
         if let Some(prefix) = prefix {
             check_name(prefix, "namePrefixFilter")?;
@@ -301,24 +374,31 @@ impl Store {
         let recursive = query_bool(r, "recursive")?;
         let page = Page::read(r)?;
         let start = page.start_with_prefix(prefix);
-        let groups = self
-            .groups
-            .range::<str, _>((start, Unbounded))
-            .take_while(|(name, _)| prefix.is_none_or(|prefix| name.starts_with(prefix)))
-            .filter(|(name, group)| {
-                parent.is_none_or(|parent| {
-                    if recursive {
-                        self.parents(name).any(|ancestor| ancestor == parent)
-                    } else {
-                        group.parent.as_deref() == Some(parent)
-                    }
-                })
-            });
-        Ok(page.response(
-            "thingGroups",
-            groups.map(|(name, _)| (name.as_str(), ())),
-            |name, ()| group_entry(r, name),
-        ))
+        let children = if recursive {
+            parent
+                .and_then(|parent| self.descendants.get(parent))
+                .map(|index| &index.groups)
+        } else {
+            group.map(|group| &group.children)
+        };
+        let children = children
+            .into_iter()
+            .flat_map(|children| children.range::<str, _>((start, Unbounded)))
+            .map(String::as_str);
+        let roots = parent
+            .is_none()
+            .then(|| self.groups.range::<str, _>((start, Unbounded)))
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name.as_str());
+        let groups = children
+            .chain(roots)
+            .take_while(|name| prefix.is_none_or(|prefix| name.starts_with(prefix)));
+        Ok(
+            page.response("thingGroups", groups.map(|name| (name, ())), |name, ()| {
+                group_entry(r, name)
+            }),
+        )
     }
 
     pub(super) fn list_groups_for_thing(&self, r: &Request, thing_name: &str) -> Result<Response> {
@@ -354,37 +434,21 @@ impl Store {
         recursive: bool,
         after: Bound<&str>,
     ) -> impl Iterator<Item = &'a str> + use<'a> {
-        let group = self.groups.get(group_name);
-        let range = |g: &'a Group| g.members.range::<str, _>((after, Unbounded));
-        let direct = group
-            .filter(|_| !recursive)
-            .map(range)
+        let direct = (!recursive)
+            .then(|| self.groups.get(group_name))
+            .flatten()
+            .map(|group| group.members.range::<str, _>((after, Unbounded)))
             .into_iter()
             .flatten()
             .map(|(name, _)| name.as_str());
-        // A thing can only join one group in the hierarchy, so the sorted streams
-        // are disjoint. Merge lazily so a small page or a bounded Jobs lookup never
-        // collects every member of the subtree.
-        let mut sources = Vec::new();
-        let mut heap = BinaryHeap::new();
-        if let Some(group) = group.filter(|_| recursive) {
-            let mut pending = vec![group];
-            while let Some(group) = pending.pop() {
-                let mut members = range(group);
-                if let Some((name, _)) = members.next() {
-                    heap.push(Reverse((name.as_str(), sources.len())));
-                    sources.push(members);
-                }
-                pending.extend(group.children.iter().map(|child| &self.groups[child]));
-            }
-        }
-        direct.chain(std::iter::from_fn(move || {
-            let Reverse((name, source)) = heap.pop()?;
-            if let Some((next, _)) = sources[source].next() {
-                heap.push(Reverse((next.as_str(), source)));
-            }
-            Some(name)
-        }))
+        let descendants = recursive
+            .then(|| self.descendants.get(group_name))
+            .flatten()
+            .map(|index| index.members.range::<str, _>((after, Unbounded)))
+            .into_iter()
+            .flatten()
+            .map(AsRef::as_ref);
+        direct.chain(descendants)
     }
 
     pub(super) fn change_group_membership(
@@ -500,6 +564,13 @@ impl Store {
                     Operation::Removed,
                     events,
                 );
+                change_indexed_membership(
+                    &self.groups,
+                    &mut self.descendants,
+                    name,
+                    thing_name,
+                    false,
+                );
             }
         }
         for name in add {
@@ -520,6 +591,13 @@ impl Store {
                     membership_id,
                     Operation::Added,
                     events,
+                );
+                change_indexed_membership(
+                    &self.groups,
+                    &mut self.descendants,
+                    name,
+                    thing_name,
+                    true,
                 );
             }
         }
@@ -549,6 +627,7 @@ impl Store {
                     output,
                 );
             }
+            change_indexed_membership(&self.groups, &mut self.descendants, name, thing_name, false);
         }
     }
 
@@ -560,12 +639,7 @@ impl Store {
     }
 
     fn parents<'a>(&'a self, group: &str) -> impl Iterator<Item = &'a str> + use<'a> {
-        let parent = move |name: &str| {
-            self.groups
-                .get(name)
-                .and_then(|group| group.parent.as_deref())
-        };
-        std::iter::successors(parent(group), move |name| parent(name))
+        parents(&self.groups, group)
     }
 
     pub(crate) fn group_ancestors(&self, group: &str) -> Option<Vec<&str>> {
@@ -576,14 +650,15 @@ impl Store {
         })
     }
 
-    pub(crate) fn thing_groups(&self, thing: &str) -> Vec<&str> {
-        self.things.get(thing).map_or_else(Vec::new, |thing| {
-            thing
-                .groups
-                .iter()
-                .flat_map(|name| std::iter::once(name.as_str()).chain(self.parents(name)))
-                .collect()
-        })
+    pub(crate) fn thing_groups<'a>(
+        &'a self,
+        thing: &str,
+    ) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.things
+            .get(thing)
+            .into_iter()
+            .flat_map(|thing| &thing.groups)
+            .flat_map(move |name| std::iter::once(name.as_str()).chain(self.parents(name)))
     }
 
     pub(crate) fn nearest_group_setting<T: Ord>(

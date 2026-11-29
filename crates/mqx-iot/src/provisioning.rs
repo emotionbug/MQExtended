@@ -328,23 +328,104 @@ struct Claim {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "StoredProvisioning")]
 pub(super) struct Store {
+    templates: BTreeMap<String, control::Template>,
+    pending: BTreeMap<Arc<str>, Pending>,
+    claims: BTreeMap<String, Claim>,
+    expiry: BTreeSet<(u64, Expiry)>,
+    #[serde(skip)]
+    pending_by_certificate: BTreeMap<String, Arc<str>>,
+    #[serde(skip)]
+    claims_by_template: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Deserialize)]
+struct StoredProvisioning {
     templates: BTreeMap<String, control::Template>,
     pending: BTreeMap<Arc<str>, Pending>,
     claims: BTreeMap<String, Claim>,
     expiry: BTreeSet<(u64, Expiry)>,
 }
 
+impl From<StoredProvisioning> for Store {
+    fn from(stored: StoredProvisioning) -> Self {
+        let pending_by_certificate = stored
+            .pending
+            .iter()
+            .map(|(client, pending)| (pending.cert_id.clone(), Arc::clone(client)))
+            .collect();
+        let mut claims_by_template = BTreeMap::<String, BTreeSet<String>>::new();
+        for (id, claim) in &stored.claims {
+            claims_by_template
+                .entry(claim.template.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+        Self {
+            templates: stored.templates,
+            pending: stored.pending,
+            claims: stored.claims,
+            expiry: stored.expiry,
+            pending_by_certificate,
+            claims_by_template,
+        }
+    }
+}
+
 impl Store {
     pub(super) fn remove_pending_certificate(&mut self, cert_id: &str) {
-        self.pending.retain(|client, pending| {
-            if pending.cert_id != cert_id {
-                return true;
+        if let Some(client) = self.pending_by_certificate.get(cert_id).cloned() {
+            self.remove_pending(&client);
+        }
+    }
+
+    fn insert_pending(&mut self, client: Arc<str>, pending: Pending) -> Option<Pending> {
+        let old = self.remove_pending(&client);
+        self.pending_by_certificate
+            .insert(pending.cert_id.clone(), Arc::clone(&client));
+        self.expiry
+            .insert((pending.expires, Expiry::Pending(Arc::clone(&client))));
+        self.pending.insert(client, pending);
+        old
+    }
+
+    fn remove_pending(&mut self, client: &str) -> Option<Pending> {
+        let (client, pending) = self.pending.remove_entry(client)?;
+        self.pending_by_certificate.remove(&pending.cert_id);
+        self.expiry
+            .remove(&(pending.expires, Expiry::Pending(client)));
+        Some(pending)
+    }
+
+    fn insert_claim(&mut self, id: String, claim: Claim) {
+        self.claims_by_template
+            .entry(claim.template.clone())
+            .or_default()
+            .insert(id.clone());
+        self.expiry
+            .insert((claim.expires, Expiry::Claim(id.clone())));
+        self.claims.insert(id, claim);
+    }
+
+    fn remove_claim(&mut self, id: &str) {
+        if let Some((id, claim)) = self.claims.remove_entry(id) {
+            if let Some(ids) = self.claims_by_template.get_mut(&claim.template) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.claims_by_template.remove(&claim.template);
+                }
             }
-            self.expiry
-                .remove(&(pending.expires, Expiry::Pending(client.clone())));
-            false
-        });
+            self.expiry.remove(&(claim.expires, Expiry::Claim(id)));
+        }
+    }
+
+    fn remove_template_claims(&mut self, template: &str) {
+        if let Some(ids) = self.claims_by_template.remove(template) {
+            for id in ids {
+                self.remove_claim(&id);
+            }
+        }
     }
 }
 
@@ -499,8 +580,7 @@ impl crate::Store {
         Attempt {
             ca_id,
             leaf_der,
-            roles,
-            nonce,
+            provisioning,
         }: Attempt,
         now: u64,
         (region, account): (&str, &str),
@@ -526,7 +606,10 @@ impl crate::Store {
         let Ok((role, document)) = self.provisioning.jitp_document(config) else {
             return false;
         };
-        let Some(role) = roles.as_ref().and_then(|local| local.roles.get(role)) else {
+        let Some((roles, identity)) = provisioning else {
+            return false;
+        };
+        let Some(role) = roles.roles.get(role) else {
             return false;
         };
         let Ok(parameters) = document.jitp_parameters(&verified.leaf) else {
@@ -550,12 +633,6 @@ impl crate::Store {
         {
             return false;
         }
-        let identity = nonce.unwrap_or_else(|| {
-            // Keep the original identity when replaying an older command.
-            let mut identity = [0; 16];
-            hex::decode_to_slice(&id[..32], &mut identity).expect("SHA-256 certificate ID");
-            identity
-        });
         let context = Request {
             action: String::new(),
             path: Vec::new(),
@@ -695,12 +772,12 @@ impl crate::Store {
                 .expect("due provisioning expiry");
             match key {
                 Expiry::Pending(client) => {
-                    if let Some(pending) = self.provisioning.pending.remove(&client) {
+                    if let Some(pending) = self.provisioning.remove_pending(&client) {
                         self.certificates.remove_pending(&pending.cert_id);
                     }
                 }
                 Expiry::Claim(id) => {
-                    self.provisioning.claims.remove(&id);
+                    self.provisioning.remove_claim(&id);
                 }
             }
             changed = true;
@@ -781,8 +858,7 @@ impl crate::Store {
                 let (cert_id, expires) = issued.expiry(now)?;
                 let response = issued.insert(&mut self.certificates, &ctx)?;
                 let expires = expires.min(now.saturating_add(OWNERSHIP_TTL));
-                let expiry_key = Expiry::Pending(key.clone());
-                if let Some(previous) = self.provisioning.pending.insert(
+                if let Some(previous) = self.provisioning.insert_pending(
                     key,
                     Pending {
                         owner,
@@ -791,12 +867,8 @@ impl crate::Store {
                         cert_id,
                     },
                 ) {
-                    self.provisioning
-                        .expiry
-                        .remove(&(previous.expires, expiry_key.clone()));
                     self.certificates.remove_pending(&previous.cert_id);
                 }
-                self.provisioning.expiry.insert((expires, expiry_key));
                 Ok(response)
             }
             DeviceAction::Register {
@@ -820,7 +892,7 @@ impl crate::Store {
                     .ok_or_else(denied)?;
                 let role = device.roles.roles.get(&t.role).ok_or_else(denied)?;
                 let plan = t
-                    .current()?
+                    .current()
                     .resolve(&parameters, Some(&pending.cert_id), role)?;
                 plan.check_groups(role, &self.registry)?;
                 let id = pending.cert_id.clone();
@@ -833,14 +905,9 @@ impl crate::Store {
                     &identity,
                     events,
                 )?;
-                let pending = self
-                    .provisioning
-                    .pending
-                    .remove(&owner.client)
-                    .expect("validated ownership token");
                 self.provisioning
-                    .expiry
-                    .remove(&(pending.expires, Expiry::Pending(owner.client)));
+                    .remove_pending(&owner.client)
+                    .expect("validated ownership token");
                 Ok(Response::json(
                     200,
                     json!({"thingName": plan.name, "deviceConfiguration": plan.configuration}),

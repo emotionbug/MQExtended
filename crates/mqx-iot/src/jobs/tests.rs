@@ -915,3 +915,194 @@ fn paginated_jobs_resume_after_the_row_that_supplied_the_cursor_is_deleted() {
     assert_eq!(rows[1]["jobId"], "c");
     assert!(tail.get("nextToken").is_none());
 }
+
+#[test]
+fn device_job_indexes_match_authoritative_executions_after_compact_restore() {
+    let mut store = Store::default();
+    let mut events = Vec::new();
+    for id in ["c", "a", "b"] {
+        ok(
+            &mut store,
+            req(CONTROL, "PUT", &format!("/jobs/{id}"), CREATE_INSTALL),
+            &mut events,
+        );
+    }
+    let update = req(
+        DATA,
+        "POST",
+        "/things/demo/jobs/a",
+        br#"{"status":"IN_PROGRESS"}"#,
+    );
+    ok(&mut store, update.clone(), &mut events);
+    let bytes = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&bytes).unwrap();
+
+    let verify = |store: &Store| {
+        let tenant = store.tenant(&update).unwrap();
+        let history: Vec<_> = tenant
+            .jobs
+            .iter()
+            .filter_map(|(id, job)| Some((id.as_str(), job.execution("demo", "demo-id")?)))
+            .collect();
+        let mut expected: Vec<_> = history
+            .iter()
+            .copied()
+            .filter(|(_, e)| e.status.pending())
+            .collect();
+        expected.sort_unstable_by_key(|(_, e)| e.queue_key());
+        assert_eq!(
+            tenant
+                .pending("demo", "demo-id")
+                .map(|(id, _, e)| (id, e.number))
+                .collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .map(|(id, e)| (id, e.number))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tenant
+                .executions_for("demo", "demo-id", (Bound::Unbounded, Bound::Unbounded))
+                .map(|(id, _, e)| (id, e.number))
+                .collect::<Vec<_>>(),
+            history
+                .into_iter()
+                .map(|(id, e)| (id, e.number))
+                .collect::<Vec<_>>()
+        );
+        for job in tenant.jobs.values() {
+            assert_eq!(
+                job.pending,
+                job.executions
+                    .values()
+                    .filter(|e| e.status.pending())
+                    .count()
+            );
+        }
+        assert!(tenant.next("demo", "replacement-id").is_none());
+    };
+    verify(&store);
+    verify(&restored);
+    let mut delete = req(
+        CONTROL,
+        "DELETE",
+        "/things/demo/jobs/b/executionNumber/3",
+        b"",
+    );
+    delete.query.insert("force".into(), "true".into());
+    let mut cancel = req(CONTROL, "PUT", "/jobs/c/cancel", b"{}");
+    cancel.query.insert("force".into(), "true".into());
+    for r in [
+        req(
+            DATA,
+            "POST",
+            "/things/demo/jobs/a",
+            br#"{"status":"SUCCEEDED"}"#,
+        ),
+        mqtt_req("$aws/things/demo/jobs/start-next", b"{}"),
+        delete,
+        cancel,
+        req(CONTROL, "DELETE", "/jobs/a", b""),
+    ] {
+        events.clear();
+        let mut restored_events = Vec::new();
+        assert_eq!(
+            ok(&mut store, r.clone(), &mut events),
+            ok(&mut restored, r, &mut restored_events)
+        );
+        assert_eq!(events, restored_events);
+        verify(&store);
+        verify(&restored);
+    }
+}
+
+#[test]
+fn create_job_reclaims_expired_terminal_history_only_if_admitted() {
+    let mut store = Store::default();
+    let mut tenant = Tenant::default();
+    for (id, start) in std::iter::once(0)
+        .chain((1..MAX_EXECUTIONS).step_by(MAX_TARGET_THINGS))
+        .enumerate()
+    {
+        let completed = id == 0;
+        let end = if completed {
+            1
+        } else {
+            (start + MAX_TARGET_THINGS).min(MAX_EXECUTIONS)
+        };
+        let executions = (start..end)
+            .map(|i| {
+                (
+                    format!("node-{}", i % MAX_TARGET_THINGS),
+                    Execution {
+                        thing_id: format!("device-{}", i % MAX_TARGET_THINGS),
+                        number: i as i64 + 1,
+                        version: 1,
+                        status: if completed {
+                            Status::Succeeded
+                        } else {
+                            Status::Queued
+                        },
+                        details: None,
+                        queued: NOW,
+                        started: None,
+                        updated: NOW,
+                        force_canceled: false,
+                    },
+                )
+            })
+            .collect();
+        tenant.insert_job(
+            &format!("batch-{id:02}"),
+            Job {
+                document: "{}".into(),
+                targets: vec![format!("arn:aws:iot:{REGION}:{ACCOUNT}:thinggroup/fleet")],
+                description: None,
+                created: NOW,
+                updated: NOW,
+                completed: completed.then_some(NOW),
+                cancellation: None,
+                executions,
+                tags: BTreeMap::new(),
+                pending: if completed { 0 } else { end - start },
+            },
+        );
+    }
+    store
+        .regions
+        .insert(REGION.into(), BTreeMap::from([(ACCOUNT.into(), tenant)]));
+    store.last_execution = MAX_EXECUTIONS as i64;
+    let bytes = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&bytes).unwrap();
+    let mut create = req(CONTROL, "PUT", "/jobs/new", CREATE_INSTALL);
+    for store in [&mut store, &mut restored] {
+        create.now = NOW + JOB_HISTORY_SECONDS - 1;
+        error(store, &create, 410, "LimitExceededException");
+
+        create.now += 1;
+        let mut oversized = create.clone();
+        oversized.body = format!(
+            r#"{{"document":"{{}}","targets":["arn:aws:iot:{REGION}:{ACCOUNT}:thing/demo","arn:aws:iot:{REGION}:{ACCOUNT}:thing/other"]}}"#
+        ).into_bytes();
+        error(store, &oversized, 410, "LimitExceededException");
+        assert_eq!(rmp_serde::to_vec(&*store).unwrap(), bytes);
+
+        ok(store, create.clone(), &mut Vec::new());
+        let tenant = store.tenant(&create).unwrap();
+        assert!(!tenant.jobs.contains_key("batch-00"));
+        assert!(tenant.jobs.contains_key("batch-01"));
+        assert!(!tenant.by_thing["node-0"].all.contains("batch-00"));
+        assert_eq!(
+            tenant.next("demo", "demo-id").unwrap().2.number,
+            MAX_EXECUTIONS as i64 + 1
+        );
+        assert_eq!(
+            tenant
+                .jobs
+                .values()
+                .map(|job| job.executions.len())
+                .sum::<usize>(),
+            MAX_EXECUTIONS
+        );
+    }
+}

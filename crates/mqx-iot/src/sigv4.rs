@@ -613,27 +613,44 @@ fn validate_signed_headers(
     presigned: bool,
     service: &str,
 ) -> Result<(), Error> {
-    let has = |expected| signed.split(';').any(|name| name == expected);
-    if !has("host")
-        || !presigned
-            && !has(if headers.contains_key(AMZ_DATE) {
-                AMZ_DATE
-            } else {
-                "date"
-            })
-    {
+    let date = if headers.contains_key(AMZ_DATE) {
+        AMZ_DATE
+    } else {
+        "date"
+    };
+    let required = |name: &str| {
+        (name.starts_with("x-amz-") || name == "x-amzn-principal")
+            && name != "x-amz-user-agent"
+            && !(service == "s3" && name == AMZ_HASH)
+    };
+    let mut previous = "";
+    let mut has_host = false;
+    let mut has_date = presigned;
+    let mut signed_required = 0;
+    for name in signed.split(';') {
+        if name <= previous
+            || name == AUTHORIZATION.as_str()
+            || name.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err(Error::InvalidSignedHeaders);
+        }
+        previous = name;
+        has_host |= name == HOST.as_str();
+        has_date |= name == date;
+        signed_required += usize::from(required(name) && headers.contains_key(name));
+    }
+    if !has_host || !has_date {
         return Err(Error::InvalidSignedHeaders);
     }
     reject_streaming(headers)?;
     if headers.contains_key("x-amz-region-set") {
         return Err(Error::UnsupportedAlgorithm);
     }
-    if headers.keys().map(HeaderName::as_str).any(|name| {
-        (name.starts_with("x-amz-") || name == "x-amzn-principal")
-            && name != "x-amz-user-agent"
-            && !(service == "s3" && name == AMZ_HASH)
-            && !has(name)
-    }) {
+    let required_count = headers
+        .keys()
+        .filter(|name| required(name.as_str()))
+        .count();
+    if signed_required != required_count {
         return Err(Error::InvalidSignedHeaders);
     }
     Ok(())
@@ -803,15 +820,8 @@ impl CanonicalRequest {
         signed: &str,
         payload: &str,
     ) -> Result<[u8; 64], Error> {
-        let mut previous = "";
+        // Verify validated the list; sign constructs it from sorted unique header names.
         for name in signed.split(';') {
-            if name <= previous
-                || name == AUTHORIZATION.as_str()
-                || name.bytes().any(|b| b.is_ascii_uppercase())
-            {
-                return Err(Error::InvalidSignedHeaders);
-            }
-            previous = name;
             self.digest.update(name.as_bytes());
             self.digest.update(b":");
             if name == HOST.as_str() {
@@ -933,6 +943,32 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("example.amazonaws.com"));
         headers
+    }
+
+    #[test]
+    fn signed_header_coverage_requires_each_distinct_aws_header() {
+        let mut headers = example_headers();
+        headers.insert(AMZ_DATE, HeaderValue::from_static("20150830T123600Z"));
+        headers.append("x-amz-meta-sensor", HeaderValue::from_static("1"));
+        headers.append("x-amz-meta-sensor", HeaderValue::from_static("2"));
+        headers.insert("x-amzn-principal", HeaderValue::from_static("sensor"));
+        headers.insert("x-amz-user-agent", HeaderValue::from_static("sdk"));
+        let full = "host;x-amz-date;x-amz-meta-sensor;x-amzn-principal";
+        assert_eq!(
+            validate_signed_headers(&headers, full, false, "iot"),
+            Ok(())
+        );
+        for incomplete in [
+            "host;x-amz-date;x-amz-meta-sensor",
+            "host;x-amz-date;x-amz-meta-sensor;x-amz-meta-sensor",
+            "host;x-amz-date;x-amzn-principal;x-amz-meta-sensor",
+            "host;x-amz-date;x-amz-meta-other;x-amz-meta-sensor",
+        ] {
+            assert_eq!(
+                validate_signed_headers(&headers, incomplete, false, "iot"),
+                Err(Error::InvalidSignedHeaders),
+            );
+        }
     }
 
     #[test]

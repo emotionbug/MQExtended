@@ -28,10 +28,8 @@ use ring::{
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
-use self::{
-    input::{Input, Query},
-    lambda::{InvokeError, Lambda},
-};
+pub(crate) use self::input::Input;
+use self::lambda::{InvokeError, Lambda};
 use crate::{
     CertIdentity, IotEndpoint, ListenerConfig, ListenerProtocol, ServerError,
     iot_endpoint::https_authority_matches,
@@ -82,7 +80,7 @@ impl Client {
             let event = authorizers::test_event(request, &definition)?;
             let callback = self
                 .lambda
-                .invoke(&definition, &event)
+                .invoke(&definition, encode_event(event)?)
                 .await
                 .map_err(invoke_failure)?;
             let current = broker.iot_authorizer_test_definition(request, target)?;
@@ -99,11 +97,10 @@ impl Client {
         &self,
         broker: &Broker,
         request: Request,
-        uri: &Uri,
-        headers: &HeaderMap,
+        input: Input,
         connection: &HttpConnection,
     ) -> Response {
-        self.publish_http_checked(broker, request, uri, headers, connection)
+        self.publish_http_checked(broker, request, input, connection)
             .await
             .unwrap_or_else(|error| error)
     }
@@ -112,20 +109,12 @@ impl Client {
         &self,
         broker: &Broker,
         mut request: Request,
-        uri: &Uri,
-        headers: &HeaderMap,
+        input: Input,
         connection: &HttpConnection,
     ) -> Result<Response, Response> {
-        if !self.allow_http_publish || request.action != "Publish" || has_aws_auth(uri, headers) {
+        if !self.allow_http_publish || request.action != "Publish" {
             return Err(denied());
         }
-        let input = Input::http(
-            uri.query(),
-            headers
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_bytes())),
-        )
-        .ok_or_else(denied)?;
         let definition = self.resolve(broker, &input)?;
         // Strip custom auth fields and reject non-Publish query values before invoking Lambda.
         request.query = input.publish_query(&definition).ok_or_else(denied)?;
@@ -142,8 +131,9 @@ impl Client {
             connection.id,
         )
         .ok_or_else(denied)?;
+        drop(input);
         let authorization = self
-            .http_authorization(broker, connection, &definition, &event)
+            .http_authorization(broker, connection, &definition, event)
             .await?;
         // The packet payload is the only body accepted here. Authentication
         // headers never enter the broker, and strip auth fields before Raft.
@@ -158,12 +148,12 @@ impl Client {
         broker: &Broker,
         connection: &HttpConnection,
         definition: &Definition,
-        event: &Event,
+        event: Event,
     ) -> Result<IotAuthorization, Response> {
-        let cache_key = definition.cache_http.then(|| {
-            let body = serde_json::to_vec(event).expect("validated event JSON");
-            digest::digest(&digest::SHA256, &body)
-        });
+        let event = encode_event(event)?;
+        let cache_key = definition
+            .cache_http
+            .then(|| digest::digest(&digest::SHA256, &event));
         if let Some(key) = cache_key.as_ref() {
             let cache = connection.cache.lock().unwrap();
             if let Some(cached) = cache.as_ref()
@@ -198,7 +188,7 @@ impl Client {
         &self,
         broker: &Broker,
         definition: &Definition,
-        event: &Event,
+        event: Vec<u8>,
         id: [u8; 16],
     ) -> Result<IotAuthorization, Response> {
         let callback = self
@@ -235,11 +225,14 @@ impl HttpConnection {
 
 /// Any SigV4 signal pins the signed branch, even if malformed. A signed request
 /// or a request with an AWS session token cannot try an authorizer after denial.
-pub(crate) fn has_aws_auth(uri: &Uri, headers: &HeaderMap) -> bool {
-    headers.keys().any(|key| input::aws_field(key.as_str()))
-        || uri.query().is_some_and(|raw| {
-            Query::parse(raw).is_none_or(|query| query.keys().any(input::aws_field))
-        })
+pub(crate) fn http_input(uri: &Uri, headers: &HeaderMap) -> Result<Input, Response> {
+    Input::http(
+        uri.query(),
+        headers
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_bytes())),
+    )
+    .ok_or_else(denied)
 }
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -513,7 +506,7 @@ impl IotAuthenticator for Device {
                 self.id,
             )?;
             self.client
-                .authorize(broker, &definition, &event, self.id)
+                .authorize(broker, &definition, encode_event(event).ok()?, self.id)
                 .await
                 .ok()
         })
@@ -526,6 +519,10 @@ fn new_id() -> Option<[u8; 16]> {
     bytes[6] = bytes[6] & 15 | 64;
     bytes[8] = bytes[8] & 63 | 128;
     Some(bytes)
+}
+
+fn encode_event(event: Event) -> Result<Vec<u8>, Response> {
+    serde_json::to_vec(&event).map_err(|_| invoke_failure(InvokeError::Unavailable))
 }
 
 fn denied() -> Response {

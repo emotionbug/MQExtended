@@ -269,6 +269,8 @@ fn sni_mode_requires_no_proof_and_never_skips_leaf_signature_or_ca_state() {
         404,
         "ResourceNotFoundException",
     );
+
+    assert!(store.by_issuer.is_empty());
 }
 
 #[test]
@@ -291,6 +293,36 @@ fn distinct_certificates_can_share_a_ca_subject_and_key_only_with_explicit_disam
         &leaf_registration(&leaf, Some(&first)),
     ));
 
+    let mut page = request("GET", &["certificates-by-ca", &ca_id(&first)], None);
+    page.query.insert("pageSize".into(), "1".into());
+    let mut later = leaf_registration(
+        &certificate(&leaf_key, Some((&first, &ca_key)), false, 4, START, END),
+        Some(&first),
+    );
+    later.now += 1;
+    let later = success_json(do_apply(&mut store, &later));
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    let mut restored: Store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(rmp_serde::to_vec(&restored).unwrap(), snapshot);
+    assert_eq!(restored.by_issuer, store.by_issuer);
+    let first_page = success_json(do_apply(&mut store, &page));
+    assert_eq!(success_json(do_apply(&mut restored, &page)), first_page);
+    assert_eq!(
+        first_page["certificates"][0]["certificateId"],
+        later["certificateId"]
+    );
+    page.query.insert(
+        "marker".into(),
+        first_page["nextMarker"].as_str().unwrap().into(),
+    );
+    let second_page = success_json(do_apply(&mut store, &page));
+    assert_eq!(success_json(do_apply(&mut restored, &page)), second_page);
+    assert_eq!(
+        second_page["certificates"][0]["certificateId"],
+        ca_id(&leaf)
+    );
+    assert!(second_page.get("nextMarker").is_none());
+
     let first_leaf = success_json(do_apply(
         &mut store,
         &request("GET", &["certificates-by-ca", &ca_id(&first)], None),
@@ -299,7 +331,7 @@ fn distinct_certificates_can_share_a_ca_subject_and_key_only_with_explicit_disam
         &mut store,
         &request("GET", &["certificates-by-ca", &ca_id(&second)], None),
     ));
-    assert_eq!(first_leaf["certificates"].as_array().unwrap().len(), 1);
+    assert_eq!(first_leaf["certificates"].as_array().unwrap().len(), 2);
     assert_eq!(second_leaf["certificates"], json!([]));
 }
 

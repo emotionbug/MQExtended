@@ -414,6 +414,39 @@ async fn connection_lifecycle_keeps_only_persistent_subscriptions_and_dispatches
     assert_eq!(call(&broker, "GetConnection", &path, &[]).await.status, 404);
 }
 
+#[tokio::test]
+async fn connection_history_does_not_depend_on_lifecycle_topic_validity() {
+    let (broker, target) = setup().await;
+    let id = "device+#";
+    let address: std::net::SocketAddr = "192.0.2.1:12345".parse().unwrap();
+    let mut device = Client::with_socket(
+        &broker,
+        identity(&target),
+        None,
+        Some(IotSocketInfo {
+            source_addr: address,
+            target_addr: None,
+        }),
+    );
+    device.connect(id, true, false, false).await;
+    device.ping().await;
+    let path = ["connections", id];
+    let query = [("includeSocketInformation", "true")];
+    let online = json_ok(call(&broker, "GetConnection", &path, &query).await);
+    assert_eq!(online["connected"], true);
+    assert_eq!(online["keepAliveDuration"], 30);
+    assert_eq!(online["sourceIp"], "192.0.2.1");
+    assert_eq!(online["sourcePort"], 12345);
+
+    device.send(Packet::Disconnect).await;
+    assert_eq!(device.recv().await, None);
+    device.task.await.unwrap().unwrap();
+    let offline = json_ok(call(&broker, "GetConnection", &path, &query).await);
+    assert_eq!(offline["connected"], false);
+    assert_eq!(offline["disconnectReason"], "CLIENT_INITIATED_DISCONNECT");
+    assert_eq!(offline["sourceIp"], online["sourceIp"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn socket_details_are_opt_in_and_belong_to_the_last_device_epoch() {
     let (broker, target) = setup().await;
@@ -754,6 +787,37 @@ async fn direct_message_rechecks_policy_at_the_first_transport_write() {
     gate.blocked.store(false, Ordering::Release);
     gate.waker.wake();
     // The direct packet was already encoded, but no byte may cross the final fence.
+    device.ping().await;
+}
+
+#[tokio::test]
+async fn subscribed_delivery_rechecks_policy_at_the_first_transport_write() {
+    let (broker, target) = setup().await;
+    let gate = Arc::new(WriteGate::default());
+    let mut device = Client::new(&broker, identity(&target), Some(gate.clone()));
+    device.connect(DEVICE, true, false, false).await;
+    device.subscribe(&[(TOPIC, Q1)]).await;
+    gate.blocked.store(true, Ordering::Release);
+
+    let publish = request(
+        &broker,
+        "Publish",
+        &["topics", "thing", "inbox"],
+        &[("qos", "1")],
+        b"do not send after policy detaches".to_vec(),
+    );
+    assert_eq!(broker.iot_request(publish).await.unwrap().status, 200);
+    timeout(WAIT, gate.attempted.notified()).await.unwrap();
+    let detach = request(
+        &broker,
+        "DetachPolicy",
+        &["target-policies", "device"],
+        &[],
+        serde_json::to_vec(&json!({"target": target})).unwrap(),
+    );
+    assert_eq!(broker.iot_request(detach).await.unwrap().status, 200);
+    gate.blocked.store(false, Ordering::Release);
+    gate.waker.wake();
     device.ping().await;
 }
 

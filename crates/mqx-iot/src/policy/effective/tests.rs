@@ -234,8 +234,22 @@ fn simulation_matches_live_group_decisions_and_hypotheses_do_not_mutate() {
         }),
     );
     simulation.query.insert("clientId".into(), THING.into());
+    let decisions = |state: &Store| {
+        [
+            (THING, PUB),
+            (THING, SECRET),
+            ("other", SECRET),
+            (THING, "*"),
+        ]
+        .map(|(client, arn)| {
+            allows_device(state, &cert, client, "iot:Publish", arn, REGION, ACCOUNT)
+        })
+    };
+    let expected = decisions(&store);
+    assert_eq!(expected, [true, false, false, false]);
     let snapshot = rmp_serde::to_vec(&store).unwrap();
     store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(decisions(&store), expected);
     let response = invoke(&mut store, &simulation);
     let results = response["authResults"].as_array().unwrap();
     assert_eq!(results[0]["authDecision"], "EXPLICIT_DENY");

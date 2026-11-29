@@ -5,7 +5,7 @@ use tokio::sync::Mutex;
 
 use crate::authplug::{atoi, log};
 use crate::backend::{Backend, BackendResult, GetUser, LoadError, Options};
-use crate::net::resp::Connection;
+use crate::net::{BACKEND_TIMEOUT, resp::Connection};
 
 struct Redis {
     host: String,
@@ -86,7 +86,9 @@ impl Redis {
         args: &[&str],
         acl: Option<(&str, i32)>,
     ) -> Result<Option<Vec<u8>>, BackendResult> {
-        let mut socket = self.connection.lock().await;
+        let mut socket = tokio::time::timeout(BACKEND_TIMEOUT, self.connection.lock())
+            .await
+            .map_err(|_| BackendResult::Error)?;
         let mut connected = match socket.take() {
             Some(conn) => conn,
             None => self.connect().await.ok_or(BackendResult::Error)?,
@@ -282,5 +284,24 @@ mod tests {
         let text = sprintf("GET p:%2$-8.3s:%1$s", &["one", "second"]).unwrap();
         assert_eq!(text, b"GET p:sec     :one");
         assert!(sprintf("GET %99999999s", &["one"]).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_redis_connection_does_not_keep_checkers_queued() {
+        let redis = Redis {
+            host: "localhost".into(),
+            port: 6379,
+            db: 0,
+            password: String::new(),
+            user_query: "GET %s".into(),
+            acl_query: String::new(),
+            connection: Mutex::new(None),
+        };
+        let _active_query = redis.connection.lock().await;
+        let waiting = redis.query(&redis.user_query, &["user"], None);
+        let result =
+            tokio::time::timeout(BACKEND_TIMEOUT + std::time::Duration::from_secs(1), waiting)
+                .await;
+        assert!(matches!(result, Ok(Err(BackendResult::Error))));
     }
 }

@@ -567,7 +567,7 @@ impl Binding {
     pub(super) async fn exchange(
         &self,
         request: Request<Full<Bytes>>,
-        gate: impl FnOnce() -> bool + Send,
+        mut gate: impl FnMut() -> bool + Send,
         certificate_sha256: Option<[u8; 32]>,
     ) -> Result<(), DeliveryError> {
         if let Some(discovery) = &self.discovery {
@@ -584,7 +584,7 @@ impl Binding {
                     "application/x-amz-json-1.0",
                 )?;
                 let data = self
-                    .send(&discovery.authority, request, true, || true, None)
+                    .send(&discovery.authority, request, true, &mut gate, None)
                     .await?;
                 let ttl = extended::discovery_ttl(&data, self.authority.as_str())?;
                 *expiry = Instant::now().checked_add(Duration::from_secs(ttl));
@@ -696,6 +696,12 @@ impl Binding {
 }
 
 fn tls(ca_file: Option<&Path>) -> Result<SslConnector, DeliveryError> {
+    // OpenSSL's path conversion panics on invalid UTF-8 or an interior NUL.
+    if ca_file.is_some_and(|path| path.to_str().is_none_or(|path| path.contains('\0'))) {
+        return Err(DeliveryError::Configuration(
+            "unable to configure connector TLS trust",
+        ));
+    }
     let create = || {
         // SslConnector verifies the peer and its DNS name or IP by default.
         let mut builder = SslConnector::builder(SslMethod::tls_client())?;

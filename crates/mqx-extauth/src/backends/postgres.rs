@@ -482,7 +482,9 @@ impl Postgres {
         access: Option<i32>,
         visit: impl FnMut(usize, &[u8]) + Send,
     ) -> Result<usize, QueryError> {
-        let mut guard = self.client.lock().await;
+        let mut guard = tokio::time::timeout(BACKEND_TIMEOUT, self.client.lock())
+            .await
+            .map_err(|_| QueryError::Connection)?;
         // Dropping a cancelled query closes its connection instead of letting
         // the next request read an outstanding query's messages.
         if guard.is_none() {

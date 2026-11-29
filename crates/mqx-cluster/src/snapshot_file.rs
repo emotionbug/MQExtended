@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -155,11 +156,8 @@ impl SnapshotData {
             reader.read_exact(&mut version)?;
             u16::from_be_bytes(version)
         };
-        let meta = decode(&read_bounded(
-            &mut reader,
-            size.min(MAX_CONTROL_FRAME as u64),
-        )?)?;
-        let leases = read_bounded(&mut reader, size.min(lease_limit(format)))?;
+        let meta = decode(&read_bounded(&mut reader, MAX_CONTROL_FRAME as u64)?)?;
+        let leases = read_bounded(&mut reader, lease_limit(format))?;
         let len = read_u64(&mut reader)?;
         let app_start = reader.offset;
         if app_start.checked_add(len) != Some(size) {
@@ -281,7 +279,7 @@ impl SnapshotData {
         let mut staged = spawn_blocking(move || {
             let mut temp = crate::snapshot::private_tempfile(&dir)?;
             let encrypted = EncryptedSnapshot::create(temp.as_file_mut(), size, key)?;
-            Ok::<_, io::Error>((temp, slot, encrypted))
+            Ok::<_, io::Error>((temp, slot, encrypted, Vec::new()))
         })
         .await
         .map_err(io::Error::other)??;
@@ -294,7 +292,14 @@ impl SnapshotData {
         while remaining > buffer.len() as u64 {
             stream.read_exact(&mut buffer).await?;
             (staged, buffer) = spawn_blocking(move || {
-                write_chunk(staged.0.as_file_mut(), staged.2.as_ref(), index, &buffer)?;
+                let (temp, _, encrypted, ciphertext) = &mut staged;
+                write_chunk(
+                    temp.as_file_mut(),
+                    encrypted.as_ref(),
+                    index,
+                    &buffer,
+                    ciphertext,
+                )?;
                 Ok::<_, io::Error>((staged, buffer))
             })
             .await
@@ -305,13 +310,17 @@ impl SnapshotData {
         let remaining = remaining as usize;
         stream.read_exact(&mut buffer[..remaining]).await?;
         spawn_blocking(move || {
-            let (mut temp, slot, encrypted) = staged;
+            let (temp, _, encrypted, ciphertext) = &mut staged;
             write_chunk(
                 temp.as_file_mut(),
                 encrypted.as_ref(),
                 index,
                 &buffer[..remaining],
+                ciphertext,
             )?;
+            // Until the final write succeeds, let the tuple drop its
+            // temporary file before releasing its staging permit.
+            let (temp, slot, encrypted, _) = staged;
             let (file, path) = temp.into_parts();
             let (meta, mut data) = Self::open_logical(SnapshotFile::new(file, size, encrypted))?;
             data.stage = Some(Arc::new(Staged { path, _slot: slot }));
@@ -330,15 +339,15 @@ impl SnapshotData {
         check_transfer_length(size, max)?;
         stream.write_u64(size).await?;
         let mut file = self.file.clone();
-        let mut buffers = ChunkBuffers::default();
+        let mut buffer = ChunkBuffer::default();
         for index in 0..size.div_ceil(TRANSFER_CHUNK as u64) {
-            (file, buffers) = spawn_blocking(move || {
-                buffers.load(&file, index)?;
-                Ok::<_, io::Error>((file, buffers))
+            (file, buffer) = spawn_blocking(move || {
+                buffer.load(&file, index)?;
+                Ok::<_, io::Error>((file, buffer))
             })
             .await
             .map_err(io::Error::other)??;
-            stream.write_all(&buffers.logical).await?;
+            stream.write_all(buffer.bytes()).await?;
         }
         Ok(())
     }
@@ -435,7 +444,7 @@ impl SnapshotFile {
         SnapshotReader {
             file: self,
             offset,
-            buffers: ChunkBuffers::default(),
+            buffer: ChunkBuffer::default(),
             loaded: None,
         }
     }
@@ -501,8 +510,16 @@ impl EncryptedSnapshot {
         aad
     }
 
-    fn write_chunk(&self, file: &mut File, index: u64, bytes: &[u8]) -> io::Result<()> {
-        file.write_all(&self.key.seal(&self.chunk_aad(index), bytes)?)
+    fn write_chunk(
+        &self,
+        file: &mut File,
+        index: u64,
+        bytes: &[u8],
+        ciphertext: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        self.key
+            .seal_into(&self.chunk_aad(index), bytes, ciphertext)?;
+        file.write_all(ciphertext)
     }
 }
 
@@ -511,9 +528,10 @@ fn write_chunk(
     crypto: Option<&EncryptedSnapshot>,
     index: u64,
     bytes: &[u8],
+    ciphertext: &mut Vec<u8>,
 ) -> io::Result<()> {
     match crypto {
-        Some(crypto) if !bytes.is_empty() => crypto.write_chunk(file, index, bytes),
+        Some(crypto) if !bytes.is_empty() => crypto.write_chunk(file, index, bytes, ciphertext),
         Some(_) => Ok(()),
         None => file.write_all(bytes),
     }
@@ -531,6 +549,7 @@ struct EncryptedWriter<'a> {
     file: &'a mut File,
     crypto: &'a EncryptedSnapshot,
     pending: Vec<u8>,
+    ciphertext: Vec<u8>,
     index: u64,
 }
 
@@ -540,12 +559,19 @@ impl<'a> EncryptedWriter<'a> {
             file,
             crypto,
             pending: Vec::with_capacity(size.min(TRANSFER_CHUNK as u64) as usize),
+            ciphertext: Vec::new(),
             index: 0,
         }
     }
 
-    fn finish(self) -> io::Result<()> {
-        write_chunk(self.file, Some(self.crypto), self.index, &self.pending)
+    fn finish(mut self) -> io::Result<()> {
+        write_chunk(
+            self.file,
+            Some(self.crypto),
+            self.index,
+            &self.pending,
+            &mut self.ciphertext,
+        )
     }
 }
 
@@ -557,15 +583,20 @@ impl Write for EncryptedWriter<'_> {
             self.pending.extend_from_slice(&bytes[..prefix]);
             bytes = &bytes[prefix..];
             if self.pending.len() == TRANSFER_CHUNK {
-                self.crypto
-                    .write_chunk(self.file, self.index, &self.pending)?;
+                self.crypto.write_chunk(
+                    self.file,
+                    self.index,
+                    &self.pending,
+                    &mut self.ciphertext,
+                )?;
                 self.index += 1;
                 self.pending.clear();
             }
         }
         let (chunks, tail) = bytes.as_chunks::<TRANSFER_CHUNK>();
         for chunk in chunks {
-            self.crypto.write_chunk(self.file, self.index, chunk)?;
+            self.crypto
+                .write_chunk(self.file, self.index, chunk, &mut self.ciphertext)?;
             self.index += 1;
         }
         self.pending.extend_from_slice(tail);
@@ -579,27 +610,32 @@ impl Write for EncryptedWriter<'_> {
 }
 
 #[derive(Default)]
-struct ChunkBuffers {
-    logical: Vec<u8>,
-    ciphertext: Vec<u8>,
+struct ChunkBuffer {
+    bytes: Vec<u8>,
+    logical: Range<usize>,
 }
 
-impl ChunkBuffers {
+impl ChunkBuffer {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[self.logical.clone()]
+    }
+
     fn load(&mut self, file: &SnapshotFile, index: u64) -> io::Result<()> {
         let offset = index * TRANSFER_CHUNK as u64;
         let len = (file.size - offset).min(TRANSFER_CHUNK as u64) as usize;
-        if let Some(crypto) = &file.encrypted {
-            self.ciphertext.resize(len + OVERHEAD, 0);
+        self.logical = if let Some(crypto) = &file.encrypted {
+            self.bytes.resize(len + OVERHEAD, 0);
             let disk_offset = ENCRYPTED_HEADER as u64 + offset + index * OVERHEAD as u64;
-            file.read_at(&mut self.ciphertext, disk_offset)
+            file.read_at(&mut self.bytes, disk_offset)
                 .map_err(truncated_ciphertext)?;
-            self.logical = crypto
+            crypto
                 .key
-                .open(&crypto.chunk_aad(index), &self.ciphertext)?;
+                .open_in_place(&crypto.chunk_aad(index), &mut self.bytes)?
         } else {
-            self.logical.resize(len, 0);
-            file.read_at(&mut self.logical, offset)?;
-        }
+            self.bytes.resize(len, 0);
+            file.read_at(&mut self.bytes, offset)?;
+            0..len
+        };
         Ok(())
     }
 }
@@ -607,7 +643,7 @@ impl ChunkBuffers {
 struct SnapshotReader<'a> {
     file: &'a SnapshotFile,
     offset: u64,
-    buffers: ChunkBuffers,
+    buffer: ChunkBuffer,
     loaded: Option<u64>,
 }
 
@@ -620,11 +656,11 @@ impl Read for SnapshotReader<'_> {
         if self.file.encrypted.is_some() {
             let index = self.offset / TRANSFER_CHUNK as u64;
             if self.loaded != Some(index) {
-                self.buffers.load(self.file, index)?;
+                self.buffer.load(self.file, index)?;
                 self.loaded = Some(index);
             }
             let in_chunk = (self.offset % TRANSFER_CHUNK as u64) as usize;
-            let remaining = &self.buffers.logical[in_chunk..];
+            let remaining = &self.buffer.bytes()[in_chunk..];
             len = len.min(remaining.len());
             output[..len].copy_from_slice(&remaining[..len]);
         } else {
@@ -671,12 +707,19 @@ fn lease_limit(format: u16) -> u64 {
     }
 }
 
-fn read_bounded(reader: &mut impl Read, limit: u64) -> io::Result<Bytes> {
+fn read_bounded(reader: &mut SnapshotReader<'_>, limit: u64) -> io::Result<Bytes> {
     let len = read_u64(reader)?;
     if len > limit {
         return Err(invalid_data("snapshot metadata exceeds the size limit"));
     }
-    let mut bytes = vec![0; len as usize];
+    if len > reader.file.size - reader.offset {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len as usize)
+        .map_err(io::Error::other)?;
+    bytes.resize(len as usize, 0);
     reader.read_exact(&mut bytes)?;
     Ok(bytes.into())
 }
@@ -833,6 +876,19 @@ mod tests {
                 .to_string()
                 .contains("unsupported snapshot format version")
         );
+    }
+
+    #[test]
+    fn snapshot_metadata_cannot_extend_past_remaining_image() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"MQXSNAP2\0\x01").unwrap();
+        file.write_all(&10u64.to_be_bytes()).unwrap();
+        // The declared metadata length fits the entire file, but not the tail.
+        let image = SnapshotFile::new(file, 18, None);
+        let mut reader = image.reader(10);
+        let error = read_bounded(&mut reader, MAX_CONTROL_FRAME as u64).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(reader.offset, image.size);
     }
 
     const SECRET: &[u8] = b"snapshot contents must stay encrypted at rest";

@@ -1,7 +1,8 @@
 //! Deterministic local Jobs state. The caller authenticates, authorizes and supplies a registry
 //! snapshot before applying a command; this module never fetches or runs a job document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,6 +25,7 @@ use wire::{Failure, Input, Object, Result};
 pub const MAX_TARGET_THINGS: usize = 256;
 const MAX_JOBS: usize = 256;
 const MAX_EXECUTIONS: usize = 4096;
+const JOB_HISTORY_SECONDS: u64 = 90 * 24 * 60 * 60;
 const MAX_PENDING_VISIBLE: usize = 10;
 
 type Details = BTreeMap<String, String>;
@@ -51,8 +53,56 @@ pub struct Store {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "SnapshotTenant")]
 struct Tenant {
     jobs: BTreeMap<String, Job>,
+    #[serde(skip)]
+    by_thing: BTreeMap<String, ThingExecutions>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotTenant {
+    jobs: BTreeMap<String, Job>,
+}
+
+impl From<SnapshotTenant> for Tenant {
+    fn from(SnapshotTenant { mut jobs }: SnapshotTenant) -> Self {
+        let mut by_thing: BTreeMap<String, ThingExecutions> = BTreeMap::new();
+        for (id, job) in &mut jobs {
+            for (thing, exec) in &job.executions {
+                by_thing.entry(thing.clone()).or_default().insert(id, exec);
+                job.pending += usize::from(exec.status.pending());
+            }
+        }
+        Self { jobs, by_thing }
+    }
+}
+
+type QueueKey = (bool, i64);
+
+#[derive(Debug, Default, Clone)]
+struct ThingExecutions {
+    all: BTreeSet<String>,
+    pending: BTreeMap<QueueKey, String>,
+}
+
+impl ThingExecutions {
+    fn insert(&mut self, id: &str, exec: &Execution) {
+        self.all.insert(id.to_owned());
+        if exec.status.pending() {
+            self.pending.insert(exec.queue_key(), id.to_owned());
+        }
+    }
+
+    fn transition(&mut self, previous: QueueKey, exec: &Execution) {
+        let next = exec.status.pending().then(|| exec.queue_key());
+        if next != Some(previous) {
+            let id = self.pending.remove(&previous).expect("indexed pending job");
+            if let Some(next) = next {
+                self.pending.insert(next, id);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +117,8 @@ struct Job {
     executions: BTreeMap<String, Execution>,
     #[serde(default)]
     tags: BTreeMap<String, String>,
+    #[serde(skip)]
+    pending: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,17 +225,18 @@ impl Store {
         let Some(tenant) = self.tenant_mut(r) else {
             return;
         };
+        let Some(ThingExecutions { all, pending }) = tenant.by_thing.get_mut(thing) else {
+            return;
+        };
         let mut publications = Publications::new(config, r, events);
-        for (id, job) in &mut tenant.jobs {
-            let Some(exec) = job
-                .executions
-                .get_mut(thing)
-                .filter(|exec| exec.thing_id == thing_id && exec.status.pending())
-            else {
+        for id in all.iter() {
+            let job = tenant.jobs.get_mut(id).expect("indexed job");
+            let exec = job.executions.get_mut(thing).expect("indexed execution");
+            if exec.thing_id != thing_id || !exec.status.pending() {
                 continue;
-            };
-            // There is no longer a device queue for this immutable thing ID.
+            }
             // Keep the terminal history visible through ListJobExecutionsForJob.
+            pending.remove(&exec.queue_key());
             exec.transition(
                 Status::Removed,
                 exec.version.saturating_add(1),
@@ -191,6 +244,7 @@ impl Store {
                 r.now,
                 false,
             );
+            job.pending -= 1;
             publications.execution_terminal(id, thing, exec);
             if job.touch(r.now) {
                 publications.job(id, job, JobOperation::Completed);
@@ -226,10 +280,68 @@ impl Tenant {
         &'a self,
         thing: &'a str,
         thing_id: &'a str,
+        bounds: (Bound<&'a str>, Bound<&'a str>),
     ) -> impl Iterator<Item = (&'a str, &'a Job, &'a Execution)> {
-        self.jobs
-            .iter()
-            .filter_map(move |(id, job)| Some((id.as_str(), job, job.execution(thing, thing_id)?)))
+        self.by_thing
+            .get(thing)
+            .into_iter()
+            .flat_map(move |index| index.all.range::<str, _>(bounds))
+            .filter_map(move |id| {
+                let job = &self.jobs[id];
+                Some((id.as_str(), job, job.execution(thing, thing_id)?))
+            })
+    }
+
+    fn insert_job(&mut self, id: &str, job: Job) {
+        for (thing, exec) in &job.executions {
+            self.by_thing
+                .entry(thing.clone())
+                .or_default()
+                .insert(id, exec);
+        }
+        self.jobs.insert(id.to_owned(), job);
+    }
+
+    fn remove_job(&mut self, id: &str) -> Job {
+        let job = self.jobs.remove(id).expect("job already checked");
+        for (thing, exec) in &job.executions {
+            self.unindex(id, thing, exec);
+        }
+        job
+    }
+
+    fn unindex(&mut self, id: &str, thing: &str, exec: &Execution) {
+        let index = self.by_thing.get_mut(thing).expect("indexed thing");
+        index.all.remove(id);
+        if exec.status.pending() {
+            index.pending.remove(&exec.queue_key());
+        }
+        if index.all.is_empty() {
+            self.by_thing.remove(thing);
+        }
+    }
+
+    fn transition(
+        &mut self,
+        id: &str,
+        thing: &str,
+        now: u64,
+        mutate: impl FnOnce(&mut Execution),
+    ) -> (&mut Job, bool) {
+        let job = self.jobs.get_mut(id).expect("job already checked");
+        let exec = job
+            .executions
+            .get_mut(thing)
+            .expect("execution already checked");
+        let previous = exec.queue_key();
+        mutate(exec);
+        self.by_thing
+            .get_mut(thing)
+            .expect("indexed thing")
+            .transition(previous, exec);
+        job.pending -= usize::from(!exec.status.pending());
+        let completed = job.touch(now);
+        (job, completed)
     }
 
     fn next<'a>(
@@ -237,9 +349,7 @@ impl Tenant {
         thing: &'a str,
         thing_id: &'a str,
     ) -> Option<(&'a str, &'a Job, &'a Execution)> {
-        self.executions_for(thing, thing_id)
-            .filter(|(_, _, exec)| exec.status.pending())
-            .min_by_key(|(_, _, exec)| exec.queue_key())
+        self.pending(thing, thing_id).next()
     }
 
     fn next_number(&self, thing: &str, thing_id: &str) -> Option<i64> {
@@ -265,21 +375,15 @@ impl Tenant {
         thing: &'a str,
         thing_id: &'a str,
     ) -> impl Iterator<Item = (&'a str, &'a Job, &'a Execution)> {
-        // Keep only the visible head of the queue, even if hundreds of jobs target this thing.
-        let mut head = [None::<(_, _, &Execution)>; MAX_PENDING_VISIBLE];
-        for entry @ (_, _, exec) in self
-            .executions_for(thing, thing_id)
-            .filter(|(_, _, e)| e.status.pending())
-        {
-            let key = exec.queue_key();
-            let index =
-                head.partition_point(|row| row.is_some_and(|(_, _, e)| e.queue_key() < key));
-            if index < head.len() {
-                head.copy_within(index..MAX_PENDING_VISIBLE - 1, index + 1);
-                head[index] = Some(entry);
-            }
-        }
-        head.into_iter().flatten()
+        self.by_thing
+            .get(thing)
+            .into_iter()
+            .flat_map(|index| index.pending.values())
+            .filter_map(move |id| {
+                let job = &self.jobs[id];
+                Some((id.as_str(), job, job.execution(thing, thing_id)?))
+            })
+            .take(MAX_PENDING_VISIBLE)
     }
 
     fn notify(&self, events: &mut Vec<Event>, r: &Request, change: QueueChange<'_>) {
@@ -354,7 +458,7 @@ impl Job {
 
     fn touch(&mut self, now: u64) -> bool {
         self.updated = self.updated.max(now);
-        if self.completed.is_none() && self.executions.values().all(|exec| !exec.status.pending()) {
+        if self.completed.is_none() && self.pending == 0 {
             self.completed = Some(self.updated);
             return self.cancellation.is_none();
         }
@@ -371,7 +475,7 @@ impl Job {
 }
 
 impl Execution {
-    fn queue_key(&self) -> (bool, i64) {
+    fn queue_key(&self) -> QueueKey {
         (self.status != Status::InProgress, self.number)
     }
 

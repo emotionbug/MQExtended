@@ -94,8 +94,16 @@ where
             }
         }
         if used == capacity - 1 {
-            while stream.read(&mut packet).await? != 0 {}
-            return Err(WsError::HeaderLimit);
+            // Once full, only EOF can end this rejected request. Give the
+            // connection deadline a turn even on an always-ready reader.
+            loop {
+                for _ in 0..16 {
+                    if stream.read(&mut packet).await? == 0 {
+                        return Err(WsError::HeaderLimit);
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
         }
     };
     let (response, len) = upgrade_response(key, std::str::from_utf8(protocol).unwrap());

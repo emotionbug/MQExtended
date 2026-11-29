@@ -216,6 +216,7 @@ async fn signed_https_checks_scope_before_committing_to_broker() {
             "session_token": credential.session_token,
             "allow": [
                 { "action": "iot:DescribeEndpoint", "resource": "*" },
+                { "action": "iot:GetRegistrationCode", "resource": "*" },
                 { "action": "iot:CreateThing", "resource": "arn:aws:iot:us-east-1:123456789012:thing/demo" },
                 { "action": "iot:CreateThing", "resource": "arn:aws:iot:us-east-1:123456789012:thing/billed" },
                 { "action": "iot:CreateThing", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/open" },
@@ -246,6 +247,10 @@ async fn signed_https_checks_scope_before_committing_to_broker() {
         credentials_provider: None,
         https_domains: Vec::new(),
     };
+    let certificate_work = endpoint.namespace.certificate_work.clone();
+    let certificate_workers_busy = certificate_work
+        .try_acquire_many(MAX_CERTIFICATE_WORK as u32)
+        .unwrap();
     let broker = Broker::new(BrokerConfig {
         iot: Some(endpoint.namespace()),
         ..BrokerConfig::default()
@@ -282,6 +287,10 @@ async fn signed_https_checks_scope_before_committing_to_broker() {
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         json!({"endpointAddress": "localhost:443"})
     );
+    let registration = || client.signed(Method::GET, "/registrationcode", "iot", b"");
+    assert_eq!(client.send(registration()).await.0, 429);
+    drop(certificate_workers_busy);
+    assert_eq!(client.send(registration()).await.0, 200);
     let jobs_endpoint = client.signed(Method::GET, "/endpoint?endpointType=iot%3AJobs", "iot", b"");
     assert_eq!(client.send(jobs_endpoint).await.0, 200);
     let credentials_endpoint = client.signed(

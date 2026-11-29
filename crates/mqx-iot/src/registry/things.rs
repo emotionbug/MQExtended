@@ -1,5 +1,7 @@
-use std::collections::BTreeSet;
-use std::ops::Bound::Unbounded;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap};
+use std::ops::Bound::{Included, Unbounded};
+use std::sync::Arc;
 
 use super::*;
 
@@ -7,11 +9,93 @@ use super::*;
 pub(super) struct Thing {
     pub(super) id: String,
     version: i64,
-    type_name: Option<String>,
+    pub(super) type_name: Option<String>,
     attributes: Attributes,
     pub(super) groups: BTreeSet<String>,
-    #[serde(default)]
     pub(super) billing_group: Option<String>,
+}
+
+// Index values independently of type searchability; a thing's type can change
+// without changing its attributes, and the read path still checks searchability.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct AttributeIndex(BTreeMap<String, BTreeMap<String, BTreeSet<Arc<str>>>>);
+
+impl AttributeIndex {
+    pub(super) fn add_thing(&mut self, name: &str, thing: &Thing) {
+        if !thing.attributes.is_empty() {
+            let name = Arc::<str>::from(name);
+            for (key, value) in &thing.attributes {
+                self.add(key, value, &name);
+            }
+        }
+    }
+
+    fn add(&mut self, key: &str, value: &str, thing: &Arc<str>) {
+        let values = if self.0.contains_key(key) {
+            self.0.get_mut(key).expect("existing attribute")
+        } else {
+            self.0.entry(key.to_owned()).or_default()
+        };
+        if let Some(names) = values.get_mut(value) {
+            names.insert(Arc::clone(thing));
+        } else {
+            values.insert(value.to_owned(), BTreeSet::from([Arc::clone(thing)]));
+        }
+    }
+
+    fn remove(&mut self, key: &str, value: &str, thing: &str) {
+        if let Some(values) = self.0.get_mut(key)
+            && let Some(names) = values.get_mut(value)
+        {
+            names.remove(thing);
+            if names.is_empty() {
+                values.remove(value);
+            }
+            if values.is_empty() {
+                self.0.remove(key);
+            }
+        }
+    }
+
+    fn names<'a>(
+        &'a self,
+        attribute: Option<(&str, &str)>,
+        prefix: bool,
+        start: Bound<&str>,
+    ) -> impl Iterator<Item = &'a str> + use<'a> {
+        let values = attribute.and_then(|(key, value)| Some((self.0.get(key)?, value)));
+        let exact = values
+            .filter(|_| !prefix)
+            .and_then(|(values, value)| values.get(value))
+            .map(|names| names.range::<str, _>((start, Unbounded)))
+            .into_iter()
+            .flatten()
+            .map(AsRef::as_ref);
+        // One thing can only supply one value for this attribute; the streams
+        // are disjoint. Seek in every matching value bucket and merge the heads.
+        let mut sources = Vec::new();
+        let mut heads = Vec::new();
+        if let Some((values, prefix)) = values.filter(|_| prefix) {
+            for (_, names) in values
+                .range::<str, _>((Included(prefix), Unbounded))
+                .take_while(|(value, _)| value.starts_with(prefix))
+            {
+                let mut names = names.range::<str, _>((start, Unbounded));
+                if let Some(name) = names.next() {
+                    heads.push(Reverse((name.as_ref(), sources.len())));
+                    sources.push(names);
+                }
+            }
+        }
+        let mut heads = BinaryHeap::from(heads);
+        exact.chain(std::iter::from_fn(move || {
+            let Reverse((name, source)) = heads.pop()?;
+            if let Some(next) = sources[source].next() {
+                heads.push(Reverse((next.as_ref(), source)));
+            }
+            Some(name)
+        }))
+    }
 }
 
 impl Thing {
@@ -151,11 +235,16 @@ impl Store {
                 .get_mut(ty)
                 .expect("validated thing type")
                 .references += 1;
+            self.things_by_type
+                .entry(ty.to_owned())
+                .or_default()
+                .insert(name.to_owned());
             thing.type_event(name, ty, Operation::Added, events);
         }
         if let Some(group) = billing {
             group.members.insert(name.to_owned());
         }
+        self.things_by_attribute.add_thing(name, &thing);
         self.things.insert(name.to_owned(), thing);
         Ok(response)
     }
@@ -205,11 +294,22 @@ impl Store {
         let has_type = type_change.as_ref().unwrap_or(&current.type_name).is_some();
         let thing = self.things.get_mut(name).expect("thing already checked");
         let version = next_version(thing.version)?;
+        let attr_index = &mut self.things_by_attribute;
+        let mut shared_name = None;
         let attrs_changed = AttributePayload::update(
             input.attribute_payload,
             &mut thing.attributes,
             attribute_limit(has_type),
             &mut self.data_bytes,
+            |key, before, after| {
+                if let Some(before) = before {
+                    attr_index.remove(key, before, name);
+                }
+                if let Some(after) = after {
+                    let shared = shared_name.get_or_insert_with(|| Arc::<str>::from(name));
+                    attr_index.add(key, after, shared);
+                }
+            },
         )?;
         if !attrs_changed && type_change.is_none() {
             return Ok(Response::empty(200));
@@ -223,6 +323,7 @@ impl Store {
                     .get_mut(ty)
                     .expect("existing thing type")
                     .references -= 1;
+                unindex_type(&mut self.things_by_type, ty, name);
                 thing.type_event(name, ty, Operation::Removed, events);
             }
             if let Some(ty) = thing.type_name.as_deref() {
@@ -230,6 +331,10 @@ impl Store {
                     .get_mut(ty)
                     .expect("validated thing type")
                     .references += 1;
+                self.things_by_type
+                    .entry(ty.to_owned())
+                    .or_default()
+                    .insert(name.to_owned());
                 thing.type_event(name, ty, Operation::Added, events);
             }
         }
@@ -259,6 +364,9 @@ impl Store {
         let Some(thing) = self.things.remove(name) else {
             return;
         };
+        for (key, value) in &thing.attributes {
+            self.things_by_attribute.remove(key, value, name);
+        }
         self.data_bytes -= field_bytes(&thing.attributes);
         if let Some(output) = events.as_deref_mut() {
             thing.event(name, Operation::Deleted, output);
@@ -268,6 +376,7 @@ impl Store {
                 .get_mut(ty)
                 .expect("existing thing type")
                 .references -= 1;
+            unindex_type(&mut self.things_by_type, ty, name);
             if let Some(output) = events.as_deref_mut() {
                 thing.type_event(name, ty, Operation::Removed, output);
             }
@@ -302,38 +411,52 @@ impl Store {
             }
         };
         let page = Page::read(r)?;
-        let items = self
-            .things
-            .range::<str, _>((page.start(), Unbounded))
-            .filter(|(_, thing)| {
-                if type_name.is_some_and(|name| thing.type_name.as_deref() != Some(name)) {
-                    return false;
-                }
-                attribute.is_none_or(|(key, value)| {
-                    thing.attributes.get(key).is_some_and(|stored| {
-                        (if prefix_match {
-                            stored.starts_with(value)
-                        } else {
-                            stored == value
-                        }) && thing.type_name.as_deref().is_none_or(|ty| {
-                            self.types
-                                .get(ty)
-                                .is_some_and(|record| record.is_searchable(key))
-                        })
-                    })
+        let start = page.start();
+        let indexed = self
+            .things_by_attribute
+            .names(attribute, prefix_match, start)
+            .map(|name| (name, &self.things[name]));
+        let typed = type_name
+            .filter(|_| attribute.is_none())
+            .and_then(|name| self.things_by_type.get(name))
+            .into_iter()
+            .flat_map(|names| names.range::<str, _>((start, Unbounded)))
+            .map(|name| (name.as_str(), &self.things[name]));
+        let all = (type_name.is_none() && attribute.is_none())
+            .then(|| self.things.range::<str, _>((start, Unbounded)))
+            .into_iter()
+            .flatten()
+            .map(|(name, thing)| (name.as_str(), thing));
+        let items = indexed.chain(typed).chain(all).filter(|(_, thing)| {
+            if attribute.is_some()
+                && type_name.is_some_and(|ty| thing.type_name.as_deref() != Some(ty))
+            {
+                return false;
+            }
+            attribute.is_none_or(|(key, _)| {
+                thing.type_name.as_deref().is_none_or(|ty| {
+                    self.types
+                        .get(ty)
+                        .is_some_and(|record| record.is_searchable(key))
                 })
-            });
-        Ok(page.response(
-            "things",
-            items.map(|(name, thing)| (name.as_str(), thing)),
-            |name, thing| thing.details(r, name, false),
-        ))
+            })
+        });
+        Ok(page.response("things", items, |name, thing| thing.details(r, name, false)))
     }
 
     pub(crate) fn thing_policy_context(&self, name: &str) -> Option<(Option<&str>, &Attributes)> {
         self.things
             .get(name)
             .map(|thing| (thing.type_name.as_deref(), &thing.attributes))
+    }
+}
+
+fn unindex_type(index: &mut BTreeMap<String, BTreeSet<String>>, ty: &str, name: &str) {
+    if let Some(names) = index.get_mut(ty) {
+        names.remove(name);
+        if names.is_empty() {
+            index.remove(ty);
+        }
     }
 }
 

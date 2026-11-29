@@ -1,4 +1,11 @@
-use std::{hash::RandomState, str::Split, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    hash::RandomState,
+    ops::Bound::{Excluded, Unbounded},
+    str::Split,
+    sync::Arc,
+    time::Duration,
+};
 
 use hashlink::{LinkedHashMap, linked_hash_map::RawEntryMut};
 use serde::{Deserialize, Serialize};
@@ -16,6 +23,8 @@ pub(crate) struct Retained {
     noncanonical_paths: bool,
     #[serde(skip)]
     legacy_undated: bool,
+    #[serde(skip)]
+    visible_names: BTreeSet<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -32,10 +41,20 @@ impl From<RetainedTree> for Retained {
             dollar,
             ..Self::default()
         };
-        tree.ordinary
-            .summarize(None, false, &mut tree.totals, &mut tree.noncanonical_paths);
-        tree.dollar
-            .summarize(None, true, &mut tree.totals, &mut tree.noncanonical_paths);
+        tree.ordinary.summarize(
+            None,
+            false,
+            &mut tree.totals,
+            &mut tree.noncanonical_paths,
+            &mut tree.visible_names,
+        );
+        tree.dollar.summarize(
+            None,
+            true,
+            &mut tree.totals,
+            &mut tree.noncanonical_paths,
+            &mut tree.visible_names,
+        );
         tree
     }
 }
@@ -159,6 +178,24 @@ impl Retained {
         self.dollar.for_each(&mut visit);
     }
 
+    pub(crate) fn stored_after(
+        &self,
+        cursor: &str,
+    ) -> impl Iterator<Item = (&Arc<Message>, Option<Duration>)> + '_ {
+        self.visible_names
+            .range::<str, _>((Excluded(cursor), Unbounded))
+            .filter_map(|topic| {
+                let slot = self
+                    .get_stored(topic)
+                    .filter(|(message, _)| message.topic.as_ref() == topic.as_ref());
+                debug_assert!(
+                    slot.is_some(),
+                    "visible retained name must match a live slot"
+                );
+                slot
+            })
+    }
+
     pub(crate) fn count(&self) -> i64 {
         self.totals.count
     }
@@ -213,6 +250,10 @@ impl Retained {
             &mut self.ordinary
         };
         root.store(topic.split('/'), message, stored_at, &mut self.totals);
+        if crate::iot::retained_topic_visible(topic) && !self.visible_names.contains(topic.as_ref())
+        {
+            self.visible_names.insert(topic.clone());
+        }
     }
 
     pub(crate) fn clear_existing(&mut self, message: &Arc<Message>) {
@@ -227,6 +268,7 @@ impl Retained {
             &mut self.ordinary
         };
         root.clear(topic.split('/'), &mut self.totals);
+        self.visible_names.remove(topic);
     }
 
     pub(crate) fn visit(
@@ -239,6 +281,7 @@ impl Retained {
     ) -> bool {
         self.seed_legacy_age(now);
         let totals = &mut self.totals;
+        let visible_names = &mut self.visible_names;
         let mut handle = |branch: &mut Branch| {
             let message = branch.message.as_mut().unwrap();
             if Self::expired(message, branch.stored_at, now, max_age) {
@@ -247,6 +290,7 @@ impl Retained {
                 } else {
                     // retain.c: retain__delete_expired_msg keeps the branch.
                     // The traversal will unlink it if no descendants remain.
+                    visible_names.remove(message.topic.as_ref());
                     branch.clear_message(totals);
                     return true;
                 }
@@ -363,6 +407,7 @@ impl Retained {
         mut source_exists: impl FnMut(&str) -> bool,
     ) -> bool {
         self.seed_legacy_age(now);
+        let visible_names = &mut self.visible_names;
         let mut expired = |message: &mut Arc<Message>, stored_at: &mut Option<Duration>| {
             if !Self::expired(message, *stored_at, now, max_age) {
                 return false;
@@ -373,6 +418,7 @@ impl Retained {
             }
             // Native persistence omits $SYS, but the expiry policy includes it.
             *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
+            visible_names.remove(message.topic.as_ref());
             true
         };
         // retain.c: retain__expire leaves empty branches. Unlink them here,
@@ -411,14 +457,18 @@ impl Branch {
         dollar: bool,
         totals: &mut Totals,
         noncanonical_paths: &mut bool,
+        visible_names: &mut BTreeSet<Box<str>>,
     ) {
         if let Some(message) = &self.message {
             totals.add(message);
             // Keep accepting snapshots that store messages under mismatched
             // keys, but disable topic probes for their pointer intersections.
-            *noncanonical_paths |= !*noncanonical_paths
-                && (message.topic.starts_with('$') != dollar
-                    || !TopicPath::matches(path, &message.topic));
+            let canonical = message.topic.starts_with('$') == dollar
+                && TopicPath::matches(path, &message.topic);
+            *noncanonical_paths |= !canonical;
+            if canonical && crate::iot::retained_topic_visible(&message.topic) {
+                visible_names.insert(message.topic.clone());
+            }
         }
         if let Some(children) = &mut self.children {
             children.retain_with_order(|level, child| {
@@ -430,6 +480,7 @@ impl Branch {
                     dollar,
                     totals,
                     noncanonical_paths,
+                    visible_names,
                 );
                 !child.is_empty()
             });
@@ -698,6 +749,35 @@ mod tests {
                 bytes::Bytes::from_static(payload.as_bytes())
             ))
         );
+    }
+
+    #[test]
+    fn retained_cursor_orders_topics_and_tracks_removed_slots_across_restore() {
+        fn page(tree: &Retained, after: &str) -> Vec<Box<str>> {
+            tree.stored_after(after)
+                .map(|(message, _)| message.topic.clone())
+                .collect()
+        }
+
+        let mut tree = Retained::default();
+        let now = Duration::from_secs(10);
+        for topic in ["a/b", "a-", "z", "a", "$SYS/uptime", "$aws/reserved"] {
+            tree.store(&message(topic, b"value", None), Some(now));
+        }
+        tree.store(&message("a-", b"replaced", None), Some(now));
+        tree.store(&message("z", b"", None), None);
+        assert_eq!(page(&tree, "a"), ["a-", "a/b"].map(Box::<str>::from));
+        tree.store(&message("expired/sweep", b"value", Some(now)), Some(now));
+        tree.store(&message("expired/replay", b"value", Some(now)), Some(now));
+        tree.visit("expired/replay", now, false, None, |_| true);
+        tree.expire(now, None, &mut 0, |_| false);
+        assert_eq!(page(&tree, ""), ["a", "a-", "a/b"].map(Box::<str>::from));
+
+        let bytes = rmp_serde::to_vec(&tree).unwrap();
+        let restored: Retained = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(restored.visible_names, tree.visible_names);
+        assert_eq!(page(&restored, "a-"), page(&tree, "a-"));
+        assert_eq!(rmp_serde::to_vec(&restored).unwrap(), bytes);
     }
 
     #[test]

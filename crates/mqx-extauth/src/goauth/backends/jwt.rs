@@ -50,11 +50,13 @@ pub(crate) async fn create(init: Init<'_>) -> Result<Box<dyn Backend>, LoadError
         }
         "files" => {
             // jwt_files.go: NewFilesJWTChecker loads an ACL file without a password file.
-            let path = option("jwt_acl_path");
-            if path.is_empty() {
-                return Err(LoadError::new("missing acl file path"));
-            }
-            Auth::Files(Checker::from_acl(path, log.clone())?)
+            let path = option("jwt_acl_path").to_owned();
+            let log = log.clone();
+            Auth::Files(
+                tokio::task::spawn_blocking(move || Checker::from_acl(&path, log))
+                    .await
+                    .map_err(|err| LoadError::new(err.to_string()))??,
+            )
         }
         "js" => return Err(LoadError::new("JWT JS mode is not supported")),
         _ => return Err(LoadError::new("unknown JWT mode")),

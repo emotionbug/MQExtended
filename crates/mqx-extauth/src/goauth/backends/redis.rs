@@ -7,6 +7,7 @@ use crate::{
     backend::LoadError,
     goauth::{
         backend::{Backend, BackendError, Hasher, Init, Log},
+        hashing,
         redis::Client,
         topics,
     },
@@ -174,11 +175,11 @@ impl Backend for Redis {
         _: &str,
     ) -> BoxFuture<'a, Result<bool, BackendError>> {
         Box::pin(async move {
-            let result = self.get(username).await.map(|value| {
-                value
-                    .as_deref()
-                    .is_some_and(|hash| self.hasher.compare_bytes(password, hash))
-            });
+            let result = match self.get(username).await {
+                Ok(Some(hash)) => hashing::verify(&self.hasher, password, hash).await,
+                Ok(None) => Ok(false),
+                Err(err) => Err(err),
+            };
             self.report("get user", result)
         })
     }

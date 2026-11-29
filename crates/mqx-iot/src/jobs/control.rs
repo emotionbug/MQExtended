@@ -90,14 +90,11 @@ impl Store {
                         let version = current.next_version()?;
                         let tenant = self.tenant_mut(r).expect("execution already checked");
                         let change = tenant.queue_change(thing, thing_id, true);
-                        let job = tenant.jobs.get_mut(id).expect("job already checked");
-                        let exec = job
-                            .executions
-                            .get_mut(thing)
-                            .expect("execution already checked");
-                        exec.transition(Status::Canceled, version, details, r.now, force);
-                        publications.execution_terminal(id, thing, exec);
-                        if job.touch(r.now) {
+                        let (job, completed) = tenant.transition(id, thing, r.now, |exec| {
+                            exec.transition(Status::Canceled, version, details, r.now, force);
+                        });
+                        publications.execution_terminal(id, thing, &job.executions[thing]);
+                        if completed {
                             publications.job(id, job, JobOperation::Completed);
                         }
                         publications.notify(tenant, change);
@@ -124,10 +121,12 @@ impl Store {
                             .executions
                             .remove(thing)
                             .expect("execution already checked");
+                        job.pending -= usize::from(pending);
                         publications.execution_deleted(id, thing, &exec);
                         if job.touch(r.now) {
                             publications.job(id, job, JobOperation::Completed);
                         }
+                        tenant.unindex(id, thing, &exec);
                         if let Some(change) = change {
                             publications.notify(tenant, change);
                         }
@@ -233,10 +232,34 @@ impl Store {
                 .map(|job| job.executions.len())
                 .sum::<usize>();
         }
+        let things = expand(r, &targets, lookup)?;
+        let fits =
+            |jobs, executions| jobs < MAX_JOBS && executions + things.len() <= MAX_EXECUTIONS;
+        let mut reclaim = Vec::new();
+        // Plan reclamation before mutating so a rejected CreateJob leaves
+        // even expired history intact. Job ID order is deterministic.
+        if !fits(total_jobs, total_executions)
+            && let Some(tenant) = self.tenant(r)
+        {
+            for (id, job) in &tenant.jobs {
+                if job
+                    .completed
+                    .is_none_or(|at| r.now.saturating_sub(at) < JOB_HISTORY_SECONDS)
+                    || (total_jobs < MAX_JOBS && job.executions.is_empty())
+                {
+                    continue;
+                }
+                reclaim.push(id.clone());
+                total_jobs -= 1;
+                total_executions -= job.executions.len();
+                if fits(total_jobs, total_executions) {
+                    break;
+                }
+            }
+        }
         if total_jobs >= MAX_JOBS {
             return Err(Failure::limit("Local Jobs storage limit reached"));
         }
-        let things = expand(r, &targets, lookup)?;
         if total_executions + things.len() > MAX_EXECUTIONS {
             return Err(Failure::limit("Local job execution storage limit reached"));
         }
@@ -274,6 +297,7 @@ impl Store {
             cancellation: None,
             executions,
             tags,
+            pending: things.len(),
         };
         let response = job.identity(r, id);
         // All validation and expansion finish before this commit point.
@@ -283,11 +307,14 @@ impl Store {
             .or_default()
             .entry(r.account.clone())
             .or_default();
+        for id in reclaim {
+            tenant.remove_job(&id);
+        }
         let changes: Vec<_> = things
             .iter()
             .map(|(thing, thing_id)| tenant.queue_change(thing, thing_id, true))
             .collect();
-        tenant.jobs.insert(id.into(), job);
+        tenant.insert_job(id, job);
         self.last_execution = last_execution;
         if things.is_empty() {
             publications.job(id, &tenant.jobs[id], JobOperation::Completed);
@@ -342,7 +369,7 @@ impl Store {
         let rows = self
             .tenant(input.r)
             .into_iter()
-            .flat_map(|tenant| &tenant.jobs)
+            .flat_map(|tenant| tenant.jobs.range::<str, _>(page.bounds()))
             .filter(|(_, job)| {
                 matches_selection
                     && status.is_none_or(|s| s == job.status())
@@ -359,7 +386,7 @@ impl Store {
         let job = self.job(input.r, job_id(input.r, 1, false)?)?;
         let rows = job
             .executions
-            .iter()
+            .range::<str, _>(page.bounds())
             .filter(|(_, e)| status.is_none_or(|s| s == e.status))
             .map(|(thing, execution)| (thing.as_str(), execution));
         Ok(page.render("executionSummaries", rows, |thing, e| {
@@ -384,7 +411,7 @@ impl Store {
         let rows = self
             .tenant(input.r)
             .into_iter()
-            .flat_map(|tenant| tenant.executions_for(thing, thing_id))
+            .flat_map(|tenant| tenant.executions_for(thing, thing_id, page.bounds()))
             .filter(|(id, _, e)| {
                 filter_id.is_none_or(|f| f == *id) && status.is_none_or(|s| s == e.status)
             })
@@ -440,7 +467,14 @@ impl Store {
             comment,
         });
         for (thing, exec) in job.executions.iter_mut().filter(|(_, e)| cancels(e)) {
+            let previous = exec.queue_key();
             exec.transition(Status::Canceled, exec.version + 1, None, r.now, force);
+            tenant
+                .by_thing
+                .get_mut(thing)
+                .expect("indexed thing")
+                .transition(previous, exec);
+            job.pending -= 1;
             publications.execution_terminal(id, thing, exec);
         }
         job.touch(r.now);
@@ -484,7 +518,7 @@ impl Store {
         }
         let changes = affected(tenant, job, lookup, |e| e.status.pending());
         // Deletion is atomic; there is no observable DELETION_IN_PROGRESS state.
-        let removed = tenant.jobs.remove(id).expect("job already checked");
+        let removed = tenant.remove_job(id);
         for (thing, exec) in &removed.executions {
             publications.execution_deleted(id, thing, exec);
         }

@@ -134,10 +134,15 @@ impl Transport {
         tls.set_min_proto_version(Some(SslVersion::TLS1_2))
             .map_err(|_| "Cannot set Lambda TLS version floor")?;
         if let Some(ca_file) = ca_file {
+            let ca_file = directory.join(ca_file);
+            let ca_file = ca_file
+                .to_str()
+                .filter(|path| !path.contains('\0'))
+                .ok_or("Cannot load configured Lambda CA file")?;
             let roots = X509StoreBuilder::new()
                 .map_err(|_| "Cannot initialize private Lambda TLS trust")?;
             tls.set_cert_store(roots.build());
-            tls.set_ca_file(directory.join(ca_file))
+            tls.set_ca_file(ca_file)
                 .map_err(|_| "Cannot load configured Lambda CA file")?;
         }
         Ok(Self {

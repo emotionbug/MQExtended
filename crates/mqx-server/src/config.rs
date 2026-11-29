@@ -11,8 +11,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
+    io::{self, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -25,6 +27,7 @@ use crate::{ServerError, kubernetes::valid_dns_label};
 
 const DEFAULT_PORT: u16 = 1883;
 pub(crate) const CMD_PORT_LIMIT: usize = 10;
+const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -435,7 +438,7 @@ impl ServerConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ServerError> {
         let path = path.as_ref();
         let mut parser = Parser::default();
-        parser.read(&read_file(path)?, path)?;
+        parser.read(&read_file(path, MAX_JSON_BYTES)?, path)?;
         parser.finish()
     }
 
@@ -446,7 +449,7 @@ impl ServerConfig {
             ..Parser::default()
         };
         let path = path.as_ref();
-        parser.read(&read_file(path)?, path)?;
+        parser.read(&read_file(path, MAX_JSON_BYTES)?, path)?;
         parser.finish()
     }
 
@@ -511,9 +514,11 @@ impl ServerConfig {
 struct Parser {
     config: ServerConfig,
     plugins: Vec<plugin::Plugin>,
+    named_plugins: BTreeMap<Arc<str>, usize>,
     plugin_references: Vec<plugin::Reference>,
     listener_sources: Vec<(PathBuf, usize)>,
     bridge_sources: Vec<(PathBuf, usize)>,
+    bridge_names: BTreeSet<String>,
     reloading: bool,
     log_dest_seen: bool,
     log_type_seen: bool,
@@ -556,7 +561,9 @@ impl Default for Parser {
             plugin_references: Vec::new(),
             listener_sources: Vec::new(),
             bridge_sources: Vec::new(),
+            bridge_names: BTreeSet::new(),
             plugins: Vec::new(),
+            named_plugins: BTreeMap::new(),
             reloading: false,
             log_dest_seen: false,
             log_type_seen: false,
@@ -826,12 +833,17 @@ impl Parser {
     }
 
     fn read(&mut self, input: &[u8], path: &Path) -> Result<(), ServerError> {
+        let mut remaining = MAX_JSON_BYTES
+            .checked_sub(input.len())
+            .ok_or_else(|| config_size_error(path))?;
         let main = read_document(input, path)?;
         let mut documents = vec![(path.to_owned(), main)];
         if let Some(value) = member(&documents[0].1, "include_dir") {
             let dir = value.path().map_err(|error| error.at_scope(path, "$"))?;
             for file in include_files(&dir)? {
-                let object = read_document(&read_file(&file)?, &file)?;
+                let bytes = read_file(&file, remaining)?;
+                remaining -= bytes.len();
+                let object = read_document(&bytes, &file)?;
                 if object.contains_key("include_dir") {
                     return Err(ParseError(
                         "The include_dir option is only valid in the main configuration file."
@@ -902,12 +914,7 @@ impl Parser {
                 let scope = format!("$.bridges[{index}]");
                 let bridge = bridge::parse(Value::new("bridge", json), &mut self.config.notices)
                     .map_err(|error| error.at_scope(path, &scope))?;
-                if self
-                    .config
-                    .bridges
-                    .iter()
-                    .any(|other| other.name == bridge.name)
-                {
+                if !self.bridge_names.insert(bridge.name.clone()) {
                     return Err(
                         ParseError(format!("Duplicate bridge name '{}'.", bridge.name))
                             .at_scope(path, &scope),
@@ -1770,12 +1777,49 @@ fn decimal_prefix(s: &str) -> Option<i64> {
     }))
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, ServerError> {
-    fs::read(path).map_err(|source| ServerError::File {
+fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>, ServerError> {
+    let fail = |source| ServerError::File {
         operation: "Unable to open config file",
         path: path.into(),
         source,
-    })
+    };
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // An include or the main file may have been replaced between reloads.
+        // Do not stop the signal/watchdog loop waiting for a FIFO writer.
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(fail)?;
+    let metadata = file.metadata().map_err(fail)?;
+    if !metadata.is_file() {
+        return Err(fail(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    if metadata.len() > limit as u64 {
+        return Err(config_size_error(path));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    // Also bound the read when the file grows or reports a stale length.
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(fail)?;
+    if bytes.len() > limit {
+        return Err(config_size_error(path));
+    }
+    Ok(bytes)
+}
+
+fn config_size_error(path: &Path) -> ServerError {
+    ServerError::Config {
+        path: path.into(),
+        line: 1,
+        message: "The combined JSON configuration exceeds 64 MiB.".into(),
+    }
 }
 
 fn read_document(input: &[u8], path: &Path) -> Result<Object, ServerError> {

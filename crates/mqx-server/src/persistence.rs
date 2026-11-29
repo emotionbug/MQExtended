@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -9,7 +10,7 @@ use mqx_atrest::DataKey;
 use mqx_broker::{Broker, PersistenceCounts, PersistentState};
 use mqx_server::{ListenerProtocol, PersistenceConfig, ServerConfig, ServerError};
 use tokio::{
-    sync::{Mutex, watch},
+    sync::{Mutex, OwnedMutexGuard, watch},
     time::{self, Instant},
 };
 
@@ -27,7 +28,7 @@ pub(super) struct Persistence {
     config: watch::Sender<PersistenceConfig>,
     key: Option<DataKey>,
     // Serialize backups and remember a native path we couldn't safely clear.
-    writer: Mutex<Option<PathBuf>>,
+    writer: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Persistence {
@@ -35,7 +36,7 @@ impl Persistence {
         Self {
             config: watch::Sender::new(config),
             key,
-            writer: Mutex::new(None),
+            writer: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -108,7 +109,7 @@ impl Persistence {
                     let (_, state) = broker
                         .persistence_snapshot(false)
                         .expect("standalone broker");
-                    write_snapshot(native, state, self.key.clone()).await?;
+                    write_snapshot(native, state, self.key.clone(), None).await?;
                 }
                 log_restored(counts);
                 return Ok(());
@@ -166,7 +167,7 @@ impl Persistence {
             let (_, state) = broker
                 .persistence_snapshot(false)
                 .expect("standalone broker");
-            write_snapshot(native, state, None).await?;
+            write_snapshot(native, state, None, None).await?;
             log_imported(&config.persistence.mosquitto_path(), counts);
         }
         Ok(())
@@ -177,7 +178,7 @@ impl Persistence {
         broker: &Broker,
         shutdown: bool,
     ) -> Result<Option<u64>, ServerError> {
-        let mut writer = self.writer.lock().await;
+        let mut writer = self.writer.clone().lock_owned().await;
         let path = {
             let config = self.config.borrow();
             if !config.enabled {
@@ -189,7 +190,7 @@ impl Persistence {
             // Check the original path, even if reload selects an alias.
             let blocked = blocked.clone();
             let destination = path.clone();
-            file_job(SAVE_FAILED, blocked.clone(), move || {
+            writer = file_job(SAVE_FAILED, blocked.clone(), move || {
                 match read_for_recovery(
                     &blocked,
                     Recovery::Native,
@@ -208,16 +209,16 @@ impl Persistence {
                 if destination != blocked {
                     database_metadata(&destination)?;
                 }
-                Ok(())
+                *writer = None;
+                Ok(writer)
             })
             .await
             .inspect_err(|error| tracing::error!("{error}"))?;
-            *writer = None;
         }
         let Some((changes, state)) = broker.persistence_snapshot(shutdown) else {
             return Ok(None);
         };
-        write_snapshot(path, state, self.key.clone())
+        write_snapshot(path, state, self.key.clone(), Some(writer))
             .await
             .inspect_err(|error| tracing::error!("{error}"))?;
         Ok(Some(changes))
@@ -552,12 +553,18 @@ async fn write_snapshot(
     path: PathBuf,
     state: PersistentState,
     key: Option<DataKey>,
+    writer: Option<OwnedMutexGuard<Option<PathBuf>>>,
 ) -> Result<(), ServerError> {
     // src/persist_write.c: persist__backup logs before opening the file.
     tracing::info!("Saving in-memory database to {}.", path.display());
-    file_job(SAVE_FAILED, path.clone(), move || match key.as_ref() {
-        Some(key) => state.write_encrypted_snapshot(&path, key),
-        None => state.write_snapshot(&path),
+    file_job(SAVE_FAILED, path.clone(), move || {
+        // A cancelled signal/serve future does not cancel spawn_blocking.
+        // Keep ownership of the writer until the staging file is closed.
+        let _writer = writer;
+        match key.as_ref() {
+            Some(key) => state.write_encrypted_snapshot(&path, key),
+            None => state.write_snapshot(&path),
+        }
     })
     .await
 }
@@ -607,6 +614,40 @@ mod tests {
             auto_recover: true,
             ..ServerConfig::default()
         }
+    }
+
+    #[test]
+    fn cancelled_backup_keeps_the_writer_until_its_disk_job_finishes() {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let config = test_config(dir.path());
+            let snapshot = snapshot_path(&config.persistence);
+            let persistence = Persistence::new(config.persistence, None);
+            let broker = Broker::new(mqx_broker::BrokerConfig::default());
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            });
+            waiting.await.unwrap();
+            {
+                let mut backup = pin!(persistence.backup(&broker, false));
+                assert!(poll_fn(|cx| Poll::Ready(backup.as_mut().poll(cx).is_pending())).await);
+            }
+            assert!(persistence.writer.try_lock().is_err());
+            drop(release);
+            blocker.await.unwrap();
+            let _writer = persistence.writer.lock().await;
+            assert!(PersistentState::read_snapshot(&snapshot).unwrap().is_some());
+        });
     }
 
     #[test]

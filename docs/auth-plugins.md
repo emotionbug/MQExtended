@@ -52,7 +52,8 @@ In each of these cases the outcome depends on callback order across plugin kinds
 ## What both plugins share
 
 - SUBSCRIBE is checked with access 4, delivery with 1 (read), PUBLISH and a will with 2 (write). UNSUBSCRIBE never reaches the plugin.
-- The broker gives each external authentication or authorization callback at most 60 seconds. A timeout is a back-end error, not a cached denial. Network back-ends also apply their own operation deadlines.
+- The broker gives each external authentication or authorization callback at most 60 seconds. A timeout is a back-end error, not a cached denial. Network back-ends also apply their own operation deadlines, and a check waits at most 60 seconds for a shared LDAP, SQLite, PostgreSQL, MySQL, Redis or Memcached connection.
+- go-auth verifies at most four password hashes at a time, on blocking threads rather than the network threads. Its Redis cluster client refreshes the topology within one 60-second budget across all candidate nodes and rejects overlapping slot ranges.
 - When a back-end fails (an HTTP 5xx or a lost database connection, for example):
   - CONNECT: the connection closes without a CONNACK.
   - PUBLISH: the connection closes without an acknowledgement.

@@ -80,6 +80,7 @@ pub(crate) struct Storage<F> {
     startup_compaction: bool,
     compaction_requested: bool,
     stage_cleanup_needed: bool,
+    sample_failed: bool,
     archive_clock: (SystemTime, Instant),
 }
 
@@ -93,6 +94,7 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
             startup_compaction: false,
             compaction_requested: false,
             stage_cleanup_needed: true,
+            sample_failed: false,
             archive_clock: (SystemTime::now(), Instant::now()),
         };
         let reserve = storage.dir.join(RESERVE_FILE);
@@ -130,11 +132,16 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
         // Reclaim a leftover stage before measuring space: the temporary
         // allocation can itself prevent the next reserve from being created.
         self.clean_reserve_stage();
-        let Some(Space { available, target }) = self.report((self.read_space)(&self.dir)) else {
-            if sweep_archive {
-                let _ = self.report(self.expire_archive(false));
+        let Space { available, target } = match (self.read_space)(&self.dir) {
+            Ok(space) => space,
+            Err(error) => {
+                self.report_sample(Some(&error));
+                // Age-based maintenance does not depend on free space.
+                if sweep_archive {
+                    let _ = self.report(self.expire_archive(false));
+                }
+                return false;
             }
-            return false;
         };
         let target = self.reserve_target.unwrap_or(target);
         let headroom = target.saturating_add(snapshot_size);
@@ -177,12 +184,16 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
                 let _ = self.report(self.sync_dir());
             }
         }
-        let available = if refresh {
-            self.report((self.read_space)(&self.dir))
-                .map_or(available, |space| space.available)
+        // A failed refresh cannot overturn the decision from the first sample.
+        let (available, error) = if refresh {
+            match (self.read_space)(&self.dir) {
+                Ok(space) => (space.available, None),
+                Err(error) => (available, Some(error)),
+            }
         } else {
-            available
+            (available, None)
         };
+        self.report_sample(error.as_ref());
         self.metrics.available.store(available, Ordering::Relaxed);
         let pressure = cfg!(unix) && under_pressure(was_under_pressure || low, available, headroom);
         self.metrics.pressure.store(pressure, Ordering::Relaxed);
@@ -195,6 +206,18 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
                 "Cluster data volume recovered from storage pressure");
         }
         request_compaction
+    }
+
+    fn report_sample(&mut self, error: Option<&io::Error>) {
+        if let Some(error) = error {
+            if !self.sample_failed {
+                tracing::warn!(path = %self.dir.display(), %error,
+                    "Unable to measure free space on the cluster data volume");
+            }
+        } else if self.sample_failed {
+            tracing::info!(path = %self.dir.display(), "Can measure free space on the cluster data volume again");
+        }
+        self.sample_failed = error.is_some();
     }
 
     fn expire_archive(&self, pressure: bool) -> io::Result<bool> {
@@ -585,5 +608,78 @@ mod tests {
         storage.expire_archive(true).unwrap();
         assert!(archive.is_symlink());
         assert_eq!(fs::read(other.join("keep")).unwrap(), b"shared state");
+    }
+
+    #[test]
+    fn unavailable_space_keeps_the_last_measured_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let available = Cell::new(None);
+        let mut storage = Storage::start(dir.path().into(), Some(0), |_| {
+            available
+                .get()
+                .map(|available| Space {
+                    available,
+                    target: 4096,
+                })
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        });
+        assert!(!storage.metrics.under_pressure());
+        assert!(!storage.take_startup_compaction());
+
+        // An unavailable sample must not create a low-space episode.
+        available.set(Some(4096));
+        assert!(!storage.check(false, 4096));
+        assert!(!storage.metrics.under_pressure());
+        available.set(None);
+        assert!(!storage.check(false, 8192));
+        assert!(!storage.metrics.under_pressure());
+        assert_eq!(storage.metrics.bytes(), (4096, 0));
+
+        available.set(Some(4095));
+        assert!(!storage.check(false, 4096));
+        assert!(storage.metrics.under_pressure());
+        available.set(None);
+        assert!(!storage.check(false, 0));
+        assert!(storage.metrics.under_pressure());
+        assert_eq!(storage.metrics.bytes(), (4095, 0));
+        available.set(Some(4096));
+        assert!(!storage.check(false, 4096));
+        assert!(
+            storage.metrics.under_pressure(),
+            "last measured pressure survived the error"
+        );
+        available.set(Some(8192));
+        assert!(!storage.check(false, 4096));
+        assert!(!storage.metrics.under_pressure());
+    }
+
+    #[test]
+    fn unavailable_refresh_preserves_the_pre_refresh_pressure_decision() {
+        for (available, expected_pressure) in [(4096, false), (4095, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join(DISCARDED);
+            let refreshing = Cell::new(false);
+            let mut storage = Storage::start(dir.path().into(), Some(0), |_| {
+                if refreshing.get() && !archive.exists() {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                Ok(Space {
+                    available,
+                    target: 4096,
+                })
+            });
+            fs::create_dir(&archive).unwrap();
+            File::open(&archive)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            storage.archive_clock = (SystemTime::UNIX_EPOCH + ARCHIVE_RETENTION, Instant::now());
+            refreshing.set(true);
+            assert!(!storage.check(true, 4096));
+            assert!(!archive.exists());
+            assert!(storage.sample_failed);
+            assert_eq!(storage.metrics.under_pressure(), expected_pressure);
+            assert_eq!(storage.metrics.bytes(), (available, 0));
+        }
     }
 }

@@ -14,8 +14,17 @@ impl DynamicSecurity {
         topic: &str,
         access: Access,
     ) -> Option<bool> {
-        let check =
-            |roles: &[Membership]| self.check_roles(roles, client_id, username, topic, access);
+        let mut has_wildcards = None;
+        let mut check = |roles: &[Membership]| {
+            self.check_roles(
+                roles,
+                client_id,
+                username,
+                topic,
+                access,
+                &mut has_wildcards,
+            )
+        };
         let specific = if let Some(username) = username {
             let client = self.clients.get(username)?;
             check(&client.roles).or_else(|| {
@@ -50,6 +59,7 @@ impl DynamicSecurity {
         username: Option<&str>,
         topic: &str,
         access: Access,
+        has_wildcards: &mut Option<bool>,
     ) -> Option<bool> {
         let (literal, pattern) = match access {
             Access::Read => (None, AclType::Receive),
@@ -61,19 +71,19 @@ impl DynamicSecurity {
             .iter()
             .filter_map(|membership| self.roles.get(&membership.name))
         {
-            if access == Access::Subscribe && !role.allow_wildcards && topic.contains(['+', '#']) {
+            if access == Access::Subscribe
+                && !role.allow_wildcards
+                && *has_wildcards.get_or_insert_with(|| topic.contains(['+', '#']))
+            {
                 return Some(false);
             }
             if let Some(kind) = literal
-                && let Some(acl) = role
-                    .acls
-                    .iter()
-                    .find(|entry| entry.kind == kind && entry.topic == topic)
+                && let Some(allow) = role.acls.literal(kind, topic)
             {
-                return Some(acl.allow);
+                return Some(allow);
             }
-            let begin = role.acls.partition_point(|acl| acl.kind < pattern);
-            for acl in role.acls[begin..]
+            let begin = role.acls.entries.partition_point(|acl| acl.kind < pattern);
+            for acl in role.acls.entries[begin..]
                 .iter()
                 .take_while(|acl| acl.kind == pattern)
             {

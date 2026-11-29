@@ -82,9 +82,7 @@ struct Certificate {
     updated: u64,
     version: u64,
     validity: Validity,
-    #[serde(default)]
     registered_mode: Option<Mode>,
-    #[serde(default)]
     tags: BTreeMap<String, String>,
 }
 
@@ -113,16 +111,80 @@ impl Certificate {
     }
 }
 
+const MAX_CERTIFICATE_IDENTITIES: usize = 65_536;
+const MAX_CERTIFICATE_PEM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_REVOCATION_PRUNE_PER_WRITE: usize = 64;
+
+type CreationOrder = BTreeSet<(u64, String)>;
+type IssuerIndex = BTreeMap<String, BTreeMap<String, BTreeMap<String, CreationOrder>>>;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "StoredCertificates")]
 pub struct Store {
     certificates: BTreeMap<String, Certificate>,
-    created: BTreeSet<(u64, String)>,
-    // Deleting a revoked certificate's description must not allow that same DER to be enrolled again.
-    revoked: BTreeSet<String>,
-    #[serde(default)]
+    created: CreationOrder,
+    revoked: BTreeMap<String, i64>,
+    // Enrollment cannot rewind behind a certificate expiry used to discard a revocation.
+    revocation_floor: i64,
     authorities: Authorities,
-    #[serde(default)]
+    #[serde(skip)]
+    revoked_by_expiry: BTreeSet<(i64, String)>,
     jitr_pending: BTreeMap<String, u32>,
+    #[serde(skip)]
+    by_issuer: IssuerIndex,
+    #[serde(skip)]
+    pem_bytes: usize,
+}
+
+// Snapshot payload; the indexes and byte accounting are reconstructed on load.
+#[derive(Deserialize)]
+struct StoredCertificates {
+    certificates: BTreeMap<String, Certificate>,
+    created: CreationOrder,
+    revoked: BTreeMap<String, i64>,
+    revocation_floor: i64,
+    authorities: Authorities,
+    jitr_pending: BTreeMap<String, u32>,
+}
+
+impl From<StoredCertificates> for Store {
+    fn from(stored: StoredCertificates) -> Self {
+        let mut by_issuer = IssuerIndex::new();
+        let mut pem_bytes = 0;
+        for (id, record) in &stored.certificates {
+            index_issuer(&mut by_issuer, id, record);
+            pem_bytes += record.pem.len();
+        }
+        let revoked_by_expiry = stored
+            .revoked
+            .iter()
+            .map(|(id, &expires)| (expires, id.clone()))
+            .collect();
+        Self {
+            certificates: stored.certificates,
+            created: stored.created,
+            revoked: stored.revoked,
+            revocation_floor: stored.revocation_floor,
+            revoked_by_expiry,
+            authorities: stored.authorities,
+            jitr_pending: stored.jitr_pending,
+            by_issuer,
+            pem_bytes,
+        }
+    }
+}
+
+fn index_issuer(index: &mut IssuerIndex, id: &str, record: &Certificate) {
+    if let Some(issuer) = &record.issuer_id {
+        index
+            .entry(issuer.clone())
+            .or_default()
+            .entry(record.region.clone())
+            .or_default()
+            .entry(record.account.clone())
+            .or_default()
+            .insert((record.created, id.to_owned()));
+    }
 }
 
 #[derive(Deserialize)]
@@ -391,6 +453,78 @@ pub fn prepare(
 }
 
 impl Store {
+    fn remaining_identity_capacity(&self) -> usize {
+        MAX_CERTIFICATE_IDENTITIES.saturating_sub(self.certificates.len())
+    }
+
+    fn valid_for_registration(&self, validity: Validity, now: u64) -> bool {
+        validity.not_after > self.revocation_floor && validity.contains(now)
+    }
+
+    fn prune_revocations(&mut self, now: u64) {
+        let now = i64::try_from(now)
+            .unwrap_or(i64::MAX)
+            .max(self.revocation_floor);
+        for _ in 0..MAX_REVOCATION_PRUNE_PER_WRITE {
+            if self
+                .revoked_by_expiry
+                .first()
+                .is_none_or(|(expiry, _)| *expiry > now)
+            {
+                break;
+            }
+            let (expiry, id) = self.revoked_by_expiry.pop_first().expect("checked expiry");
+            // The DER cannot become usable again even if a later request's clock rewinds.
+            self.revocation_floor = self.revocation_floor.max(expiry);
+            self.revoked.remove(&id);
+        }
+    }
+
+    fn check_registration_capacity(&self, pem_len: usize) -> Result<(), Response> {
+        if self.remaining_identity_capacity() == 0
+            || self.pem_bytes.saturating_add(pem_len) > MAX_CERTIFICATE_PEM_BYTES
+        {
+            return Err(certificate_limit());
+        }
+        Ok(())
+    }
+
+    fn issuer_certificates(&self, r: &Request, issuer: &str) -> Option<&CreationOrder> {
+        self.by_issuer.get(issuer)?.get(&r.region)?.get(&r.account)
+    }
+
+    fn insert_record(&mut self, id: String, record: Certificate) {
+        self.prune_revocations(record.created);
+        self.pem_bytes += record.pem.len();
+        index_issuer(&mut self.by_issuer, &id, &record);
+        self.created.insert((record.created, id.clone()));
+        self.certificates.insert(id, record);
+    }
+
+    fn remove_record(&mut self, id: &str) -> Option<(String, Certificate)> {
+        let (id, record) = self.certificates.remove_entry(id)?;
+        self.pem_bytes -= record.pem.len();
+        let key = (record.created, id);
+        self.created.remove(&key);
+        if let Some(issuer) = &record.issuer_id
+            && let Some(regions) = self.by_issuer.get_mut(issuer)
+            && let Some(accounts) = regions.get_mut(&record.region)
+            && let Some(certificates) = accounts.get_mut(&record.account)
+        {
+            certificates.remove(&key);
+            if certificates.is_empty() {
+                accounts.remove(&record.account);
+            }
+            if accounts.is_empty() {
+                regions.remove(&record.region);
+            }
+            if regions.is_empty() {
+                self.by_issuer.remove(issuer);
+            }
+        }
+        Some((key.1, record))
+    }
+
     pub fn apply(&mut self, r: &Request, _: &mut Vec<Event>) -> Response {
         self.apply_inner(r).unwrap_or_else(|response| response)
     }
@@ -475,6 +609,7 @@ impl Store {
                 record.status = new_status;
                 record.updated = record.updated.max(r.now);
                 record.version = record.version.saturating_add(1);
+                self.prune_revocations(r.now);
                 Ok(Response::empty(200))
             }
             "DeleteCertificate" => {
@@ -489,18 +624,16 @@ impl Store {
                     return Err(state_error("deactivate the certificate before deleting it"));
                 }
                 // The outer store checks policy and thing attachments atomically with deletion.
-                let (id, record) = self
-                    .certificates
-                    .remove_entry(id)
-                    .expect("validated certificate ID");
-                let key = (record.created, id);
-                self.created.remove(&key);
+                let (id, record) = self.remove_record(id).expect("validated certificate ID");
                 if record.jitr_pending() {
                     jitr::release(&mut self.jitr_pending, record.issuer_id.as_deref());
                 }
                 if record.status == Status::Revoked {
-                    self.revoked.insert(key.1);
+                    let expires = record.validity.not_after;
+                    self.revoked.insert(id.clone(), expires);
+                    self.revoked_by_expiry.insert((expires, id));
                 }
+                self.prune_revocations(r.now);
                 Ok(Response::empty(200))
             }
             _ => self.apply_ca(r),
@@ -529,6 +662,12 @@ impl Store {
         self.certificates
             .get(id)
             .is_some_and(|cert| cert.active(now))
+    }
+
+    pub(super) fn active_arn(&self, arn: &str, now: u64) -> bool {
+        arn.rsplit_once('/')
+            .and_then(|(_, id)| self.certificates.get(id))
+            .is_some_and(|cert| cert.arn == arn && cert.active(now))
     }
 
     pub(super) fn requires_sni(&self, id: &str) -> bool {
@@ -567,10 +706,10 @@ impl Store {
         Leaf { id, validity }: Leaf,
         registered_mode: Option<Mode>,
     ) -> Result<Response, Response> {
-        if !validity.contains(r.now) {
+        if !self.valid_for_registration(validity, r.now) {
             return Err(invalid_certificate());
         }
-        if self.revoked.contains(&id) {
+        if self.revoked.contains_key(&id) {
             return Err(state_error(
                 "this certificate was revoked and cannot be re-registered",
             ));
@@ -578,6 +717,7 @@ impl Store {
         if let Some(old) = self.certificates.get(&id) {
             return Err(already_registered(&id, &old.arn));
         }
+        self.check_registration_capacity(pem.len())?;
         let arn = format!("arn:aws:iot:{}:{}:cert/{id}", r.region, r.account);
         let reply = if issuer_id.is_some() && registered_mode.is_none() {
             json_response(&IssuedResponse {
@@ -589,8 +729,7 @@ impl Store {
         } else {
             Response::json(200, json!({"certificateArn": arn, "certificateId": id}))
         };
-        self.created.insert((r.now, id.clone()));
-        self.certificates.insert(
+        self.insert_record(
             id,
             Certificate {
                 arn,
@@ -686,26 +825,22 @@ impl Store {
             .get(id)
             .is_some_and(|r| r.status == Status::PendingActivation && !r.jitr_pending())
         {
-            let (id, record) = self
-                .certificates
-                .remove_entry(id)
-                .expect("known pending certificate");
-            self.created.remove(&(record.created, id));
+            self.remove_record(id);
         }
     }
 
     fn list(&self, r: &Request) -> Result<Response, Response> {
         no_body(r)?;
         let list = list_params(r)?;
-        let issuer = if r.action == "ListCertificatesByCA" {
-            Some(request_id(r)?)
+        let empty = CreationOrder::new();
+        let created = if r.action == "ListCertificatesByCA" {
+            self.issuer_certificates(r, request_id(r)?)
+                .unwrap_or(&empty)
         } else {
-            None
+            &self.created
         };
-        Ok(list.response(&self.created, |(_, id)| {
-            let cert = self.certificates.get(id).filter(|cert| {
-                cert.in_scope(r) && issuer.is_none_or(|id| cert.issuer_id.as_deref() == Some(id))
-            })?;
+        Ok(list.response(created, |(_, id)| {
+            let cert = self.certificates.get(id).filter(|cert| cert.in_scope(r))?;
             Some(CertificateSummary::new(id, cert))
         }))
     }
@@ -971,6 +1106,14 @@ fn invalid_certificate() -> Response {
 
 fn state_error(message: &str) -> Response {
     Response::error(406, "CertificateStateException", message)
+}
+
+fn certificate_limit() -> Response {
+    Response::error(
+        410,
+        "LimitExceededException",
+        "The certificate identity or PEM storage quota is exhausted",
+    )
 }
 
 fn not_found() -> Response {

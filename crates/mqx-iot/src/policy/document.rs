@@ -45,14 +45,11 @@ enum Resource {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Glob(Vec<Atom>);
 
-// Preserve existing variants when reading compiled documents from persisted snapshots.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 enum Atom {
     Literal(String),
     Many,
     One,
-    ThingName,
-    ClientId,
     Variable(Key),
 }
 
@@ -407,11 +404,7 @@ impl Glob {
                         .ok_or("Unclosed policy variable")?;
                     let atom = match key {
                         "*" | "?" | "$" if variables => Atom::Literal(key.to_owned()),
-                        _ if variables && end == '}' => match Key::parse(key)? {
-                            Key::ThingName => Atom::ThingName,
-                            Key::ClientId => Atom::ClientId,
-                            key => Atom::Variable(key),
-                        },
+                        _ if variables && end == '}' => Atom::Variable(Key::parse(key)?),
                         _ => return Err("Unsupported policy variable or language version"),
                     };
                     atoms.push(atom);
@@ -423,42 +416,62 @@ impl Glob {
         Ok(Self(atoms))
     }
 
-    // Greedy wildcard matching with one backtracking cursor, over Unicode scalar values.
-    // A variable is an opaque literal: client IDs containing * or ? cannot widen a grant.
+    // Consume the fixed suffix once, before letting any star search the remaining value.
+    // A resolved variable remains a literal, even if the value contains '*' or '?'.
     fn matches(&self, mut value: &str, cx: Context<'_>, ignore_case: bool, mode: Mode) -> bool {
+        let mut atoms = self.0.as_slice();
+        while let Some((atom, rest)) = atoms.split_last() {
+            let next = match atom.resolve(cx, mode) {
+                Some(Match::Many) => break,
+                Some(Match::One) => value
+                    .chars()
+                    .next_back()
+                    .map(|ch| &value[..value.len() - ch.len_utf8()]),
+                Some(Match::Literal(needle)) if !ignore_case => value.strip_suffix(needle),
+                Some(Match::Literal(needle)) => value
+                    .len()
+                    .checked_sub(needle.len())
+                    .and_then(|offset| value.split_at_checked(offset))
+                    .filter(|(_, suffix)| suffix.eq_ignore_ascii_case(needle))
+                    .map(|(prefix, _)| prefix),
+                None => None,
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            value = next;
+            atoms = rest;
+        }
+        if atoms.is_empty() {
+            return value.is_empty();
+        }
+
+        // At most one backtracking cursor is needed for mixed '?' and literal chunks.
         let mut i = 0;
         let mut star = None;
         loop {
-            let next = match self.0.get(i) {
-                None if value.is_empty() => return true,
-                None => None,
-                Some(Atom::Many) => {
+            let next = match atoms.get(i).and_then(|atom| atom.resolve(cx, mode)) {
+                None => return false,
+                Some(Match::Many) => {
                     i += 1;
-                    if i == self.0.len() {
+                    if i == atoms.len() {
                         return true;
+                    }
+                    if !ignore_case && let [Atom::Literal(needle), Atom::Many, ..] = &atoms[i..] {
+                        // A whole literal between two stars can use a substring
+                        // search instead of rechecking its prefix at each position.
+                        let Some(at) = value.find(needle.as_str()) else {
+                            return false;
+                        };
+                        value = &value[at + needle.len()..];
+                        i += 1;
+                        continue;
                     }
                     star = Some((i, value));
                     continue;
                 }
-                Some(Atom::One) => drop_char(value),
-                Some(atom) => {
-                    let needle = match atom {
-                        Atom::Literal(s) => s,
-                        Atom::ThingName | Atom::ClientId | Atom::Variable(_) => {
-                            let key = atom.key().expect("a variable atom");
-                            let input = key.input(cx);
-                            if mode.substitutable(input) {
-                                i += 1;
-                                star = Some((i, value));
-                                continue;
-                            }
-                            let Some(value) = input.value() else {
-                                return false;
-                            };
-                            value
-                        }
-                        _ => unreachable!(),
-                    };
+                Some(Match::One) => drop_char(value),
+                Some(Match::Literal(needle)) => {
                     if ignore_case {
                         match value.get(..needle.len()) {
                             Some(prefix) if prefix.eq_ignore_ascii_case(needle) => {
@@ -504,14 +517,33 @@ impl Glob {
 }
 
 impl Atom {
+    fn resolve<'a>(&'a self, cx: Context<'a>, mode: Mode) -> Option<Match<'a>> {
+        Some(match self {
+            Self::Literal(value) => Match::Literal(value),
+            Self::Many => Match::Many,
+            Self::One => Match::One,
+            Self::Variable(key) => {
+                let input = key.input(cx);
+                if mode.substitutable(input) {
+                    Match::Many
+                } else {
+                    Match::Literal(input.value()?)
+                }
+            }
+        })
+    }
     fn key(&self) -> Option<&Key> {
         match self {
-            Self::ThingName => Some(&Key::ThingName),
-            Self::ClientId => Some(&Key::ClientId),
             Self::Variable(key) => Some(key),
             _ => None,
         }
     }
+}
+
+enum Match<'a> {
+    Literal(&'a str),
+    Many,
+    One,
 }
 
 fn drop_char(s: &str) -> Option<&str> {

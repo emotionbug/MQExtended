@@ -103,6 +103,8 @@ pub(super) struct Store {
     domains: BTreeMap<String, Domain>,
 }
 
+const MAX_DOMAINS: usize = 256;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Domain {
     binding: Binding,
@@ -261,6 +263,13 @@ impl Store {
                         409,
                         "ResourceAlreadyExistsException",
                         "Domain or configuration name already exists",
+                    ));
+                }
+                if self.domains.len() >= MAX_DOMAINS {
+                    return Err(Response::error(
+                        410,
+                        "LimitExceededException",
+                        "The domain configuration quota is exhausted",
                     ));
                 }
                 self.domains.insert(name.into(), domain);

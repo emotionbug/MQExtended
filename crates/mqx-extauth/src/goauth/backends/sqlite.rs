@@ -10,6 +10,7 @@ use super::sql::{self, Cells, Connector, require};
 use crate::{
     backend::LoadError,
     goauth::backend::{Backend, BackendError, Init, Log},
+    net::BACKEND_TIMEOUT,
 };
 
 type Live = Arc<Mutex<Option<(Instant, rusqlite::Connection)>>>;
@@ -124,7 +125,9 @@ impl Connector for Connection {
     ) -> Result<Cells, BackendError> {
         // Wait in the cancellable async queue rather than putting every
         // request behind the single database on Tokio's blocking pool.
-        let mut live = self.live.clone().lock_owned().await;
+        let mut live = tokio::time::timeout(BACKEND_TIMEOUT, self.live.clone().lock_owned())
+            .await
+            .map_err(|err| BackendError::new(err.to_string()))?;
         let source = self.source.clone();
         let max = self.lifetime;
         let username = username.to_owned();
@@ -274,5 +277,18 @@ mod tests {
                 .unwrap();
                 assert_eq!(rows, 0);
             });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sqlite_connection_wait_has_a_deadline() {
+        let db = Connection {
+            source: Arc::from(":memory:"),
+            live: Arc::new(Mutex::new(None)),
+            lifetime: None,
+        };
+        let _active_query = db.live.lock().await;
+        let waiting = db.query("SELECT ?", "user", None);
+        let result = tokio::time::timeout(BACKEND_TIMEOUT + Duration::from_secs(1), waiting).await;
+        assert!(matches!(result, Ok(Err(_))));
     }
 }

@@ -4,8 +4,9 @@ mod encrypted;
 mod mosquitto;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
+    hash::{BuildHasherDefault, DefaultHasher},
     io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
@@ -370,6 +371,17 @@ impl PersistentState {
         {
             return Err(invalid("invalid persisted message reference"));
         }
+        let mut clients = HashSet::<_, BuildHasherDefault<DefaultHasher>>::with_capacity_and_hasher(
+            self.sessions.len(),
+            BuildHasherDefault::default(),
+        );
+        if self
+            .sessions
+            .iter()
+            .any(|session| !clients.insert(session.publisher.id.as_ref()))
+        {
+            return Err(invalid("duplicate persisted client ID"));
+        }
         if self
             .retained_store_times
             .last()
@@ -473,6 +485,35 @@ mod tests {
         restored.write_encrypted_snapshot(&path, &key).unwrap();
         assert_ne!(disk_bytes(), before);
         assert_eq!(read().messages[0].payload, payload);
+    }
+
+    #[test]
+    fn native_snapshot_rejects_duplicate_expiring_sessions() {
+        let session = PersistentSession {
+            publisher: Publisher {
+                id: "duplicate".into(),
+                username: None,
+                security: 0,
+                dynamic_security: None,
+                external: None,
+                device_target: None,
+            },
+            last_mid: 0,
+            expiry_interval: None,
+            expires: Some(Duration::from_secs(30)),
+            bridge: None,
+            subscriptions: Vec::new(),
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+        };
+        let state = PersistentState {
+            sessions: vec![session.clone(), session],
+            ..PersistentState::default()
+        };
+        let bytes = rmp_serde::to_vec(&state).unwrap();
+        let error = PersistentState::decode_snapshot(bytes.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("duplicate persisted client ID"));
     }
 
     #[test]

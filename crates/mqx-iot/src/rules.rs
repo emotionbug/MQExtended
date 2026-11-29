@@ -9,9 +9,11 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use mqx_topic::SubscriptionIndex;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
@@ -54,8 +56,64 @@ pub(super) struct Context<'a> {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "SnapshotStore")]
 pub(super) struct Store {
     rules: BTreeMap<String, Rule>,
+    #[serde(skip)]
+    active: Arc<Active>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotStore {
+    rules: BTreeMap<String, Rule>,
+}
+
+impl From<SnapshotStore> for Store {
+    fn from(SnapshotStore { rules }: SnapshotStore) -> Self {
+        let active = Arc::new(Active::new(&rules));
+        Self { rules, active }
+    }
+}
+
+type RuleSlots = [u64; MAX_RULES.div_ceil(64)];
+
+#[derive(Default)]
+struct Active {
+    names: Vec<String>,
+    filters: SubscriptionIndex<(), RuleSlots>,
+}
+
+impl fmt::Debug for Active {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Active")
+            .field("count", &self.names.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Active {
+    fn new(rules: &BTreeMap<String, Rule>) -> Self {
+        let mut active = Self::default();
+        let mut filters = BTreeMap::<&str, RuleSlots>::new();
+        for (name, rule) in rules {
+            if !rule.config.rule_disabled
+                && let Some(filter) = &rule.query.filter
+            {
+                let slot = active.names.len();
+                filters.entry(filter).or_default()[slot / 64] |= 1 << (slot % 64);
+                active.names.push(name.clone());
+            }
+        }
+        // Keep one trie entry per distinct filter, so the subscription
+        // index never needs a randomized dense-entry table.
+        for (filter, slots) in filters {
+            active
+                .filters
+                .insert(filter, (), slots)
+                .expect("validated rule filter");
+        }
+        active
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -309,6 +367,7 @@ impl Store {
                     rule.tags = std::mem::take(&mut previous.tags);
                 }
                 self.rules.insert(name.clone(), rule);
+                self.active = Arc::new(Active::new(&self.rules));
                 Response::empty(200)
             }
             "GetTopicRule" => self
@@ -316,14 +375,20 @@ impl Store {
                 .get(name)
                 .map_or_else(not_found, |rule| rule.get(r, name)),
             "DeleteTopicRule" => {
-                self.rules.remove(name);
+                if self.rules.remove(name).is_some() {
+                    self.active = Arc::new(Active::new(&self.rules));
+                }
                 Response::empty(200)
             }
             "EnableTopicRule" | "DisableTopicRule" => {
                 let Some(rule) = self.rules.get_mut(name) else {
                     return not_found();
                 };
-                rule.config.rule_disabled = r.action == "DisableTopicRule";
+                let disabled = r.action == "DisableTopicRule";
+                if rule.config.rule_disabled != disabled {
+                    rule.config.rule_disabled = disabled;
+                    self.active = Arc::new(Active::new(&self.rules));
+                }
                 Response::empty(200)
             }
             _ => invalid("unknown topic rule operation"),
@@ -415,17 +480,52 @@ impl Store {
                 .filter(|rule| rule.matches(topic, true))
                 .is_none_or(|rule| run_rule(name, rule, topic, &payload, context, &mut output))
         } else {
-            topic == "$aws/rules"
-                || self.rules.iter().all(|(name, rule)| {
-                    !rule.matches(topic, false)
-                        || run_rule(name, rule, topic, &payload, context, &mut output)
-                })
+            self.evaluate_indexed(topic, &payload, context, &mut output)
         };
         if !admitted {
             output.events.truncate(start.0);
             output.work.truncate(start.1);
         }
         admitted
+    }
+
+    fn evaluate_indexed(
+        &self,
+        topic: &str,
+        payload: &Payload<'_>,
+        context: Context<'_>,
+        output: &mut Output<'_>,
+    ) -> bool {
+        if topic == "$aws/rules" || self.active.names.is_empty() {
+            return true;
+        }
+        // The subscription trie produces Mosquitto routing order. Rules ran
+        // in name order before indexing, so mark ordinal slots and replay
+        // just the matches in that order without sorting or allocating.
+        let mut matched = RuleSlots::default();
+        if self
+            .active
+            .filters
+            .for_each_match(topic, |_, slots| {
+                for (word, candidates) in matched.iter_mut().zip(slots) {
+                    *word |= *candidates;
+                }
+            })
+            .is_err()
+        {
+            return true;
+        }
+        for (word, mut slots) in matched.into_iter().enumerate() {
+            while slots != 0 {
+                let slot = word * 64 + slots.trailing_zeros() as usize;
+                slots &= slots - 1;
+                let name = &self.active.names[slot];
+                if !run_rule(name, &self.rules[name], topic, payload, context, output) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -438,9 +538,18 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
-    fn emit(&mut self, name: &str, target: Target, payload: Cow<'_, [u8]>) -> bool {
+    fn emit(
+        &mut self,
+        name: &str,
+        target: Target,
+        payload: Cow<'_, [u8]>,
+        budget: &Payload<'_>,
+    ) -> bool {
         let bytes = payload.len() + name.len() + target.size();
         if self.remaining == 0 || bytes > self.bytes {
+            return false;
+        }
+        if matches!(&payload, Cow::Borrowed(_)) && budget.charge(payload.len()).is_none() {
             return false;
         }
         self.remaining -= 1;
@@ -508,7 +617,7 @@ fn run_rule(
                 return false;
             };
             if let Some(previous) = pending.replace(target)
-                && !output.emit(name, previous, Cow::Borrowed(projected))
+                && !output.emit(name, previous, Cow::Borrowed(projected), payload)
             {
                 return false;
             }
@@ -520,7 +629,7 @@ fn run_rule(
         let Ok(Some(projected)) = projected else {
             return false;
         };
-        if !output.emit(name, target, projected) {
+        if !output.emit(name, target, projected, payload) {
             return false;
         }
     }
@@ -538,20 +647,35 @@ fn run_rule(
     if let Some(target) = error_target {
         // Only republish target resolution can trigger this path. Failure of the
         // error action does not recurse; downstream delivery is not synchronous.
+        let encoded_len = payload.raw().len().div_ceil(3) * 4;
+        if encoded_len > MAX_PAYLOAD || payload.charge(encoded_len).is_none() {
+            return false;
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ErrorEnvelope<'a> {
+            base64_original_payload: String,
+            client_id: &'a str,
+            failures: &'a [Value],
+            rule_name: &'a str,
+            topic: &'a str,
+        }
         let failure = json!({
             "failedAction": "RepublishAction",
             "failedResource": "",
             "errorMessage": "republish topic substitution is undefined or invalid",
         });
-        let envelope = json!({
-            "ruleName": name,
-            "topic": topic,
-            "clientId": context.client_id,
-            "base64OriginalPayload": STANDARD.encode(payload.raw()),
-            "failures": vec![failure; failures],
-        });
-        return sql::encode(&envelope, MAX_PAYLOAD)
-            .is_some_and(|body| output.emit(name, target, Cow::Owned(body)));
+        let failures = vec![failure; failures];
+        let envelope = ErrorEnvelope {
+            base64_original_payload: STANDARD.encode(payload.raw()),
+            client_id: context.client_id,
+            failures: &failures,
+            rule_name: name,
+            topic,
+        };
+        return payload
+            .serialize(&envelope)
+            .is_some_and(|body| output.emit(name, target, Cow::Owned(body), payload));
     }
     true
 }

@@ -305,13 +305,28 @@ fn csr_has_no_private_key_and_expiry_removes_pending_certificates() {
     ));
     assert!(response.get("privateKey").is_none());
     let id = response["certificateId"].as_str().unwrap();
-    assert_eq!(store.fleet_next_expiry(), Some(NOW + CLAIM_TTL));
-    assert!(store.fleet_expire(NOW + CLAIM_TTL));
-    assert_eq!(store.fleet_next_expiry(), Some(NOW + OWNERSHIP_TTL));
-    assert!(store.certificates.certificate_arn(id).is_some());
-    assert!(store.fleet_expire(NOW + OWNERSHIP_TTL));
-    assert!(store.certificates.certificate_arn(id).is_none());
-    assert_eq!(store.fleet_next_expiry(), None);
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    let restored: crate::Store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(rmp_serde::to_vec(&restored).unwrap(), snapshot);
+    assert_eq!(
+        store.provisioning.claims_by_template,
+        restored.provisioning.claims_by_template
+    );
+    assert_eq!(
+        store.provisioning.pending_by_certificate,
+        restored.provisioning.pending_by_certificate
+    );
+    for mut store in [store, restored] {
+        assert_eq!(store.fleet_next_expiry(), Some(NOW + CLAIM_TTL));
+        assert!(store.fleet_expire(NOW + CLAIM_TTL));
+        assert_eq!(store.fleet_next_expiry(), Some(NOW + OWNERSHIP_TTL));
+        assert!(store.certificates.certificate_arn(id).is_some());
+        assert!(store.fleet_expire(NOW + OWNERSHIP_TTL));
+        assert!(store.certificates.certificate_arn(id).is_none());
+        assert_eq!(store.fleet_next_expiry(), None);
+        assert!(store.provisioning.claims_by_template.is_empty());
+        assert!(store.provisioning.pending_by_certificate.is_empty());
+    }
 }
 
 #[test]
@@ -329,9 +344,12 @@ fn deleting_a_pending_certificate_releases_its_ownership_token_and_expiry() {
         NOW,
     ));
     let id = issued["certificateId"].as_str().unwrap();
+    let mut store: crate::Store =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&store).unwrap()).unwrap();
     let delete = request("DeleteCertificate", &["certificates", id], Value::Null);
     assert_eq!(store.apply(&delete, &mut Vec::new()), Response::empty(200));
     assert!(store.certificates.certificate_arn(id).is_none());
+    assert!(store.provisioning.pending_by_certificate.is_empty());
     let body = json!({
         "certificateOwnershipToken": issued["certificateOwnershipToken"],
         "parameters": {"Serial": "A"},
@@ -360,13 +378,35 @@ fn template_roles_default_versions_and_restricted_fields() {
         value(admin(&mut store, &service, create(template(), false)))["defaultVersionId"],
         1
     );
+    let mut second = template();
+    second["DeviceConfiguration"]["Revision"] = json!("v2");
     let mut version = request(
         "CreateProvisioningTemplateVersion",
         &["provisioning-templates", "factory", "versions"],
-        json!({"templateBody":template().to_string()}),
+        json!({"templateBody":second.to_string()}),
     );
     version.query.insert("setAsDefault".into(), "true".into());
     assert_eq!(value(admin(&mut store, &service, version))["versionId"], 2);
+    let configuration = |state: &crate::Store| {
+        state.provisioning.templates["factory"]
+            .current()
+            .resolve(
+                &BTreeMap::from([("Serial".into(), "A".into())]),
+                Some(&"a".repeat(64)),
+                &service.roles.roles[ROLE],
+            )
+            .unwrap()
+            .configuration
+    };
+    let expected = BTreeMap::from([
+        ("Serial".into(), "A".into()),
+        ("Revision".into(), "v2".into()),
+    ]);
+    assert_eq!(configuration(&store), expected);
+    let snapshot = rmp_serde::to_vec(&store).unwrap();
+    store = rmp_serde::from_slice(&snapshot).unwrap();
+    assert_eq!(rmp_serde::to_vec(&store).unwrap(), snapshot);
+    assert_eq!(configuration(&store), expected);
     let mut list = request(
         "ListProvisioningTemplateVersions",
         &["provisioning-templates", "factory", "versions"],

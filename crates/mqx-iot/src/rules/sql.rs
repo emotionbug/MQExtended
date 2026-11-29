@@ -52,7 +52,7 @@ impl<'a> Payload<'a> {
         self.budget.get().is_none()
     }
 
-    fn charge(&self, units: usize) -> Option<()> {
+    pub(super) fn charge(&self, units: usize) -> Option<()> {
         let remaining = self.budget.get()?.checked_sub(units);
         self.budget.set(remaining);
         remaining.map(|_| ())
@@ -88,8 +88,8 @@ impl<'a> Payload<'a> {
         }
     }
 
-    fn serialize(&self, value: &impl Serialize) -> Option<Vec<u8>> {
-        encode_inner(value, MAX_PAYLOAD, Some(self))
+    pub(super) fn serialize(&self, value: &impl Serialize) -> Option<Vec<u8>> {
+        encode_inner(value, MAX_PAYLOAD, self)
     }
 
     fn json(&self) -> Option<&Value> {
@@ -705,7 +705,7 @@ pub(super) fn text<'a>(value: &'a Value, limit: usize, input: &Input<'_>) -> Opt
         }
         Value::String(_) => None,
         _ => Some(Cow::Owned(
-            String::from_utf8(encode_inner(value, limit, Some(input.payload))?).ok()?,
+            String::from_utf8(encode_inner(value, limit, input.payload)?).ok()?,
         )),
     }
 }
@@ -732,29 +732,18 @@ fn ensure_size(len: usize, input: &Input<'_>) -> Option<()> {
     input.payload.charge(len)
 }
 
-pub(super) fn encode(value: &impl Serialize, limit: usize) -> Option<Vec<u8>> {
-    encode_inner(value, limit, None)
-}
-
-fn encode_inner(
-    value: &impl Serialize,
-    limit: usize,
-    payload: Option<&Payload<'_>>,
-) -> Option<Vec<u8>> {
+fn encode_inner(value: &impl Serialize, limit: usize, payload: &Payload<'_>) -> Option<Vec<u8>> {
     struct Output<'a, 'raw> {
         buffer: Vec<u8>,
         limit: usize,
-        payload: Option<&'a Payload<'raw>>,
+        payload: &'a Payload<'raw>,
     }
     impl Write for Output<'_, '_> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes.len() > self.limit - self.buffer.len() {
                 return Err(io::Error::other("rule output exceeds size limit"));
             }
-            if self
-                .payload
-                .is_some_and(|payload| payload.charge(bytes.len()).is_none())
-            {
+            if self.payload.charge(bytes.len()).is_none() {
                 return Err(io::Error::other("rule evaluation exceeds processing limit"));
             }
             self.buffer.extend_from_slice(bytes);

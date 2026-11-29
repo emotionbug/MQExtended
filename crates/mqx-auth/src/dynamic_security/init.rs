@@ -1,5 +1,6 @@
 use super::{
-    Acl, AclType, Client, DynamicSecurity, EncodedPassword, Group, Role, Text, insert_membership,
+    Acl, AclType, Client, DynamicSecurity, EncodedPassword, Group, Role, RoleAcls, Text,
+    insert_membership,
 };
 
 impl DynamicSecurity {
@@ -20,6 +21,7 @@ impl DynamicSecurity {
                 description: Some("If unauthenticated access is allowed, this group can be used to define roles for clients that connect without a password.".into()),
             },
             roles: Vec::new(),
+            ..Group::default()
         });
         let full = [
             AclType::Send,
@@ -80,15 +82,18 @@ impl DynamicSecurity {
                         description: Some(description.into()),
                     },
                     allow_wildcards: true,
-                    acls: types
-                        .iter()
-                        .map(|&kind| Acl {
-                            kind,
-                            topic: topic.into(),
-                            priority: 0,
-                            allow: true,
-                        })
-                        .collect(),
+                    acls: RoleAcls::new(
+                        types
+                            .iter()
+                            .map(|&kind| Acl {
+                                kind,
+                                topic: topic.into(),
+                                priority: 0,
+                                allow: true,
+                            })
+                            .collect(),
+                    ),
+                    ..Role::default()
                 },
             );
         }
@@ -117,7 +122,7 @@ impl DynamicSecurity {
             )?;
             Some(format!("admin {admin}\ndemoclient {demo}\n"))
         };
-        Ok((state, credentials))
+        Ok((state.indexed(), credentials))
     }
 
     fn add_initial_client(

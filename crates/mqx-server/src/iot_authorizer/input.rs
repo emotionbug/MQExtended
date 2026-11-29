@@ -5,13 +5,13 @@ use mqx_iot::authorizers::{
 };
 use percent_encoding::percent_decode_str;
 
-pub(super) struct Query {
+struct Query {
     raw: String,
     fields: BTreeMap<String, (String, std::ops::Range<usize>)>,
 }
 
 impl Query {
-    pub(super) fn parse(raw: &str) -> Option<Self> {
+    fn parse(raw: &str) -> Option<Self> {
         let mut fields = BTreeMap::new();
         if raw.len() > 65_535 {
             return None;
@@ -43,7 +43,7 @@ impl Query {
         })
     }
 
-    pub(super) fn keys(&self) -> impl Iterator<Item = &str> {
+    fn keys(&self) -> impl Iterator<Item = &str> {
         self.fields.keys().map(String::as_str)
     }
 
@@ -82,7 +82,7 @@ fn decode(value: &str) -> Option<Cow<'_, str>> {
     percent_decode_str(value).decode_utf8().ok()
 }
 
-pub(super) fn aws_field(name: &str) -> bool {
+fn aws_field(name: &str) -> bool {
     [
         "authorization",
         "x-amz-algorithm",
@@ -106,7 +106,7 @@ enum Header {
     Unique(String),
 }
 
-pub(super) struct Input {
+pub(crate) struct Input {
     headers: BTreeMap<String, Header>,
     query: Option<Query>,
 }

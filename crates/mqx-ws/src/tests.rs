@@ -229,6 +229,23 @@ async fn packet_buffer_reserves_one_byte_and_headers_are_counted() {
 }
 
 #[tokio::test]
+async fn full_websocket_upgrade_buffer_yields_while_discarding() {
+    let options = WsOptions {
+        packet_buffer_size: 8,
+        ..options()
+    };
+    // Cursor's reads are immediately ready and do not consume Tokio I/O budget.
+    let stream = io::Cursor::new(vec![b'G'; 256]);
+    let mut upgrade = std::pin::pin!(accept(stream, &options));
+    poll_fn(|cx| {
+        assert!(upgrade.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(matches!(upgrade.await, Err(WsError::HeaderLimit)));
+}
+
+#[tokio::test]
 async fn upgrade_discards_overread_if_latest_read_is_smaller_than_header() {
     // src/http_serv.c: http__read compares the total header size with only the
     // last read, then resets the input buffer without replaying trailing data.

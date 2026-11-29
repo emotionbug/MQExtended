@@ -633,6 +633,17 @@ fn sts_rejects_caller_shaped_origins_before_loading_explicit_environment() {
 }
 
 #[test]
+fn sts_rejects_a_nul_in_the_ca_path() {
+    let mut cfg = sts_config("https://127.0.0.1:9443".into());
+    cfg["ca_file"] = json!("sts\0ca.pem");
+    let cfg = serde_json::from_value(cfg).unwrap();
+    assert!(matches!(
+        sts::Client::load_with(cfg, Path::new("."), fixture_env),
+        Err("Unable to load configured STS TLS CA file")
+    ));
+}
+
+#[test]
 fn credentials_host_accepts_the_default_https_port_spelling() {
     let implicit = "credentials.example.test";
     let explicit = "credentials.example.test:443";

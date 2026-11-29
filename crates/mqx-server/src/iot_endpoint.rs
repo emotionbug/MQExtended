@@ -32,10 +32,12 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
     task::{JoinSet, spawn_blocking},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
 
 use crate::{
     ListenerConfig, ListenerProtocol, ServerError, TlsConfig,
@@ -50,6 +52,7 @@ use crate::{
 const CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_BODY: usize = 128 * 1024;
 const MAX_CONNECTIONS: usize = 128;
+const MAX_CERTIFICATE_WORK: usize = 4;
 const TLS_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -155,6 +158,7 @@ struct Namespace {
     address: Authority,
     credentials: BTreeMap<String, Principal>,
     ca: Option<Arc<certificates::CertificateAuthority>>,
+    certificate_work: Arc<Semaphore>,
     fleet_provisioning: Option<Arc<mqx_iot::provisioning::Service>>,
     providers: Option<Providers>,
     credentials_provider_address: Option<Authority>,
@@ -175,7 +179,7 @@ struct Config {
 
 impl Config {
     fn load(path: &Path, listeners: &[ListenerConfig]) -> Result<Self, ServerError> {
-        let bytes = read_operator_file(path, "Unable to read AWS IoT config")?;
+        let bytes = Zeroizing::new(read_operator_file(path, "Unable to read AWS IoT config")?);
         let invalid = |line, message: &str| ServerError::Config {
             path: path.into(),
             line,
@@ -184,6 +188,7 @@ impl Config {
         // Serde's error text can contain tokens from the credential file.
         let mut file: FileConfig = serde_json::from_slice(&bytes)
             .map_err(|e| invalid(e.line().max(1), "Invalid AWS IoT config JSON or field type"))?;
+        drop(bytes);
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
         let ca = file.ca.take();
         let provisioning = file.fleet_provisioning.take();
@@ -197,10 +202,10 @@ impl Config {
                 &directory.join(ca.certfile),
                 "Unable to read AWS IoT CA certificate",
             )?;
-            let key = read_operator_file(
+            let key = Zeroizing::new(read_operator_file(
                 &directory.join(ca.keyfile),
                 "Unable to read AWS IoT CA private key",
-            )?;
+            )?);
             config.namespace.ca = Some(Arc::new(
                 certificates::CertificateAuthority::from_pem(&cert, &key)
                     .map_err(|message| invalid(1, message))?,
@@ -283,12 +288,16 @@ impl Config {
                 namespace.domain_bindings.push(binding);
             }
         }
-        iot_domains::validate_catalog(&namespace.domain_bindings, namespace.address.as_str())
-            .map_err(|message| invalid(1, message))?;
-        if let Some(address) = &namespace.credentials_provider_address {
-            iot_domains::validate_catalog(&namespace.domain_bindings, address.as_str())
-                .map_err(|message| invalid(1, message))?;
-        }
+        iot_domains::validate_catalog(
+            &mut namespace.domain_bindings,
+            std::iter::once(namespace.address.as_str()).chain(
+                namespace
+                    .credentials_provider_address
+                    .as_ref()
+                    .map(Authority::as_str),
+            ),
+        )
+        .map_err(|message| invalid(1, message))?;
         Ok(config)
     }
 
@@ -465,6 +474,7 @@ impl Config {
                 address,
                 credentials,
                 ca: None,
+                certificate_work: Arc::new(Semaphore::new(MAX_CERTIFICATE_WORK)),
                 fleet_provisioning: None,
                 providers: None,
                 credentials_provider_address: None,
@@ -714,6 +724,13 @@ impl IotEndpoint {
         &self.namespace.domain_bindings
     }
 
+    pub(crate) fn has_domain_binding(&self, binding: &domains::Binding) -> bool {
+        let catalog = self.domain_catalog();
+        catalog
+            .binary_search_by(|entry| entry.domain_name.cmp(&binding.domain_name))
+            .is_ok_and(|index| &catalog[index] == binding)
+    }
+
     pub fn destinations(&self) -> Arc<Destinations> {
         self.namespace.destinations.clone()
     }
@@ -898,12 +915,10 @@ impl Namespace {
             let (Some(client), Some(connection)) = (&self.authorizer, custom_http) else {
                 return Err(denied());
             };
-            if parts.method != Method::POST
-                || !client.allows_http()
-                || iot_authorizer::has_aws_auth(uri, headers)
-            {
+            if parts.method != Method::POST || !client.allows_http() {
                 return Err(denied());
             }
+            let input = iot_authorizer::http_input(uri, headers)?;
             let path = decode_path(uri).ok_or_else(|| invalid("Invalid publish path"))?;
             if mqx_iot::route_for_service("POST", &path, "iotdata") != Some("Publish") {
                 return Err(denied());
@@ -924,7 +939,7 @@ impl Namespace {
             )?;
             return Ok(http_response(
                 client
-                    .publish_http(broker, request, uri, headers, connection)
+                    .publish_http(broker, request, input, connection)
                     .await,
             ));
         }
@@ -1193,8 +1208,17 @@ impl Namespace {
                 | "RegisterCACertificate"
                 | "GetRegistrationCode"
         ) {
+            let permit = self
+                .certificate_work
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| {
+                    IotResponse::error(429, "ThrottlingException", "Certificate processing is busy")
+                })?;
             let ca = self.ca.clone();
             spawn_blocking(move || {
+                // A timed-out HTTP connection cannot cancel a running blocking job.
+                let _permit = permit;
                 let key_pair = certificates::prepare(&mut request, ca.as_deref())?;
                 Ok::<_, IotResponse>((request, key_pair))
             })

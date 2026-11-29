@@ -419,7 +419,9 @@ impl Mysql {
     ) -> Result<usize, QueryError> {
         // be-mysql.c: mysql_ping reconnects before the query. A failed ping
         // with no successful reconnect is an ERROR, including for getuser.
-        let mut guard = self.connection.lock().await;
+        let mut guard = tokio::time::timeout(BACKEND_TIMEOUT, self.connection.lock())
+            .await
+            .map_err(|_| QueryError::Connection)?;
         let mut connection = guard.take().map(QueryConnection::new);
         let alive = match &mut connection {
             Some(conn) => {

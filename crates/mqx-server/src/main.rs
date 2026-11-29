@@ -5,6 +5,7 @@ mod process;
 mod storage_key;
 
 use std::{
+    collections::{BTreeSet, HashMap},
     ffi::OsString,
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -492,6 +493,54 @@ fn warn_on_committed_limits(broker: &Broker, file: &ReloadableLimits) {
     }
 }
 
+type ListenerEndpoint<'a> = (
+    u16,
+    Option<&'a str>,
+    Option<&'a Path>,
+    u8,
+    u8,
+    Option<&'a str>,
+);
+
+fn listener_endpoint(listener: &ListenerConfig) -> ListenerEndpoint<'_> {
+    (
+        listener.port,
+        listener.host.as_deref(),
+        listener.unix_socket_path.as_deref(),
+        listener.protocol as u8,
+        listener.socket_domain as u8,
+        listener.bind_interface.as_deref(),
+    )
+}
+
+fn listener_reload_swaps(bound: &[ListenerConfig], fresh: &[ListenerConfig]) -> Vec<usize> {
+    let mut endpoints = HashMap::<_, BTreeSet<_>>::new();
+    let mut slots: Vec<_> = fresh.iter().map(listener_endpoint).collect();
+    for (index, endpoint) in slots.iter().copied().enumerate() {
+        endpoints.entry(endpoint).or_default().insert(index);
+    }
+    let mut swaps = Vec::with_capacity(bound.len());
+    for (index, listener) in bound.iter().enumerate() {
+        let Some(other) = endpoints
+            .get_mut(&listener_endpoint(listener))
+            .and_then(BTreeSet::pop_first)
+        else {
+            break;
+        };
+        if index != other {
+            // Remove the position about to be filled and move its previous
+            // occupant to the vacated slot. The lowest available position
+            // still wins when several declarations name the same endpoint.
+            let displaced = endpoints.get_mut(&slots[index]).expect("indexed endpoint");
+            displaced.remove(&index);
+            displaced.insert(other);
+            slots.swap(index, other);
+        }
+        swaps.push(other);
+    }
+    swaps
+}
+
 fn reload_config(
     path: &Path,
     cli: &Cli,
@@ -545,19 +594,10 @@ fn reload_config(
     }
     // conf.c: config__read_file_core matches a reloaded listener by endpoint,
     // not file order. Keep listener indices (including replicated ACL ids) stable.
+    let swaps = listener_reload_swaps(&bound.listeners, &fresh.listeners);
     for (i, old) in bound.listeners.iter().enumerate() {
-        let offset = fresh.listeners[i..]
-            .iter()
-            .position(|l| {
-                l.port == old.port
-                    && l.host == old.host
-                    && l.unix_socket_path == old.unix_socket_path
-                    && l.protocol == old.protocol
-                    && l.socket_domain == old.socket_domain
-                    && l.bind_interface == old.bind_interface
-            })
-            .ok_or_else(changed_layout)?;
-        fresh.listeners.swap(i, i + offset);
+        let other = swaps.get(i).copied().ok_or_else(changed_layout)?;
+        fresh.listeners.swap(i, other);
         if old.tls.aws_iot_certificate != fresh.listeners[i].tls.aws_iot_certificate {
             return Err(ServerError::Arguments(
                 "Changing a listener's AWS IoT certificate authorization requires a restart."
@@ -1188,5 +1228,46 @@ fn listener_policy(
         mount_point: listener.mount_point.clone(),
         sparkplug_aware: listener.sparkplug_aware,
         security,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_listener_reload_preserves_forward_matching_and_duplicate_order() {
+        let build = |ports: &[u16]| {
+            ports
+                .iter()
+                .enumerate()
+                .map(|(index, &port)| ListenerConfig {
+                    port,
+                    max_connections: index + 1,
+                    ..ListenerConfig::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (bound, fresh) in [
+            ([1, 2, 2, 3], [2, 2, 3, 1]),
+            ([2, 1, 3, 2], [1, 2, 2, 3]),
+            ([2, 1, 3, 4], [1, 2, 2, 3]),
+        ] {
+            let bound = build(&bound);
+            let fresh = build(&fresh);
+            let mut iterated = fresh.clone();
+            let mut reference = Vec::new();
+            for (i, listener) in bound.iter().enumerate() {
+                let Some(offset) = iterated[i..]
+                    .iter()
+                    .position(|next| listener_endpoint(next) == listener_endpoint(listener))
+                else {
+                    break;
+                };
+                iterated.swap(i, i + offset);
+                reference.push(i + offset);
+            }
+            assert_eq!(listener_reload_swaps(&bound, &fresh), reference);
+        }
     }
 }

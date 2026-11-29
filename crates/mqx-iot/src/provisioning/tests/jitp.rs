@@ -342,9 +342,6 @@ fn reenrolling_the_same_certificate_creates_a_new_thing_identity() {
 
     let attempt = Attempt::new(&ca_id, &der, Some(&service));
     let persisted = rmp_serde::to_vec(&attempt).unwrap();
-    let legacy = rmp_serde::to_vec(&(&ca_id, &der, Some(service.roles()))).unwrap();
-    let legacy: Attempt = rmp_serde::from_slice(&legacy).unwrap();
-    assert!(legacy.nonce.is_none());
     let mut replica: crate::Store = rmp_serde::from_slice(&snapshot(&store)).unwrap();
     assert!(store.apply_jitr(attempt, None, NOW, (REGION, ACCOUNT), &mut events));
     assert!(replica.apply_jitr(
@@ -424,7 +421,10 @@ fn inline_jitp_accepts_exact_existing_resource_names_with_punctuation() {
         value(store.apply(&described, &mut events))["thingTypeName"],
         thing_type
     );
-    assert_eq!(store.registry.thing_groups(thing), [group]);
+    assert_eq!(
+        store.registry.thing_groups(thing).collect::<Vec<_>>(),
+        [group]
+    );
     let id = certificate_id(&der);
     let target = arn(REGION, ACCOUNT, "cert", &id);
     let attached = request(

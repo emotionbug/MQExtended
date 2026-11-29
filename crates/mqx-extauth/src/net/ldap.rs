@@ -67,7 +67,9 @@ impl Service {
         filter: &str,
         attrs: &[S],
     ) -> Result<SearchResult> {
-        let mut saved = self.connection.lock().await;
+        // Each network step has a deadline; queueing behind stalled searches
+        // must have one too, or waiting for the service socket can dominate it.
+        let mut saved = timeout(BUDGET, self.connection.lock()).await?;
         let mut conn = match saved.take().filter(|conn| !conn.driver.is_finished()) {
             Some(mut conn) => {
                 match timeout(BUDGET, conn.ldap.search(base, scope, filter, attrs)).await? {
@@ -102,7 +104,8 @@ impl Service {
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
-        if let Some(mut conn) = self.connection.lock().await.take() {
+        let connection = timeout(BUDGET, self.connection.lock()).await?.take();
+        if let Some(mut conn) = connection {
             conn.unbind().await?;
         }
         Ok(())
@@ -174,5 +177,19 @@ mod tests {
         // No later caller can inherit a socket with an abandoned search.
         let mut remainder = Vec::new();
         peer.read_to_end(&mut remainder).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ldap_search_waiting_for_the_service_socket_can_time_out() {
+        let service = Service {
+            url: Url::parse("ldap://localhost").unwrap(),
+            dn: String::new(),
+            password: String::new(),
+            connection: Mutex::new(None),
+        };
+        let _active_search = service.connection.lock().await;
+        let search = service.search("dc=example", Scope::Subtree, "(uid=client)", &["dn"]);
+        let result = timeout(BUDGET + Duration::from_secs(1), search).await;
+        assert!(matches!(result, Ok(Err(LdapError::Timeout { .. }))));
     }
 }
