@@ -23,10 +23,15 @@ use mqx_ws::WsOptions;
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 use socket2::SockRef;
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
+#[cfg(not(unix))]
+use tokio::net::TcpListener;
 #[cfg(unix)]
-use tokio::net::UnixListener;
 use tokio::{
-    net::{TcpListener, lookup_host},
+    io::{Interest, unix::AsyncFd},
+    net::{TcpStream, UnixStream},
+};
+use tokio::{
+    net::lookup_host,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
@@ -174,12 +179,17 @@ struct BoundListener {
     certificate: Option<CertificateFingerprint>,
 }
 
+#[cfg(unix)]
+type TcpListeningSocket = AsyncFd<Socket>;
+#[cfg(not(unix))]
+type TcpListeningSocket = TcpListener;
+
 enum ListeningSocket {
-    Tcp(TcpListener),
+    Tcp(TcpListeningSocket),
     #[cfg(unix)]
     Unix {
         _path: UnixSocketPath,
-        socket: UnixListener,
+        socket: AsyncFd<Socket>,
     },
 }
 
@@ -196,24 +206,98 @@ impl ListeningSocket {
         if let Some(retry) = retry {
             tokio::time::sleep_until(retry).await;
         }
-        // Reserve capacity before the kernel allocates a client descriptor.
-        // On cancellation, an unused reservation is returned immediately.
-        let permit = match budget {
-            Some(budget) => Some(budget.clone().acquire_owned().await.expect("live budget")),
-            None => None,
-        };
         match self {
+            #[cfg(unix)]
             Self::Tcp(socket) => {
+                let (stream, address, permit) = accept_ready(socket, budget).await?;
+                let address = address.as_socket().ok_or(io::ErrorKind::InvalidData)?;
+                Ok((
+                    SocketStream::Tcp(TcpStream::from_std(stream.into())?),
+                    Some(address),
+                    permit,
+                ))
+            }
+            #[cfg(not(unix))]
+            Self::Tcp(socket) => {
+                let _ = budget; // Unix applies the file-descriptor budget.
                 let (stream, address) = socket.accept().await?;
-                Ok((SocketStream::Tcp(stream), Some(address), permit))
+                Ok((SocketStream::Tcp(stream), Some(address), None))
             }
             #[cfg(unix)]
             Self::Unix { socket, .. } => {
-                let (stream, _) = socket.accept().await?;
-                Ok((SocketStream::Unix(stream), None, permit))
+                let (stream, _, permit) = accept_ready(socket, budget).await?;
+                Ok((
+                    SocketStream::Unix(UnixStream::from_std(stream.into())?),
+                    None,
+                    permit,
+                ))
             }
         }
     }
+}
+
+#[cfg(unix)]
+async fn accept_ready(
+    socket: &AsyncFd<Socket>,
+    budget: Option<&Arc<Semaphore>>,
+) -> io::Result<(Socket, socket2::SockAddr, Option<OwnedSemaphorePermit>)> {
+    loop {
+        // An idle socket must not reserve capacity at the expense of a
+        // listener with pending clients. Wait for readiness, then reserve
+        // before the kernel allocates a client descriptor.
+        let mut ready = socket.readable().await?;
+        let permit = match budget {
+            Some(budget) => Some(budget.clone().acquire_owned().await.expect("live budget")),
+            None => {
+                // AsyncFd::readable itself does not consume Tokio's budget.
+                tokio::task::coop::consume_budget().await;
+                None
+            }
+        };
+        let Ok(accepted) = ready.try_io(|socket| {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                socket
+                    .get_ref()
+                    .accept4(nix::libc::SOCK_NONBLOCK | nix::libc::SOCK_CLOEXEC)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                let (stream, address) = socket.get_ref().accept()?;
+                stream.set_nonblocking(true)?;
+                Ok((stream, address))
+            }
+        }) else {
+            continue; // Stale readiness: release the reservation before waiting.
+        };
+        let (stream, address) = accepted?;
+        return Ok((stream, address, permit));
+    }
+}
+
+fn tcp_listener_address(socket: &TcpListeningSocket) -> io::Result<SocketAddr> {
+    #[cfg(unix)]
+    {
+        socket
+            .get_ref()
+            .local_addr()?
+            .as_socket()
+            .ok_or(io::ErrorKind::InvalidData.into())
+    }
+    #[cfg(not(unix))]
+    socket.local_addr()
+}
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "Tokio requires an explicit descriptor lifetime guarantee"
+)]
+fn register_accept(socket: Socket) -> io::Result<AsyncFd<Socket>> {
+    // SAFETY: Socket owns a valid open descriptor and moves into the AsyncFd.
+    // We never replace the socket or call get_mut, so as_raw_fd() returns the
+    // same open descriptor until the AsyncFd is dropped.
+    unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) }.map_err(io::Error::from)
 }
 
 struct ListenerOptions {
@@ -719,7 +803,7 @@ impl Server {
             .iter()
             .flat_map(|listener| listener.sockets.iter())
             .filter_map(|socket| match socket {
-                ListeningSocket::Tcp(socket) => Some(socket.local_addr()),
+                ListeningSocket::Tcp(socket) => Some(tcp_listener_address(socket)),
                 #[cfg(unix)]
                 ListeningSocket::Unix { .. } => None,
             })
@@ -741,7 +825,7 @@ impl Server {
             // for each successful IPv4 or IPv6 loopback socket.
             if config.local_only && listener.protocol == ListenerProtocol::Mqtt {
                 for address in bound.sockets.iter().filter_map(|socket| match socket {
-                    ListeningSocket::Tcp(socket) => socket.local_addr().ok(),
+                    ListeningSocket::Tcp(socket) => tcp_listener_address(socket).ok(),
                     #[cfg(unix)]
                     ListeningSocket::Unix { .. } => None,
                 }) {
@@ -1490,7 +1574,7 @@ fn interface_addresses(_: Vec<SocketAddr>, _: &str, _: bool) -> io::Result<Vec<S
     ))
 }
 
-fn bind_socket(address: SocketAddr, dual_stack: bool) -> io::Result<TcpListener> {
+fn bind_socket(address: SocketAddr, dual_stack: bool) -> io::Result<TcpListeningSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::STREAM,
@@ -1510,7 +1594,11 @@ fn bind_socket(address: SocketAddr, dual_stack: bool) -> io::Result<TcpListener>
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
     socket.listen(100)?;
-    TcpListener::from_std(socket.into())
+    #[cfg(unix)]
+    let listener = register_accept(socket);
+    #[cfg(not(unix))]
+    let listener = TcpListener::from_std(socket.into());
+    listener
 }
 
 #[cfg(unix)]
@@ -1574,7 +1662,7 @@ fn bind_unix_socket(path: &Path) -> io::Result<ListeningSocket> {
     };
     socket.listen(10)?;
     socket.set_nonblocking(true)?;
-    let socket = UnixListener::from_std(socket.into())?;
+    let socket = register_accept(socket)?;
     Ok(ListeningSocket::Unix {
         _path: path,
         socket,
@@ -1621,8 +1709,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_accept_backs_off_until_a_successful_socket() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let address = tcp_listener_address(&listener).unwrap();
         let listener = ListeningSocket::Tcp(listener);
         let _client = TcpStream::connect(address).await.unwrap();
         let mut retry = AcceptBackoff::default();
@@ -1647,10 +1735,11 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(100));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn client_descriptor_budget_waits_before_accept_and_recovers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let address = tcp_listener_address(&listener).unwrap();
         let listener = ListeningSocket::Tcp(listener);
         let budget = Arc::new(Semaphore::new(1));
         let _first = TcpStream::connect(address).await.unwrap();
@@ -1660,6 +1749,26 @@ mod tests {
         assert!(poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx).is_pending())).await);
         drop(first);
         assert_eq!(serving.await.unwrap().1, Some(second.local_addr().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_listener_does_not_reserve_another_listeners_descriptor() {
+        let idle =
+            ListeningSocket::Tcp(bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap());
+        let busy = bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let address = tcp_listener_address(&busy).unwrap();
+        let busy = ListeningSocket::Tcp(busy);
+        let budget = Arc::new(Semaphore::new(1));
+        let mut waiting = pin!(idle.accept(Some(&budget), None));
+        assert!(poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await);
+        assert_eq!(budget.available_permits(), 1);
+        let active = TcpStream::connect(address).await.unwrap();
+        let accepted = busy.accept(Some(&budget), None).await.unwrap();
+        assert_eq!(accepted.1, Some(active.local_addr().unwrap()));
+        assert_eq!(budget.available_permits(), 0);
+        drop(accepted);
+        assert_eq!(budget.available_permits(), 1);
     }
 
     #[cfg(unix)]

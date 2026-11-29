@@ -65,5 +65,11 @@ tokio = { workspace = true, features = ["test-util"] }
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31.3", features = ["signal"] }
 
-[lints]
-workspace = true
+# The workspace forbids `unsafe`. This crate repeats the workspace lints with
+# `deny`, so the listener's one reactor registration can opt out explicitly.
+[lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

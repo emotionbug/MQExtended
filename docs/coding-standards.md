@@ -8,7 +8,7 @@ For testing rules, see [testing](testing.md).
 
 - One public API per crate, re-exported from `lib.rs`. No pass-through modules.
 - `mqx-topic`, `mqx-codec` and `mqx-auth` are sans-IO: no sockets, no async runtime, no global state. Loading a file from a path is the only I/O allowed, and every loader has a pure `parse` beside it.
-- `unsafe` is forbidden workspace-wide.
+- `unsafe` is forbidden workspace-wide. The one exception is in `mqx-server`'s listener, which registers its accept sockets with the Tokio reactor; Tokio has no safe way to wait for accept readiness.
 
 ## Parity code
 
