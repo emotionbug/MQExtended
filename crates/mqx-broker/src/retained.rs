@@ -62,6 +62,7 @@ impl Totals {
 struct Branch {
     #[serde(with = "children")]
     children: Option<Box<ChildMap>>,
+    #[serde(with = "crate::snapshot::optional")]
     message: Option<Arc<Message>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stored_at: Option<Duration>,

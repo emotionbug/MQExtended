@@ -7,6 +7,7 @@ mod inbox;
 mod persistence;
 mod retained;
 mod runtime;
+mod snapshot;
 mod state;
 mod sys;
 

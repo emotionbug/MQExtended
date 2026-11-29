@@ -454,7 +454,6 @@ pub(crate) struct State {
     nodes: BTreeMap<u64, NodeIdentity>,
     last_epoch: Epoch,
     last_message: u64,
-    #[serde(deserialize_with = "State::restore_sessions")]
     sessions: BTreeMap<Arc<str>, Session>,
     #[serde(skip)]
     bridges: BTreeMap<Arc<str>, Arc<str>>,
@@ -1068,46 +1067,14 @@ impl State {
     }
 
     pub(crate) fn snapshot(&self) -> Vec<u8> {
-        rmp_serde::to_vec(self).expect("broker state is serializable")
-    }
-
-    fn restore_sessions<'de, D: serde::Deserializer<'de>>(
-        input: D,
-    ) -> Result<BTreeMap<Arc<str>, Session>, D::Error> {
-        use serde::de::{MapAccess, Visitor};
-
-        struct Sessions;
-        impl<'de> Visitor<'de> for Sessions {
-            type Value = BTreeMap<Arc<str>, Session>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("the session map")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
-                let mut sessions = BTreeMap::new();
-                let mut payloads = crate::inbox::SnapshotPayloads::default();
-                while let Some((id, mut session)) = input.next_entry::<Arc<str>, Session>()? {
-                    // Release this recipient's duplicate bytes before decoding the next.
-                    if let Some(inbox) = &mut session.inbox {
-                        inbox.share_snapshot_payloads(&mut payloads);
-                    }
-                    if sessions.insert(id, session).is_some() {
-                        // A noncanonical map replaced a session. Don't pin its old bytes.
-                        payloads = Default::default();
-                    }
-                }
-                Ok(sessions)
-            }
-        }
-        input.deserialize_map(Sessions)
+        crate::snapshot::encode(self)
     }
 
     pub(crate) fn restore(&mut self, bytes: &[u8]) -> Result<Self, mqx_cluster::ClusterError> {
         fn invalid(error: impl std::fmt::Display) -> mqx_cluster::ClusterError {
             mqx_cluster::ClusterError::Restore(error.to_string())
         }
-        let mut restored: Self = rmp_serde::from_slice(bytes).map_err(invalid)?;
+        let mut restored = crate::snapshot::decode(bytes)?;
         restored.startup_config = self.startup_config.clone();
         restored.external_plugins = self.external_plugins.clone();
         restored.verdicts.rebuild_deadlines();
@@ -3067,22 +3034,19 @@ mod tests {
     }
 
     #[test]
-    fn raft_restore_shares_large_outbound_fanout_without_changing_snapshot_bytes() {
+    fn raft_snapshot_preserves_base_publications_across_fanout() {
         const FANOUT: usize = 16;
         const PAYLOAD: usize = 16 * 1024;
         let config = Arc::new(BrokerConfig::default());
         let mut state = State::new(config.clone());
-        let mut different = vec![42; PAYLOAD];
-        different[PAYLOAD / 4] = 99; // Same cached fingerprint, different message.
+        // Independently published equal messages must not collapse into one.
         let message = Arc::new(Message {
             payload: Bytes::from(vec![42; PAYLOAD]),
             broker_expires: Some(Duration::from_secs(3600)),
             ..retained_test_message("queue", None)
         });
-        let collision = Arc::new(Message {
-            payload: Bytes::from(different),
-            ..(*message).clone()
-        });
+        let other = Arc::new((*message).clone());
+        state.store_retained(&message, Duration::ZERO, Some(Duration::ZERO));
         for n in 0..=FANOUT {
             let id: Arc<str> = format!("subscriber-{n:02}").into();
             assert!(matches!(
@@ -3090,7 +3054,7 @@ mod tests {
                 Reply::Claimed { .. }
             ));
             let inbox = state.sessions.get_mut(&id).unwrap().inbox.as_mut().unwrap();
-            let packet = if n == FANOUT { &collision } else { &message };
+            let packet = if n == FANOUT { &other } else { &message };
             let online = n % 2 == 0;
             let offer = inbox.offer(
                 Delivery {
@@ -3110,7 +3074,7 @@ mod tests {
         state.rebuild_queue_expiry();
 
         let bytes = state.snapshot();
-        assert!(bytes.len() > (FANOUT + 1) * PAYLOAD);
+        assert!(bytes.len() < 3 * PAYLOAD, "fanout repeated the publication");
         let mut restored = State::new(config);
         restored.restore(&bytes).unwrap();
         let mut messages = Vec::new();
@@ -3123,14 +3087,22 @@ mod tests {
         }
         assert_eq!(messages.len(), FANOUT + 1);
         for same in &messages[1..FANOUT] {
-            assert_eq!(same.payload.as_ptr(), messages[0].payload.as_ptr());
-            assert!(!Arc::ptr_eq(same, &messages[0]));
+            assert!(Arc::ptr_eq(same, &messages[0]));
         }
-        assert_ne!(
-            messages[FANOUT].payload.as_ptr(),
-            messages[0].payload.as_ptr()
-        );
-        assert_eq!(messages[FANOUT], collision);
+        assert!(Arc::ptr_eq(
+            restored.retained.get("queue").unwrap(),
+            &messages[0]
+        ));
+        assert_eq!(messages[FANOUT], other);
+        assert!(!Arc::ptr_eq(&messages[FANOUT], &messages[0]));
+        assert_eq!(restored.snapshot(), bytes);
+
+        // This image contains references, but its damaged trailer declares
+        // there are no referents. A failed install must leave the live state
+        // and the context for the next snapshot untouched.
+        let mut damaged = bytes.clone();
+        damaged.last_chunk_mut::<8>().unwrap().fill(0);
+        assert!(restored.restore(&damaged).is_err());
         assert_eq!(restored.snapshot(), bytes);
     }
 

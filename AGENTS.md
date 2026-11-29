@@ -31,7 +31,7 @@ MQExtended is a clustered MQTT broker in Rust that replaces Mosquitto without ch
 | [docs/dynamic-security.md](docs/dynamic-security.md) | Built-in dynamic security plugin: enabling it, first start, cluster replication, differences |
 | [docs/auth-plugins.md](docs/auth-plugins.md) | Built-in mosquitto-auth-plug and mosquitto-go-auth: enabling them, combinations, client-visible quirks, caches, cluster behaviour, differences |
 | [docs/monitoring.md](docs/monitoring.md) | `$SYS` topics, Mosquitto HTTP API, cluster status endpoint, Prometheus metrics |
-| [docs/performance.md](docs/performance.md) | Running `mqx-bench`, current latency/throughput numbers, known performance gaps |
+| [docs/performance.md](docs/performance.md) | Running `mqx-bench`, choosing workloads, and qualifying a deployment |
 | [docs/mosquitto-compatibility.md](docs/mosquitto-compatibility.md) | The parity contract: reference version, rule catalogue, deliberate deviations |
 | [docs/glossary.md](docs/glossary.md) | Authoritative terminology |
 | [docs/coding-standards.md](docs/coding-standards.md) | Rust conventions, parity comments, errors, module shape |
