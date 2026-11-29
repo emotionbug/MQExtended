@@ -3,6 +3,9 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+
 use bytes::Bytes;
 use tempfile::TempPath;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -13,20 +16,75 @@ use crate::snapshot::SnapshotMeta;
 use crate::transport::{Connection, MAX_CONTROL_FRAME, decode, encode, invalid_data, read_length};
 
 const MAGIC: &[u8; 7] = b"MQXSNAP";
-const CHUNK: usize = 64 * 1024;
+const TRANSFER_CHUNK: usize = 256 * 1024;
 // Hold the slot through install, not just upload, to bound both staged disk use
 // and the number of application snapshots materialized for StateMachine::restore.
 static STAGING: Semaphore = Semaphore::const_new(2);
 
 #[derive(Clone, Debug)]
 pub(crate) struct SnapshotData {
-    file: Arc<Mutex<File>>,
+    file: Arc<SnapshotFile>,
     stage: Option<Arc<Staged>>,
     size: u64,
     app_start: u64,
     pub(crate) format: u16,
     pub(crate) app_version: u16,
     pub(crate) leases: Bytes,
+}
+
+pub(crate) enum SnapshotBody<'a> {
+    Encoded(&'a [u8]),
+    Previous(&'a SnapshotData),
+}
+
+impl SnapshotBody<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Encoded(body) => body.len() as u64,
+            Self::Previous(old) => old.size - old.app_start,
+        }
+    }
+
+    fn write_to(&self, dst: &mut File) -> io::Result<()> {
+        match self {
+            Self::Encoded(body) => dst.write_all(body),
+            Self::Previous(old) => old.file.at(old.app_start, |src| {
+                let len = self.len();
+                if io::copy(&mut src.take(len), dst)? != len {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    ))]
+    fn clone_extents(&self, dst: &File, app_start: u64) -> io::Result<bool> {
+        use rustix::{fs::ioctl_ficlone, io::Errno};
+
+        let Self::Previous(old) = self else {
+            return Ok(false);
+        };
+        if old.app_start != app_start || self.len() < 64 * 1024 {
+            return Ok(false);
+        }
+        match ioctl_ficlone(dst, &old.file.handle) {
+            Ok(()) if dst.metadata()?.len() == old.size => Ok(true),
+            Ok(()) => Err(invalid_data("source snapshot size changed")),
+            Err(
+                Errno::OPNOTSUPP
+                | Errno::NOTTY
+                | Errno::INVAL
+                | Errno::XDEV
+                | Errno::NOSYS
+                | Errno::PERM,
+            ) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -77,7 +135,7 @@ impl SnapshotData {
         Ok((
             meta,
             Self {
-                file: Arc::new(Mutex::new(reader.into_inner())),
+                file: Arc::new(SnapshotFile::new(reader.into_inner())),
                 stage: None,
                 size,
                 app_start,
@@ -93,34 +151,49 @@ impl SnapshotData {
         name: &str,
         meta: &SnapshotMeta,
         leases: Bytes,
-        app: &[u8],
+        app: SnapshotBody<'_>,
         (format, app_version): (u16, u16),
     ) -> io::Result<Self> {
         let meta = encode(meta)?;
+        let app_len = app.len();
+        let app_version_bytes = app_version.to_be_bytes();
+        let header: [&[u8]; 8] = [
+            MAGIC,
+            &[b'0' + format as u8],
+            if format == 1 { &[] } else { &app_version_bytes },
+            &checked_len(meta.len(), MAX_CONTROL_FRAME as u64)?.to_be_bytes(),
+            &meta,
+            &checked_len(leases.len(), lease_limit(format))?.to_be_bytes(),
+            &leases,
+            &app_len.to_be_bytes(),
+        ];
+        let app_start = header.iter().map(|part| part.len() as u64).sum();
+        let size = app_start + app_len;
         let mut temp = crate::snapshot::private_tempfile(dir)?;
         let file = temp.as_file_mut();
-        file.write_all(MAGIC)?;
-        file.write_all(&[b'0' + format as u8])?;
-        if format != 1 {
-            file.write_all(&app_version.to_be_bytes())?;
+        // If the old body already lies at the new offset, a reflink leaves
+        // just the header blocks to rewrite. Never modify the published inode.
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "sparc", target_arch = "sparc64"))
+        ))]
+        let cloned = app.clone_extents(file, app_start)?;
+        #[cfg(not(all(
+            target_os = "linux",
+            not(any(target_arch = "sparc", target_arch = "sparc64"))
+        )))]
+        let cloned = false;
+        for part in header {
+            file.write_all(part)?;
         }
-        for (body, limit) in [
-            (meta.as_slice(), MAX_CONTROL_FRAME as u64),
-            (&leases, lease_limit(format)),
-        ] {
-            let len = checked_len(body.len(), limit)?;
-            file.write_all(&len.to_be_bytes())?;
-            file.write_all(body)?;
+        if !cloned {
+            app.write_to(file)?;
         }
-        file.write_all(&(app.len() as u64).to_be_bytes())?;
-        let app_start = file.stream_position()?;
-        file.write_all(app)?;
-        let size = app_start + app.len() as u64;
         file.sync_all()?;
         let file = temp.persist(dir.join(name))?;
         File::open(dir)?.sync_all()?;
         Ok(Self {
-            file: Arc::new(Mutex::new(file)),
+            file: Arc::new(SnapshotFile::new(file)),
             stage: None,
             size,
             app_start,
@@ -135,25 +208,37 @@ impl SnapshotData {
         dir: PathBuf,
         max: u64,
     ) -> io::Result<(SnapshotMeta, Self)> {
-        let size = u64::from(read_length(stream, max).await?);
+        let mut remaining = read_length(stream, max).await? as usize;
         let slot = STAGING.try_acquire().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "cluster snapshot staging slots exhausted",
             )
         })?;
-        let (file, path) = spawn_blocking(move || {
-            crate::snapshot::private_tempfile(&dir).map(tempfile::NamedTempFile::into_parts)
+        let mut staged = spawn_blocking(move || {
+            crate::snapshot::private_tempfile(&dir).map(|temp| (temp, slot))
         })
         .await
         .map_err(io::Error::other)??;
-        let mut file = tokio::fs::File::from_std(file);
-        if tokio::io::copy(&mut stream.take(size), &mut file).await? != size {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        let mut buffer = vec![0; remaining.min(TRANSFER_CHUNK)];
+        // Accumulate small socket/TLS reads in the disk buffer itself. Move the
+        // staging permit with the file so cancellation cannot leave an
+        // in-flight write using disk after its slot has been released.
+        while remaining > buffer.len() {
+            stream.read_exact(&mut buffer).await?;
+            (staged, buffer) = spawn_blocking(move || {
+                staged.0.as_file_mut().write_all(&buffer)?;
+                Ok::<_, io::Error>((staged, buffer))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            remaining -= buffer.len();
         }
-        file.flush().await?;
-        let file = file.into_std().await;
+        stream.read_exact(&mut buffer[..remaining]).await?;
         spawn_blocking(move || {
+            let (mut temp, slot) = staged;
+            temp.as_file_mut().write_all(&buffer[..remaining])?;
+            let (file, path) = temp.into_parts();
             let (meta, mut data) = Self::open(file)?;
             data.stage = Some(Arc::new(Staged { path, _slot: slot }));
             Ok((meta, data))
@@ -173,16 +258,14 @@ impl SnapshotData {
                 ))
             })?;
         stream.write_u32(len).await?;
-        let mut buffer = vec![0; CHUNK.min(self.size as usize)];
+        let mut buffer = vec![0; TRANSFER_CHUNK.min(self.size as usize)];
+        let mut reader = self.file.clone();
         let mut offset = 0;
         while offset < self.size {
             let len = buffer.len().min((self.size - offset) as usize);
-            let file = self.file.clone();
-            buffer = spawn_blocking(move || {
-                let mut file = file.lock().unwrap();
-                file.seek(SeekFrom::Start(offset))?;
-                file.read_exact(&mut buffer[..len])?;
-                Ok::<_, io::Error>(buffer)
+            (reader, buffer) = spawn_blocking(move || {
+                reader.read_at(&mut buffer[..len], offset)?;
+                Ok::<_, io::Error>((reader, buffer))
             })
             .await
             .map_err(io::Error::other)??;
@@ -193,27 +276,63 @@ impl SnapshotData {
     }
 
     pub(crate) fn application(&self) -> io::Result<Vec<u8>> {
-        let mut file = self.file.lock().unwrap();
-        file.seek(SeekFrom::Start(self.app_start))?;
+        // Use the validated length, not a growing buffer.
         let len = self.size - self.app_start;
         let mut body = Vec::new();
-        // The file length was validated in open. Avoid growing and copying a
-        // potentially multi-gigabyte buffer while restoring it.
+        // Allocation stays fallible on platforms with a narrow address space.
         body.try_reserve_exact(usize::try_from(len).map_err(io::Error::other)?)
             .map_err(io::Error::other)?;
-        if (&mut *file).take(len).read_to_end(&mut body)? as u64 != len {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
+        self.file.at(self.app_start, |src| {
+            if src.take(len).read_to_end(&mut body)? as u64 != len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(())
+        })?;
         Ok(body)
     }
 
     pub(crate) fn publish(mut self, dir: &Path, name: &str) -> io::Result<Self> {
         if let Some(staged) = self.stage.take() {
-            self.file.lock().unwrap().sync_all()?;
+            self.file.handle.sync_all()?;
             fs::rename(staged.path.as_ref() as &Path, dir.join(name))?;
             File::open(dir)?.sync_all()?;
         }
         Ok(self)
+    }
+}
+
+#[derive(Debug)]
+struct SnapshotFile {
+    handle: File,
+    cursor: Mutex<()>,
+}
+
+impl SnapshotFile {
+    fn new(handle: File) -> Self {
+        Self {
+            handle,
+            cursor: Mutex::new(()),
+        }
+    }
+
+    fn at<T>(&self, offset: u64, read: impl FnOnce(&mut &File) -> io::Result<T>) -> io::Result<T> {
+        let _cursor = self.cursor.lock().unwrap();
+        let mut src = &self.handle;
+        src.seek(SeekFrom::Start(offset))?;
+        read(&mut src)
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            // An existing transfer keeps its inode even if the path is replaced.
+            // pread doesn't contend with another sender or the compaction cursor.
+            self.handle.read_exact_at(buffer, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            self.at(offset, |src| src.read_exact(buffer))
+        }
     }
 }
 
@@ -259,6 +378,87 @@ fn checked_len(len: usize, limit: u64) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transfer_frame(app: &[u8]) -> Vec<u8> {
+        let meta = encode(&SnapshotMeta::default()).unwrap();
+        let mut frame = vec![0; 4];
+        frame.extend_from_slice(b"MQXSNAP2");
+        frame.extend_from_slice(&1u16.to_be_bytes());
+        for section in [meta.as_slice(), &[], app] {
+            frame.extend_from_slice(&(section.len() as u64).to_be_bytes());
+            frame.extend_from_slice(section);
+        }
+        let len = (frame.len() - 4) as u32;
+        frame[..4].copy_from_slice(&len.to_be_bytes());
+        frame
+    }
+
+    #[tokio::test]
+    async fn snapshot_receive_rejects_short_frame_and_preserves_trailing_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let app = vec![0x37; TRANSFER_CHUNK + 19];
+        let frame = transfer_frame(&app);
+        let max = crate::DEFAULT_MAX_SNAPSHOT_SIZE;
+        let mut short = &frame[..frame.len() - 1];
+        let result = SnapshotData::receive(&mut short, root.path().to_path_buf(), max).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+
+        let (mut reader, mut writer) = tokio::io::duplex(4093);
+        let upload = async {
+            writer.write_all(&frame).await.unwrap();
+            writer.write_u8(0x81).await.unwrap();
+        };
+        let download = async {
+            let (meta, data) = SnapshotData::receive(&mut reader, root.path().to_path_buf(), max)
+                .await
+                .unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), 0x81);
+            assert_eq!(meta, SnapshotMeta::default());
+            assert_eq!(data.application().unwrap(), app);
+            assert_eq!(root.path().read_dir().unwrap().count(), 1);
+            drop(data);
+            assert_eq!(root.path().read_dir().unwrap().count(), 0);
+        };
+        tokio::join!(upload, download);
+    }
+
+    #[tokio::test]
+    async fn concurrent_snapshot_sends_read_the_same_frame() {
+        use std::net::Ipv4Addr;
+
+        use tokio::net::{TcpListener, TcpStream};
+
+        let app: Vec<_> = (0..2 * TRANSFER_CHUNK + 19)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let frame = transfer_frame(&app);
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&frame[4..]).unwrap();
+        let (_, data) = SnapshotData::open(file).unwrap();
+
+        let transfer = || async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (writer, reader) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept(),
+            );
+            let mut writer = Connection::Plain(writer.unwrap());
+            let mut reader = reader.unwrap().0;
+            let mut actual = Vec::with_capacity(frame.len());
+            let upload = async {
+                data.send(&mut writer, crate::DEFAULT_MAX_SNAPSHOT_SIZE)
+                    .await
+                    .unwrap();
+                writer.shutdown().await.unwrap();
+            };
+            let download = reader.read_to_end(&mut actual);
+            let (_, read) = tokio::join!(upload, download);
+            read.unwrap();
+            assert_eq!(actual, frame);
+        };
+        tokio::join!(transfer(), transfer());
+    }
 
     #[tokio::test]
     async fn snapshot_limit_is_checked_before_opening_destination() {

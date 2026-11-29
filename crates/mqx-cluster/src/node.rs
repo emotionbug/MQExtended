@@ -3716,7 +3716,7 @@ mod tests {
             "snapshot.mpk",
             &SnapshotMeta::default(),
             Bytes::new(),
-            &[],
+            crate::snapshot_file::SnapshotBody::Encoded(&[]),
             (2, 50),
         )
         .unwrap();

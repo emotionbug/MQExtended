@@ -61,6 +61,8 @@ The recovery comparison used copies of the same pre-change WAL with no snapshot.
 
 For snapshot restore, 64 offline sessions each held the same eight 64 KiB QoS 1 payloads. Both versions opened copies of the same 34,653,044-byte pre-change snapshot and WAL. At the first successful MQTT connection RSS was 112.9 → 83.3 MiB (process high-water mark 140.5 → 110.8 MiB). Two resumed sessions received all eight original payloads in order. This reduces memory for repeated queue payloads, not the serialized snapshot or all restore workloads.
 
+For metadata-only compaction, a single voter held 32 MiB of application state and published five snapshots across lease renewals. Against `2c2209e`, bytes produced by the application encoder fell from 160 MiB to 32 MiB; restarting the node from its data directory restored all 32 MiB unchanged. This measures encoding avoided under the state lock, **not** a fivefold reduction in disk writes. The test filesystem did not support reflinks.
+
 ### Memory per device, subscription and fan-out burst
 
 Added broker RSS on Linux relative to the same process before each workload. One fresh standalone release process per case and revision; two Tokio workers, loopback MQTT 3.1.1, TCP_NODELAY on, persistence and `$SYS` sampling off.

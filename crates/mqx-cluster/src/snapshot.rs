@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, broadcast, watch};
 use crate::lease::{Leases, Stamp};
 use crate::membership::{Desired, MemberRole, MemberStatus, MembershipStatus};
 use crate::node::{Command, Leadership, LogId, Types};
-use crate::snapshot_file::SnapshotData;
+use crate::snapshot_file::{SnapshotBody, SnapshotData};
 use crate::transport::{decode, encode, invalid_data};
 use crate::{NodeEvent, StateMachine, version};
 
@@ -54,6 +54,9 @@ pub(crate) struct Applied<S> {
     retired: BTreeSet<u64>,
     last_applied: Option<LogId>,
     app_bytes_since_snapshot: u64,
+    // Set on every application callback and on restore (which may migrate
+    // same-version data). Clear only after our captured revision is durable.
+    app_dirty_at: Option<u64>,
     pub(crate) membership: StoredMembership,
     sealed: bool,
 }
@@ -95,6 +98,7 @@ impl<S: StateMachine> Store<S> {
             retired: BTreeSet::new(),
             last_applied: None,
             app_bytes_since_snapshot: 0,
+            app_dirty_at: None,
             membership: StoredMembership::default(),
             sealed: false,
         };
@@ -237,7 +241,7 @@ impl<S: StateMachine> Store<S> {
             SNAPSHOT_FILE,
             &meta,
             leases,
-            &app,
+            SnapshotBody::Encoded(&app),
             (2, S::WRITE_VERSION),
         )?;
         Ok(())
@@ -330,6 +334,7 @@ impl<S: StateMachine> Applied<S> {
         self.retired = control.retired;
         self.last_applied = meta.last_log_id;
         self.app_bytes_since_snapshot = 0;
+        self.app_dirty_at = Some(meta.last_log_id.map_or(0, |id| id.index));
         self.membership = meta.last_membership.clone();
         Ok(())
     }
@@ -354,6 +359,7 @@ impl<S: StateMachine> Applied<S> {
                         .filter_map(|(&id, _)| membership.get_node(&id).is_none().then_some(id)),
                 );
                 if self.retired.len() != retired_count {
+                    self.app_dirty_at = Some(log_id.index);
                     self.app.on_members_removed(log_id.index, &self.retired);
                 }
                 for (&id, _) in membership.nodes() {
@@ -365,6 +371,7 @@ impl<S: StateMachine> Applied<S> {
             }
             EntryPayload::Normal(Command::App(body)) => {
                 let command = version::command::<S>(&body).map_err(application_data_error)?;
+                self.app_dirty_at = Some(log_id.index);
                 let response = self
                     .app
                     .apply_with_retired(log_id.index, command, &self.retired);
@@ -381,6 +388,7 @@ impl<S: StateMachine> Applied<S> {
             }
             EntryPayload::Normal(Command::Lease(command)) => {
                 if let Some(event) = self.leases.apply(log_id, command) {
+                    self.app_dirty_at = Some(log_id.index);
                     status.send_if_modified(|status| {
                         if let Some(member) = status.members.get_mut(&event.node_id) {
                             member.liveness = event.status;
@@ -497,7 +505,7 @@ impl<S: StateMachine> RaftSnapshotBuilder<Types> for Store<S> {
         let mut current = self.snapshot.clone().lock_owned().await;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let (meta, leases, app_bytes, app) = {
+            let (meta, leases, app_bytes, dirty_at, encoded) = {
                 let state = store.state.read().unwrap();
                 let meta = SnapshotMeta {
                     last_log_id: state.last_applied,
@@ -521,7 +529,9 @@ impl<S: StateMachine> RaftSnapshotBuilder<Types> for Store<S> {
                         })?
                     }),
                     state.app_bytes_since_snapshot,
-                    state.app.snapshot(),
+                    state.app_dirty_at,
+                    (state.app_dirty_at.is_some() || current.is_none())
+                        .then(|| state.app.snapshot()),
                 )
             };
             // Release the state read lock before writing or syncing the file.
@@ -531,14 +541,22 @@ impl<S: StateMachine> RaftSnapshotBuilder<Types> for Store<S> {
                 SNAPSHOT_FILE,
                 &meta,
                 leases,
-                &app,
+                match &encoded {
+                    Some(data) => SnapshotBody::Encoded(data),
+                    None => SnapshotBody::Previous(&current.as_ref().unwrap().snapshot),
+                },
                 (store.format, S::WRITE_VERSION),
             )?;
             let snapshot = Snapshot { meta, snapshot };
             // Subtract only the bytes captured under the read lock. Applying
             // can proceed during disk writes, but installs and other builds
             // can't move the baseline until we release the publication lock.
-            store.state.write().unwrap().app_bytes_since_snapshot -= app_bytes;
+            let mut state = store.state.write().unwrap();
+            state.app_bytes_since_snapshot -= app_bytes;
+            if state.app_dirty_at == dirty_at {
+                state.app_dirty_at = None;
+            }
+            drop(state);
             *current = Some(snapshot.clone());
             store.record_snapshot_size(snapshot.snapshot.size());
             Ok(snapshot)
@@ -770,6 +788,91 @@ mod tests {
         }
         #[cfg(unix)]
         assert!(symlink.is_symlink());
+    }
+
+    #[tokio::test]
+    async fn control_compaction_preserves_application_hooks_and_previous_images() {
+        use crate::lease::LeaseCommand;
+
+        #[derive(Default)]
+        struct Counts(u8);
+        impl StateMachine for Counts {
+            type Command = u8;
+            type Response = ();
+            fn apply(&mut self, _: u64, delta: u8) {
+                self.0 += delta;
+            }
+            fn on_node_event(&mut self, _: NodeEvent) {
+                self.0 += 1;
+            }
+            fn on_members_removed(&mut self, _: u64, _: &BTreeSet<u64>) {
+                self.0 += 2;
+            }
+            fn snapshot(&self) -> Vec<u8> {
+                vec![self.0]
+            }
+            fn restore(&mut self, bytes: &[u8]) -> Result<(), crate::ClusterError> {
+                self.0 = bytes[0];
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(Counts::default(), dir.path().into(), 2).unwrap();
+        let initial = store.build_snapshot().await.unwrap();
+        let leader = Leadership {
+            term: 1,
+            node_id: 1,
+        };
+        let membership = |ids: &[u64]| {
+            EntryPayload::Membership(MembershipOf::<Types>::from(
+                ids.iter()
+                    .map(|&id| {
+                        (
+                            id,
+                            BasicNode {
+                                addr: format!("127.0.0.1:{id}"),
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            ))
+        };
+        let heartbeat = |millis| {
+            EntryPayload::Normal(Command::Lease(LeaseCommand::Heartbeat {
+                node_id: 1,
+                stamp: Stamp {
+                    leader,
+                    millis,
+                    occurred_at: Duration::from_millis(millis),
+                },
+            }))
+        };
+        let app = EntryPayload::Normal(Command::App(version::encode(&8u8, 1, true).unwrap()));
+        for (index, (payload, expected)) in [
+            (membership(&[1, 2]), 0), // only the snapshot header changes
+            (heartbeat(1), 1),        // node became alive
+            (heartbeat(2), 1),        // no liveness transition
+            (membership(&[1]), 3),    // member removal reached the application
+            (app, 11),
+            (EntryPayload::Blank, 11),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = LogId::new(leader, index as u64);
+            store
+                .replay_for_fork(vec![EntryOf::<Types> {
+                    log_id: id,
+                    payload,
+                }])
+                .unwrap();
+            let snapshot = store.build_snapshot().await.unwrap();
+            assert_eq!(snapshot.meta.last_log_id, Some(id));
+            assert_eq!(snapshot.snapshot.application().unwrap(), [expected]);
+        }
+        assert_eq!(initial.snapshot.application().unwrap(), [0]);
+        let restarted = Store::open(Counts::default(), dir.path().into(), 2).unwrap();
+        assert_eq!(restarted.state.read().unwrap().app.0, 11);
     }
 
     struct PausedEncoder {

@@ -24,6 +24,9 @@ x509-parser = "0.18.1"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true
 
