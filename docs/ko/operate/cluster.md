@@ -1,6 +1,8 @@
 # 클러스터
 
-이 가이드는 액티브-액티브 MQExtended 클러스터를 운영하는 방법을 설명합니다. `cluster` 객체, 피어 네트워크, 부트스트랩과 재시작, 스토리지 증가, 멤버십 변경, 자동 복구, 노드 장애 시 클라이언트의 동작을 다룹니다. Helm 차트로 배포하려면 [Kubernetes에 설치](../install/kubernetes.md)를 따르세요. [업그레이드](upgrades.md)와 [백업과 복원](backup-and-restore.md)은 각각 별도의 절차를 따르세요. 복제의 내부 동작은 [데이터 모델](../internals/data-model.md), 설계 근거는 [아키텍처](../internals/architecture.md)를 참조하세요.
+클러스터는 데이터를 함께 갖는 MQExtended 브로커 여러 대입니다. 클라이언트는 어느 브로커에나 접속할 수 있고, 브로커 한 대가 멈춰도 서비스가 계속됩니다.
+
+이 문서는 클러스터를 구성하고 운영하는 방법을 설명합니다. `cluster` 설정, 브로커 사이의 네트워크, 시작과 재시작, 디스크 사용량, 브로커 추가와 제거, 브로커를 잃었을 때 일어나는 일, 클라이언트가 겪는 변화를 다룹니다. Kubernetes에서는 [Kubernetes에 설치](../install/kubernetes.md)부터 보세요. [업그레이드](upgrades.md)와 [백업과 복원](backup-and-restore.md)은 별도 문서에 있습니다. 브로커끼리 데이터를 복제하는 방식은 [데이터 모델](../internals/data-model.md)과 [아키텍처](../internals/architecture.md)에 있습니다.
 
 ## 설정
 

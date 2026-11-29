@@ -1,17 +1,18 @@
 # Backup and restore
 
-Back up your broker's state, configuration and credentials before an upgrade you may need to undo or before risky maintenance. For a cluster, take a cold backup: stop every node before copying any data.
+Take a backup before an upgrade you may want to undo, and before risky maintenance. A backup is a copy made while the broker is stopped.
 
 ## Standalone broker
 
-Stop the service and copy `/etc/mqextended`, the systemd unit and the state directory, as in the [standalone upgrade procedure](upgrades.md#upgrade-or-roll-back-the-standalone-service). The broker [saves its `.mqx` file atomically](../internals/data-model.md#on-disk-layout). If you use [storage encryption](storage-encryption.md), back up the envelope file with the state and restore it to the same absolute path.
+Stop the service and copy three things: `/etc/mqextended`, the systemd unit and the state directory `/var/lib/mqextended`. To restore, stop the service, put the copies back and start it. The [upgrade steps](upgrades.md#upgrade-or-roll-back-the-standalone-service) show where the backup fits.
+
+If you use [storage encryption](storage-encryption.md), copy the envelope file together with the state and restore it to the same absolute path.
 
 ## Cold backup and restore
 
-Follow these steps to back up and restore a cluster.
+A cluster backup is cold: every node is stopped first. Copies taken from running nodes at different moments do not fit together.
 
-1. Drain client traffic and stop **all** nodes. Confirm each process has exited successfully before taking the first copy. Independent copies of live WALs are not a cluster backup.
-2. Back up every node's entire `cluster.data_dir`, indexed by its node ID. Keep its broker JSON, referenced credential files and matching peer certificate/key in protected storage as well. Preserve ownership and permissions. Record the binary version and membership generation with the backup.
-3. Restore the set to an isolated network, with the original cluster stopped or unreachable. Use the same binary version, IDs and configured peer addresses. Restore each directory only to its original ID; do not bootstrap an empty cluster or run a restored voter concurrently with its original.
-4. With client traffic still drained, start the restored nodes. Check that `/api/v1/mqx/cluster` reports the expected voters and leader, and `/api/v1/mqx/ready` returns `200` on each serving node. Check a known retained payload and reconnect a test persistent client with clean start disabled: verify session-present and the expected queued messages before routing production traffic. Changes made after the backup are not recovered.
-
+1. Drain client traffic and stop **all** nodes. Make sure each process has exited cleanly before you take the first copy.
+2. Copy every node's whole `cluster.data_dir` and label it with the node ID. Keep each node's broker JSON, the credential files it refers to, and its peer certificate and key in protected storage too. Preserve ownership and permissions. Write down the binary version and membership generation with the backup.
+3. Restore the whole set on an isolated network, with the original cluster stopped or unreachable. Use the same binary version, node IDs and peer addresses. Put each directory back on the node with the same ID. Do not bootstrap an empty cluster, and do not run a restored voter while its original is running.
+4. Keep client traffic away and start the restored nodes. Check that `/api/v1/mqx/cluster` shows the expected voters and a leader, and that `/api/v1/mqx/ready` returns `200` on each serving node. Check a retained message you know, and reconnect a test client that has a persistent session with clean start off: session present must be set and the expected queued messages must arrive. Then let production traffic in. Changes made after the backup are not recovered.

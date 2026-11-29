@@ -113,3 +113,14 @@ Set `MOSQUITTO_BUILD_DIR` and `MOSQUITTO_CJSON_INCLUDE` before building go-auth.
 Follow [Linux broker build](../install/linux.md#linux-broker-build) to build the release binary and stage a bundle.
 
 See [testing](testing.md#commands) for checks. Workspace-wide lint settings live in the root `Cargo.toml`; crates opt in with `[lints] workspace = true`.
+
+## Milestones
+
+The project was built in four steps. Each step ended with passing tests (unit tests, parity tables and differential runs against Mosquitto) and a commit.
+
+| Milestone | Scope | Done when |
+| --- | --- | --- |
+| M1 Foundation | `mqx-topic`, `mqx-codec`, `mqx-auth` | Mosquitto's topic unit tests, `mosquitto_passwd` vectors and a real `mosquitto_pub` session all pass against our crates |
+| M2 Single-node broker | Sessions, QoS 0/1/2, retained, will, keepalive, takeover; `mqx-server` with broker configuration, TCP and TLS | Real `mosquitto_pub`/`mosquitto_sub` scenarios give the same results against MQExtended and Mosquitto |
+| M3 Cluster | Raft-replicated broker state, delivery from each node's own apply, cross-node takeover, node leases and wills on node loss, replicated persistent inboxes | The 37 differential scenarios stay byte-identical to Mosquitto with clients spread over three nodes; killing a node keeps subscriptions, retained and queued messages |
+| M4 BifroMQ parity | WebSocket, PROXY protocol and Unix socket listeners, MQTT 5, mutual TLS between nodes, publish fast path, dynamic membership, `$SYS` tree and Mosquitto's HTTP API, metrics and cluster status, bridges, persistence and `mosquitto.db` import, built-in dynamic security, process behaviour (systemd, privileges, signals) | Differential scenarios match Mosquitto for each feature; operators get Mosquitto's monitoring surface plus cluster health; a running Mosquitto deployment moves over with its state |

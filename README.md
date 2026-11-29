@@ -1,38 +1,59 @@
 # MQExtended
 
-A clustered MQTT broker in Rust that replaces Mosquitto without changing clients.
+MQExtended is an MQTT broker that takes the place of Mosquitto. Run several of them together and the service keeps going when one stops.
 
 [한국어](README.ko.md)
 
-- **Mosquitto 2.1.4 compatibility.** Differential tests compare real MQTT 3.1, 3.1.1 and 5 client exchanges against Mosquitto. MQExtended reads Mosquitto password, ACL, dynamic-security and persistence files. The broker itself takes [JSON configuration](docs/operate/configuration.md) only; translate `mosquitto.conf` before migration.
-- **Active-active cluster.** Any client can connect to any node behind one load-balanced address. Sessions, subscriptions, retained messages and persistent queues are replicated with Raft; losing one node of three loses none of them, and the lost node's wills are published once. Nodes can be added, removed and replaced while the cluster serves traffic. [Automatic recovery](docs/operate/cluster.md#automatic-recovery) is enabled by default: after quorum loss a survivor can keep serving, at the cost of losing writes that only reached a discarded branch.
-- **MQTT broker features.** TCP, TLS, WebSocket, Unix socket and PROXY protocol listeners; bridges (one owner per bridge in a cluster); persistence; built-in dynamic security with `mosquitto_ctrl`; built-in [mosquitto-auth-plug and mosquitto-go-auth](docs/security/auth-plugins.md) with their file, database, HTTP, JWT, LDAP and gRPC back-ends; `$SYS` topics and the HTTP API; systemd readiness, privilege drop and signals as the `mosquitto` process.
-- **AWS workload login (opt-in).** `mqext_kms.so` verifies a short-lived CONNECT token against a pinned public key. IAM controls who may sign with the KMS key; the broker's `acl_file` controls MQTT access. No AWS calls per message. See [KMS-signed CONNECT](docs/security/kms-signed-connect.md).
-- **AWS IoT APIs and device sessions (opt-in).** Use [a dedicated endpoint](docs/aws-iot/endpoint.md) for SigV4 REST requests and separate listeners for enrolled MQTT devices. The registry, policies, shadows, Jobs and rules use local broker state; external services require explicit bindings. Ordinary MQTT listeners keep their own authentication.
-- **Operations.** Mutual TLS between nodes, separate cluster status and MQTT readiness endpoints, Prometheus metrics, and a [cold restore procedure](docs/operate/backup-and-restore.md#cold-backup-and-restore). [Qualify persistent QoS latency](docs/operate/performance.md#qualify-the-deployment) on the target storage before production cutover.
+## Why use it
 
-## Quick start
+- **Your clients stay as they are.** MQExtended behaves like Mosquitto 2.1.4, so devices and apps connect without any change. The few [differences](docs/reference/mosquitto-compatibility.md) are written down.
+- **Your Mosquitto files still work.** It reads your password file, ACL file, dynamic-security file and `mosquitto.db`. Only the broker settings move from `mosquitto.conf` to a [JSON file](docs/operate/configuration.md).
+- **One broker can fail.** Put three brokers behind one address. A client can connect to any of them. When one stops, sessions, subscriptions, retained messages and queued messages are still there. See [Cluster](docs/operate/cluster.md).
+- **The usual broker features.** MQTT 3.1, 3.1.1 and 5 over TCP, TLS, WebSocket and Unix sockets, bridges, persistence, `$SYS` topics, and the [auth plugins](docs/security/auth-plugins.md) many Mosquitto sites use.
+- **Made to run in production.** Prometheus metrics, health checks, [upgrades](docs/operate/upgrades.md) one broker at a time, and a Helm chart for Kubernetes.
+- **AWS options, off by default.** Log in with a [token signed by an AWS KMS key](docs/security/kms-signed-connect.md), or serve part of the [AWS IoT API](docs/aws-iot/README.md) to AWS IoT SDKs and devices.
 
-Build a Linux bundle into a fresh directory. This does not install or start a service. The sample listens on `127.0.0.1:1883` only, and any local process can connect without credentials.
+## Try it
+
+You need Rust, a C compiler, `make`, `pkg-config` and the OpenSSL 3 headers. On Debian or Ubuntu, install `build-essential`, `pkg-config` and `libssl-dev`.
 
 ```sh
-work=$(mktemp -d)
-bundle="$work/bundle"
-./scripts/stage-linux.sh "$bundle"
-(cd "$bundle" && sha256sum --check --strict SHA256SUMS)
-"$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
+cargo build --release -p mqx-server
+cat > mqx.json <<'EOF'
+{
+  "listeners": [
+    {"port": 1883, "host": "127.0.0.1", "listener_allow_anonymous": true}
+  ]
+}
+EOF
+target/release/mqextended -c mqx.json
 ```
 
-To run the staged broker on a spare port as your own user or install a standalone systemd service, follow [Install on Linux](docs/install/linux.md). For a cluster on EKS, [install with Helm](docs/install/kubernetes.md). If you already run a broker, [migrate from Mosquitto](docs/install/migrate-from-mosquitto.md) or [upgrade MQExtended](docs/operate/upgrades.md).
+In another terminal, subscribe and publish with the Mosquitto clients:
 
-## Documentation
+```sh
+mosquitto_sub -t hello &
+mosquitto_pub -t hello -m world
+```
 
-The [documentation index](docs/README.md) links to installation and operations guides, configuration, compatibility references and contributor docs.
+This configuration accepts connections from your own machine only and asks for no password. Do not use it for a real service.
 
-## Build and test
+## Next steps
+
+| I want to | Read |
+| --- | --- |
+| Install it on a server | [Install on Linux](docs/install/linux.md) |
+| Run a cluster on Kubernetes | [Install on Kubernetes](docs/install/kubernetes.md) |
+| Replace a running Mosquitto | [Migrating from Mosquitto](docs/install/migrate-from-mosquitto.md) |
+| Look up a setting | [Broker configuration](docs/operate/configuration.md) |
+| Move to a new version | [Upgrades](docs/operate/upgrades.md) |
+| Check performance before going live | [Performance](docs/operate/performance.md) |
+| See everything | [Documentation](docs/README.md) |
+
+## Development
 
 ```sh
 cargo test --workspace
 ```
 
-Differential and failover tests need Mosquitto reference builds and are `#[ignore]`d by default; see [differential tests](docs/contributing/testing.md#differential-tests). CI runs both.
+Tests that compare MQExtended with a real Mosquitto need extra setup and are skipped by default. See [Testing](docs/contributing/testing.md#differential-tests).

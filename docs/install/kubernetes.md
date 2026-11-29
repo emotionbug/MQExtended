@@ -1,25 +1,35 @@
 # Install on Kubernetes
 
-Use the [Helm chart](../../deploy/helm/mqextended) to install and run a new MQExtended cluster on Amazon EKS. The chart starts the cluster without asking for node IDs, peer IPs or peer keys.
+This page installs an MQExtended cluster on Amazon EKS with the [Helm chart](../../deploy/helm/mqextended). The chart sets the brokers up so that they find each other: you do not enter node IDs, peer addresses or peer keys.
 
 ## Topology
 
-Pick the topology **at first install**:
+Decide how many brokers to run **when you first install**. A voter is a broker that takes part in agreeing on changes. The cluster keeps working while more than half of the voters are up.
 
-| Helm values | MQTT-serving Pods | Total voters | If one voter stops |
+| Helm values | Pods serving MQTT | Voters | If one voter stops |
 | --- | ---: | ---: | --- |
 | `replicaCount=1` | 1 | 1 | No service until that Pod restarts with its PVC. |
-| `replicaCount=2` | 2 | 2 | The remaining Pod continues alone after the quorum-loss timeout ([automatic recovery](../operate/cluster.md#automatic-recovery)). With `autoRecover.enabled=false`, there is no quorum for writes and admission closes until the missing voter restarts with its PVC. |
-| `replicaCount=2,additionalVoter.enabled=true` | 2 | 3 | The remaining majority serves MQTT. If one serving Pod fails, **one MQTT Pod plus the additional voter** can still commit writes. |
-| Default (`replicaCount=3`) | 3 | 3 | The two survivors keep serving; any voter can receive MQTT traffic. |
+| `replicaCount=2` | 2 | 2 | The remaining Pod carries on alone after the quorum-loss timeout ([automatic recovery](../operate/cluster.md#automatic-recovery)). With `autoRecover.enabled=false`, writes stop and new clients are refused until the missing voter restarts with its PVC. |
+| `replicaCount=2,additionalVoter.enabled=true` | 2 | 3 | The remaining majority keeps serving. If one MQTT Pod fails, **the other MQTT Pod and the additional voter** can still commit writes. |
+| Default (`replicaCount=3`) | 3 | 3 | The two remaining Pods keep serving. Any voter can take MQTT traffic. |
 
-[Automatic recovery](../operate/cluster.md#automatic-recovery) is on in every topology. Set `autoRecover.enabled=false` to wait for quorum instead of giving up writes that only reached the lost side.
+[Automatic recovery](../operate/cluster.md#automatic-recovery) is on in every topology. Set `autoRecover.enabled=false` if you would rather wait for the lost voters than give up writes that only they received.
 
-The additional voter is a full replica, not a lightweight witness. Give each voter its own schedulable worker and volume. Spread workers and voters across availability zones if you need to survive loss of a zone. An EBS volume can reattach only in its own zone; a singleton cannot fail over across zones.
+The additional voter holds a full copy of the data; it is not a lightweight witness. Give each voter its own worker node and volume. To survive the loss of an availability zone, spread workers and voters over zones. An EBS volume can only be attached in its own zone, so a single-Pod install cannot move to another zone.
 
 ## Install
 
-Use an IPv4 EKS cluster with Helm 3, [cert-manager](https://cert-manager.io/docs/installation/helm/), and an [EBS CSI StorageClass](https://docs.aws.amazon.com/eks/latest/userguide/ebs-csi.html) with `WaitForFirstConsumer`. [EKS Auto Mode](https://docs.aws.amazon.com/eks/latest/userguide/create-storage-class.html) uses provisioner `ebs.csi.eks.amazonaws.com`; clusters with the standard EBS CSI driver use `ebs.csi.aws.com`. Use the actual StorageClass name, not the provisioner name. Allow worker access to the image registry. These steps assume your `kubectl` context points at the target cluster.
+### Before you start
+
+You need:
+
+- an IPv4 EKS cluster and Helm 3;
+- [cert-manager](https://cert-manager.io/docs/installation/helm/);
+- an [EBS CSI StorageClass](https://docs.aws.amazon.com/eks/latest/userguide/ebs-csi.html) with `WaitForFirstConsumer`. [EKS Auto Mode](https://docs.aws.amazon.com/eks/latest/userguide/create-storage-class.html) uses the provisioner `ebs.csi.eks.amazonaws.com`; clusters with the standard EBS CSI driver use `ebs.csi.aws.com`. In the commands below, use the name of the StorageClass, not the name of the provisioner;
+- worker nodes that can pull from your image registry;
+- a `kubectl` context that points at the target cluster.
+
+### Steps
 
 1. Build the image from this checkout and push it to an existing ECR repository. Choose the architecture of the worker nodes (`linux/arm64` for Graviton). Use a new tag for each build.
 
@@ -32,7 +42,7 @@ Use an IPv4 EKS cluster with Helm 3, [cert-manager](https://cert-manager.io/docs
    docker buildx build --platform linux/amd64 -t "$repo:$tag" --push .
    ```
 
-2. Choose the client listeners your devices already use, then create their secrets. The chart renders JSON broker configuration; each enabled client listener uses the same password and ACL files.
+2. Choose the listeners your devices already use and create their secrets. The chart writes the broker's JSON configuration for you. Every client listener you enable uses the same password and ACL files.
 
    | Values | Listener |
    | --- | --- |
@@ -43,7 +53,9 @@ Use an IPv4 EKS cluster with Helm 3, [cert-manager](https://cert-manager.io/docs
    | `auth.allowAnonymous` (default off) | `listener_allow_anonymous` for every client listener |
    | `mqttTLS.existingSecret` | `kubernetes.io/tls` Secret for `mqtts` and `wss` |
 
-   For an existing installation, import its password and ACL files and enable the listeners its clients connect to; for example `--set listeners.mqtt.enabled=true` keeps plain MQTT on 1883 working. Use a server certificate whose DNS SAN covers the name your MQTT clients use. For a first private test, `mosquitto_passwd -c password_file device` prompts for a password **and creates a new file**; an ACL containing `user device` and `topic readwrite devices/device/#` on separate lines restricts that account to its test topic tree.
+   If you are moving an existing installation, bring its password and ACL files and enable the listeners its clients connect to. For example, `--set listeners.mqtt.enabled=true` keeps plain MQTT on 1883 working. Use a server certificate whose DNS SAN covers the name your MQTT clients use.
+
+   For a first private test, `mosquitto_passwd -c password_file device` asks for a password **and creates a new file**. An ACL with `user device` and `topic readwrite devices/device/#` on separate lines limits that account to its own test topics.
 
    ```sh
    kubectl create namespace mqtt
@@ -51,7 +63,7 @@ Use an IPv4 EKS cluster with Helm 3, [cert-manager](https://cert-manager.io/docs
    kubectl -n mqtt create secret tls mqtt-listener --cert=server-chain.pem --key=server.key
    ```
 
-3. Install from the repository root. The default needs **three schedulable workers and three PVCs** so a rolling restart preserves a majority. For a single worker, append `--set replicaCount=1` on first install. For two client-facing brokers and a third voter, use `--set replicaCount=2,additionalVoter.enabled=true`.
+3. Install from the repository root. The default needs **three schedulable workers and three PVCs**, so that a majority stays up during a rolling restart. For a single worker, add `--set replicaCount=1` on first install. For two brokers that serve clients and a third voter, use `--set replicaCount=2,additionalVoter.enabled=true`.
 
    ```sh
    helm upgrade --install mqtt ./deploy/helm/mqextended -n mqtt \
@@ -61,7 +73,11 @@ Use an IPv4 EKS cluster with Helm 3, [cert-manager](https://cert-manager.io/docs
    kubectl -n mqtt get pods,pvc,certificates
    ```
 
-The default MQTT endpoint is the private Service `mqtt.mqtt.svc`, with one port per enabled listener. To expose it through an **internal** NLB managed by EKS Auto Mode, include this values file with `-f` on install. Use `service.k8s.aws/nlb` instead of `eks.amazonaws.com/nlb` for the AWS Load Balancer Controller. Use private subnets tagged for internal load balancers and point your certificate's DNS name at the NLB. The NLB forwards TCP to the broker, which terminates TLS itself; port 7000 and the HTTP API are not exposed.
+### Reach the brokers
+
+By default, clients connect to the private Service `mqtt.mqtt.svc`, which has one port per enabled listener.
+
+To expose it through an **internal** NLB managed by EKS Auto Mode, add this values file with `-f` when you install. For the AWS Load Balancer Controller, use `service.k8s.aws/nlb` instead of `eks.amazonaws.com/nlb`. Use private subnets tagged for internal load balancers, and point the DNS name in your certificate at the NLB. The NLB forwards TCP to the broker, and the broker handles TLS itself. Port 7000 and the HTTP API are not exposed.
 
 ```yaml
 service:
@@ -74,23 +90,30 @@ service:
 
 ## Restart and upgrade
 
-Each voter gets a numbered StatefulSet, a stable peer Service IP, a PVC and its own `mqx-node-<id>` certificate. cert-manager issues peer certificates from a release-specific CA; no Pod receives the CA signing key or another voter's private key. The peer Services publish addresses before readiness so the voters can form a quorum. Only Ready serving Pods enter the MQTT Service.
+### What the chart sets up
 
-The chart probes `/api/v1/mqx/live` on loopback every 10 seconds. The startup probe gives WAL replay up to 30 minutes (180 failures); after startup, the liveness probe restarts the container after 18 consecutive failures (about three minutes). Neither probe requires quorum. MQTT routing still uses `/api/v1/mqx/ready`.
+Each voter gets its own numbered StatefulSet, a peer Service with a fixed IP, a PVC and a certificate named `mqx-node-<id>`. cert-manager issues the peer certificates from a CA that belongs to this Helm release. No Pod receives the CA's signing key or another voter's private key. A peer Service publishes its Pod's address before the Pod is Ready, so the voters can find each other and form a quorum. Only Ready Pods that serve MQTT are added to the MQTT Service.
 
-Keep the namespace, release name, peer Services, CA and PVCs. Restart a Pod, **not** its Service: a numeric peer IP is part of committed membership. `helm uninstall` removes Services; retained PVCs alone do not make a new install a safe restore. Use the [cold restore procedure](../operate/backup-and-restore.md#cold-backup-and-restore) for a lost installation.
+The chart probes `/api/v1/mqx/live` on loopback every 10 seconds. At startup the probe allows up to 30 minutes (180 failures) for the broker to replay its log. After startup, the container is restarted after 18 failures in a row, about three minutes. Neither probe needs a quorum. Whether a Pod receives MQTT traffic is still decided by `/api/v1/mqx/ready`.
 
-Do not use an HPA, `kubectl scale`, or a change to Helm replica counts to resize an existing cluster. The chart rejects topology-changing upgrades. To resize, plan a [membership change](../operate/cluster.md#changing-membership) separately.
+### Upgrade or roll back
 
-StatefulSets use `OnDelete` so their independent controllers cannot restart all voters together. After a chart upgrade changes the Pod template (a new image, setting or resource request), the brokers check the Kubernetes API every 30 seconds. Once the StatefulSet controllers have caught up with the same Helm release revision, one voter running an outdated Pod replaces itself: followers first in ascending ID order, the Raft leader last, so a rollout costs one leader change. It waits for every voter Pod to exist and be Ready without terminating, for every voter to be Alive in its membership view, for a known leader, and for its own serving lease to be valid. Missing information or an API error pauses the rollout. Look for `Kubernetes voter rollout` in the broker logs. Wait for all Pods to reach their StatefulSets' update revisions and become Ready before starting another upgrade.
+To upgrade MQExtended, run `helm upgrade` with the new chart and image. Keep the namespace, the release name and the PVCs. The brokers then replace themselves with the new release one at a time. The cluster keeps serving and keeps its sessions, queues and retained messages. `helm rollback` goes back the same way. [Upgrades](../operate/upgrades.md) explains when going back is no longer possible.
 
-To upgrade MQExtended, run `helm upgrade` with the new chart and image, and keep the namespace, release name and PVCs. The rollout replaces the voters with the new release one at a time; the cluster keeps serving and keeps its sessions, queues and retained messages. `helm rollback` rolls back the same way. [Upgrades](../operate/upgrades.md) explains state versions and when a rollback stops being possible.
+This is how the rollout proceeds. The StatefulSets use `OnDelete`, so Kubernetes never restarts all voters together. After `helm upgrade` changes the Pod template (a new image, setting or resource request), each broker checks the Kubernetes API every 30 seconds. Once all StatefulSets show the same Helm release revision, one voter with an outdated Pod replaces itself: followers first, in ascending ID order, and the Raft leader last, so a rollout costs one leader change. Before it does so, it waits until every voter Pod exists and is Ready without terminating, every voter is Alive in its membership view, a leader is known, and its own serving lease is valid. Missing information or an API error pauses the rollout. Look for `Kubernetes voter rollout` in the broker logs. Wait until all Pods run their StatefulSet's update revision and are Ready before you start another upgrade.
 
-If a replaced Pod cannot start, the rollout stops there and the other voters stay on the previous release. Run `helm rollback` or a corrected `helm upgrade`, then delete that one Pod (`kubectl delete pod <release>-node-<id>-0`). A broker that is not running cannot replace its own Pod, and no voter may delete another voter's Pod.
+If a replaced Pod cannot start, the rollout stops there and the other voters stay on the previous release. Run `helm rollback` or a corrected `helm upgrade`, then delete that one Pod (`kubectl delete pod <release>-node-<id>-0`). You have to do this yourself: a broker that is not running cannot replace its own Pod, and no voter may delete another voter's Pod.
 
-Set `rollout.automatic=false` to replace Pods yourself. Replace **one Pod at a time**, followers before the leader, and wait until the replacement is Ready before touching another. A one- or two-voter cluster still has a maintenance interruption because restarting one voter leaves no Raft majority.
+To replace Pods yourself, set `rollout.automatic=false`. Replace **one Pod at a time**, followers before the leader, and wait until the new Pod is Ready before you touch the next. With one or two voters, restarting a voter leaves no Raft majority, so expect an interruption.
 
-Updating the contents of a mounted Secret needs no restart. After the kubelet projects the updated Secret into the Pod (typically within a minute), the broker [loads renewed certificates](../operate/cluster.md#configuration) for new connections. The broker detects the atomic file swap under `..data` and [reloads configured password and ACL files](../reference/mosquitto-compatibility.md#deliberate-deviations) from `auth.existingSecret` without a signal.
+### What to keep and what to avoid
 
-The disruption budget protects a majority from voluntary evictions. A worker drain can therefore block for a one- or two-voter topology; schedule downtime rather than lowering the broker's quorum. A disruption budget does not prevent physical node failures.
+Keep the namespace, release name, peer Services, CA and PVCs. Restart a Pod, **not** its Service: the peer IP is part of the cluster's committed membership. `helm uninstall` removes the Services, and the PVCs left behind are not enough to bring the cluster back safely with a new install. If you lose an installation, use the [cold restore procedure](../operate/backup-and-restore.md#cold-backup-and-restore).
 
+Do not resize a running cluster with an HPA, `kubectl scale` or a different replica count in Helm. The chart rejects upgrades that change the topology. To resize, plan a [membership change](../operate/cluster.md#changing-membership).
+
+The disruption budget protects a majority of voters from voluntary evictions. With one or two voters this can block a worker drain. Schedule downtime for that instead of lowering the broker's quorum. A disruption budget does not protect against a worker that fails.
+
+### Renewed certificates and password files
+
+Updating the contents of a mounted Secret needs no restart. The kubelet puts the new contents into the Pod, usually within a minute. The broker then [loads the renewed certificates](../operate/cluster.md#configuration) for new connections. It also notices the file swap under `..data` and [reloads the password and ACL files](../reference/mosquitto-compatibility.md#deliberate-deviations) from `auth.existingSecret` without a signal.

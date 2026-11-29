@@ -1,6 +1,8 @@
 # Cluster
 
-Use this guide to run an active-active MQExtended cluster. It covers the `cluster` object, peer networking, bootstrap and restart, storage growth, membership changes, automatic recovery and what clients see when a node fails. To deploy with the Helm chart, follow the [Kubernetes installation guide](../install/kubernetes.md). Use the separate procedures for [upgrades](upgrades.md) and [backups and restores](backup-and-restore.md). For replication internals, see the [data model](../internals/data-model.md); for the design rationale, see the [architecture](../internals/architecture.md).
+A cluster is several MQExtended brokers that share their data. A client can connect to any of them, and the service keeps going when one broker stops.
+
+This page explains how to set up and run a cluster: the `cluster` settings, the network between brokers, starting and restarting, disk use, adding and removing brokers, what happens when brokers are lost, and what clients notice. On Kubernetes, start with [Install on Kubernetes](../install/kubernetes.md). [Upgrades](upgrades.md) and [Backup and restore](backup-and-restore.md) have their own pages. For how the brokers copy data to each other, see [Data model](../internals/data-model.md) and [Architecture](../internals/architecture.md).
 
 ## Configuration
 

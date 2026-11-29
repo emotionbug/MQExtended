@@ -1,52 +1,72 @@
 # Upgrades
 
-Upgrade in place. A standalone broker restarts on the new release with its saved state. A cluster is upgraded one node at a time and keeps serving. You do not export, convert or reload state.
+Upgrading keeps your data. On a single server you stop the broker, swap the program and start it again. In a cluster you do the same on one broker at a time while the others keep serving. Nothing has to be exported or converted.
 
-## State versions
+## Before you upgrade
 
-Everything a broker persists or replicates carries a **state version**: the standalone `.mqx` file, Raft WAL entries and snapshots, and replicated commands. Each release reads a range of state versions and writes the newest one in that range.
+- **Move one release line at a time.** Go from 1.2 to 1.3, not straight to 1.4. Patch releases (the last number) can be installed in any order, forward or back.
+- **Decide whether you need a way back.** You can return to the older release until the new one has changed the format of the stored data. To be able to return after that, take a [backup](backup-and-restore.md) first.
+- **Do not change cluster members during an upgrade.** Finish the upgrade, then [add or remove members](cluster.md#changing-membership).
 
-- A patch release (`x.y.Z`) keeps the state version. Move between patch releases of the same minor release in either direction.
-- A new minor or major release reads the state version of the release line before it. Upgrade one release line at a time; do not skip one.
-- A release that cannot read the stored state version stops at startup with `… uses state version N; this release supports A through B`, exit status 1 on a standalone broker and 3 on a cluster node. It does not run [automatic recovery](cluster.md#automatic-recovery) and does not move, rewrite or discard the state. Start a release that supports the version, or restore the backup taken before the upgrade.
+[State versions](#state-versions) explains the rules behind these points.
 
 ## Standalone broker
 
-Stop the broker, replace the binary and start it ([systemd steps](#upgrade-or-roll-back-the-standalone-service)). The new release loads the `.mqx` file and saves it in its own state version from then on. Copy the file while the broker is stopped before a minor upgrade: once the new release has saved, the previous release no longer reads the file, and going back means restoring that copy.
+Stop the broker, replace the binary and start it. The new release reads the saved `.mqx` file and from then on saves it in its own format.
+
+Before a minor upgrade, copy the `.mqx` file while the broker is stopped. Once the new release has saved, the previous release can no longer read the file, and going back means restoring that copy.
 
 ## Upgrade or roll back the standalone service
 
-Verify the new bundle and set `release` to a new release name. Stage the new binary without changing the running release:
+These steps are for a broker installed as in [Install on Linux](../install/linux.md#install-a-standalone-linux-service).
 
-```sh
-sudo mkdir -m 0755 "/opt/mqextended/releases/$release" &&
-sudo install -D -m 0755 "$bundle/bin/mqextended" "/opt/mqextended/releases/$release/bin/mqextended"
-```
+1. Check the new bundle and set `release` to a new release name. Put the new binary next to the running one:
 
-Keep the installed configuration and unit unless you are opting in to other changes.
+   ```sh
+   sudo mkdir -m 0755 "/opt/mqextended/releases/$release" &&
+   sudo install -D -m 0755 "$bundle/bin/mqextended" "/opt/mqextended/releases/$release/bin/mqextended"
+   ```
 
-Stop the service cleanly (`sudo systemctl stop mqextended.service`); check its journal for save errors before backing up `/etc/mqextended`, the unit and the contents of `/var/lib/mqextended`. Record the previous target of `/opt/mqextended/current` and keep that release. If the configuration or unit changes, install the new files and run `sudo systemctl daemon-reload` before starting the new release.
+   Keep the installed configuration and unit unless you want other changes.
 
-With the service stopped, point `current` to the new release:
+2. Stop the service with `sudo systemctl stop mqextended.service` and check its journal for save errors. Then back up `/etc/mqextended`, the unit and the contents of `/var/lib/mqextended`. Write down where `/opt/mqextended/current` points and keep that release.
 
-```sh
-sudo ln -s "releases/$release" /opt/mqextended/.current-next &&
-sudo mv -T /opt/mqextended/.current-next /opt/mqextended/current
-```
+3. Point `current` to the new release:
 
-Start the service and check readiness and client traffic [as on first install](../install/linux.md#install-a-standalone-linux-service). The new release [loads the saved state](#standalone-broker); nothing needs converting. To roll back, stop it, keep a separate backup of the post-upgrade state, and switch `current` back using the previous release name. Restore the old configuration if it changed. A patch release keeps the state version, so the previous release starts on the current state. After a minor upgrade the previous release refuses the newer state and leaves the file untouched: restore the pre-upgrade state backup before starting it, which discards changes since the backup. Restore the old unit and run `sudo systemctl daemon-reload` if the unit changed.
+   ```sh
+   sudo ln -s "releases/$release" /opt/mqextended/.current-next &&
+   sudo mv -T /opt/mqextended/.current-next /opt/mqextended/current
+   ```
+
+   If the configuration or unit changes, install the new files and run `sudo systemctl daemon-reload`.
+
+4. Start the service. Check readiness and client traffic as you did on first install.
+
+To roll back, stop the service, keep a separate backup of the state as it is now, and point `current` back to the previous release. Restore the old configuration and unit if they changed, and run `sudo systemctl daemon-reload` after restoring the unit.
+
+- After a patch upgrade, the previous release starts on the current state.
+- After a minor upgrade, the previous release refuses the newer state and leaves the file untouched. Restore the state backup from step 2 before starting it. Changes made since that backup are lost.
 
 ## Rolling upgrade of a cluster
 
 1. Check that every member is `Alive` in `/api/v1/mqx/cluster` and that `/api/v1/mqx/ready` returns `200` on each node.
-2. Upgrade one node: stop it, install the new release and start it with the same configuration and data directory. Take followers first and the leader (`raft.leader`) last. On Kubernetes, [`helm upgrade`](../install/kubernetes.md#restart-and-upgrade) does this for every voter.
-3. Wait until the node's `/api/v1/mqx/ready` returns `200` and the other nodes report it `Alive`, then take the next node.
+2. Upgrade one node: stop it, install the new release and start it with the same configuration and data directory. Take followers first and the leader (`raft.leader`) last.
+3. Wait until that node's `/api/v1/mqx/ready` returns `200` and the other nodes report it `Alive`. Then take the next node.
 
-The releases run together during the upgrade. Upgraded nodes keep writing the state version the cluster already uses, the **active** state version, so nodes that are not upgraded yet read everything in the log. When every voter and learner is `Alive` on a release that supports a newer state version, the cluster raises the active version by itself. The change takes effect at the same log position on every node and each node logs `Cluster state version activated`; it needs no setting and no restart. A member that is down or still runs the old release holds the active version back. [Remove it](cluster.md#changing-membership) if it will not return.
+On Kubernetes, [`helm upgrade`](../install/kubernetes.md#restart-and-upgrade) does these steps for every voter.
 
-`/api/v1/mqx/cluster` reports the active version as `membership.state_version` and each member's supported range as `state_versions` (`[oldest, newest]`). The `mqx_raft_state_version` gauge reports the active version of each node.
+Old and new releases run together during the upgrade. Upgraded nodes keep writing the data format the cluster already uses, so nodes that are not upgraded yet can read everything. When every voter and learner is `Alive` on the new release, the cluster switches to the new format by itself. The switch needs no setting and no restart, and each node logs `Cluster state version activated`. A member that is down or still runs the old release holds the switch back. [Remove it](cluster.md#changing-membership) if it will not return.
 
-Until the last member is upgraded, the active version has not changed: roll the upgraded nodes back to the previous release one at a time, the same way. After the active version has risen, the previous release refuses to start on that state. Going back then means stopping every node and restoring the [cold backup](backup-and-restore.md#cold-backup-and-restore) taken before the upgrade, which discards later changes. A cold backup needs every node stopped, so plan that downtime before the upgrade if you need a way back.
+To follow the upgrade, look at `/api/v1/mqx/cluster`: `membership.state_version` is the format in use, and each member's `state_versions` is the range (`[oldest, newest]`) its release supports. The `mqx_raft_state_version` gauge shows the format in use on each node.
 
-Finish an upgrade before you [change membership](cluster.md#changing-membership). A new node must run a release that supports the active state version; the cluster refuses a joiner that does not.
+**Going back.** Until the last member is upgraded, the cluster has not switched. Roll the upgraded nodes back to the previous release one at a time, the same way. After the switch, the previous release refuses to start. Going back then means stopping every node and restoring the [cold backup](backup-and-restore.md#cold-backup-and-restore) taken before the upgrade, which loses later changes. A cold backup needs every node stopped, so plan that downtime before the upgrade if you need a way back.
 
+A node you add later must run a release that supports the format in use. The cluster refuses a joiner that does not.
+
+## State versions
+
+Everything a broker stores or copies to other brokers carries a **state version**: the standalone `.mqx` file, Raft WAL entries and snapshots, and replicated commands. Each release reads a range of state versions and writes the newest one in that range. A cluster writes the version every member supports, the **active** state version. When it raises that version, the change takes effect at the same position in the log on every node.
+
+- A patch release (`x.y.Z`) keeps the state version. That is why you can move between patch releases of the same minor release in either direction.
+- A new minor or major release reads the state version of the release line before it. That is why you upgrade one release line at a time.
+- A release that cannot read the stored state version stops at startup with `… uses state version N; this release supports A through B`. The exit status is 1 on a standalone broker and 3 on a cluster node. It does not run [automatic recovery](cluster.md#automatic-recovery) and does not move, rewrite or discard the data. Start a release that supports the version, or restore the backup taken before the upgrade.

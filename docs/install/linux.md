@@ -1,23 +1,31 @@
 # Install on Linux
 
-Build and check a Linux release bundle, then install MQExtended as a standalone systemd service. To configure a cluster, follow the [cluster guide](../operate/cluster.md). To replace an existing Mosquitto deployment, follow the [migration guide](migrate-from-mosquitto.md). If you already run MQExtended, follow the [upgrade instructions](../operate/upgrades.md).
+This page installs one MQExtended broker on one Linux server, in three steps:
+
+1. [Build](#linux-broker-build) the program and pack it into a bundle.
+2. [Check the bundle](#check-a-staged-bundle) by running it as your own user. This step is optional.
+3. [Install](#install-a-standalone-linux-service) the bundle as a systemd service.
+
+For other cases, see [Cluster](../operate/cluster.md) to join several servers, [Migrating from Mosquitto](migrate-from-mosquitto.md) to replace a Mosquitto you already run, and [Upgrades](../operate/upgrades.md) to install a newer version.
 
 ## Linux broker build
 
-Install a native Rust toolchain, a C compiler and linker, `make`, `pkg-config`, OpenSSL 3.x development headers and CA certificates. The Linux broker builds jemalloc from C via `tikv-jemallocator`. For Debian or Ubuntu the build packages are `build-essential`, `pkg-config`, `libssl-dev` and `ca-certificates`. The broker does not need CMake or a Mosquitto build.
+You need the Rust toolchain, a C compiler and linker, `make`, `pkg-config`, the OpenSSL 3.x development headers and CA certificates. On Debian or Ubuntu the packages are `build-essential`, `pkg-config`, `libssl-dev` and `ca-certificates`. You do not need CMake or a Mosquitto build. The C tools are needed because the build compiles jemalloc through `tikv-jemallocator`.
+
+Build the program:
 
 ```sh
 cargo build --locked --release -p mqx-server --bin mqextended
 target/release/mqextended --version
 ```
 
-Use `./scripts/stage-linux.sh /path/to/new-bundle` to repeat the locked release build for your native Linux target and stage the executable, sample JSON configuration, systemd unit and `SHA256SUMS`. The parent directory must exist; staging refuses an existing destination. The output can be moved as a directory. The unit assumes the paths in [Install a standalone Linux service](#install-a-standalone-linux-service).
+Then make a bundle with `./scripts/stage-linux.sh /path/to/new-bundle`. The script repeats the release build and puts the program, a sample JSON configuration, the systemd unit and a `SHA256SUMS` file into the new directory. The parent directory must exist and the destination must not. You can move the bundle directory as a whole. The unit in it expects the paths used in [Install a standalone Linux service](#install-a-standalone-linux-service).
 
-Build on the oldest Linux userspace you intend to support, or on the deployment distro. The executable is dynamically linked and needs a compatible C runtime and OpenSSL 3.x runtime (`libssl.so.3`, `libcrypto.so.3`). The lockfile pins the Cargo dependencies, not the native toolchain or libraries; record the source revision, `rustc -vV` and the build environment to reproduce a release.
+Build on the oldest Linux you want to support, or on the same distribution as the server. The program loads the C library and OpenSSL 3.x (`libssl.so.3`, `libcrypto.so.3`) from the system it runs on. The lockfile fixes the Rust dependencies but not the compiler or the system libraries. To rebuild the same release later, write down the source revision, the output of `rustc -vV` and the build environment.
 
 ## Check a staged bundle
 
-From the repository root, stage into a temporary directory as a regular user:
+Before installing, you can run the bundle as a regular user. From the repository root, make a bundle in a temporary directory:
 
 ```sh
 work=$(mktemp -d "$HOME/mqx-stage.XXXXXX")
@@ -28,7 +36,7 @@ bundle="$work/bundle"
 "$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
 ```
 
-Verify the unit without installing it. Only the launch paths in this temporary copy point into the bundle:
+Check the systemd unit without installing it. The copy below changes only the start command, so that it points into the bundle:
 
 ```sh
 sed "s|^ExecStart=.*|ExecStart=\"$bundle/bin/mqextended\" -c \"$bundle/etc/mqextended.json\"|" \
@@ -36,7 +44,7 @@ sed "s|^ExecStart=.*|ExecStart=\"$bundle/bin/mqextended\" -c \"$bundle/etc/mqext
 systemd-analyze verify "$work/mqextended-stage-check.service"
 ```
 
-Pick a free unprivileged port (28883 below). Use `jq` to change the staged sample's listener port, then run the broker with the read-only JSON file and a private working directory in place of systemd's state directory:
+Run the broker on a free port above 1024 (28883 here). `jq` changes the port in a copy of the sample configuration. The broker gets a read-only configuration file and a private working directory, which stands in for the state directory systemd would provide:
 
 ```sh
 mkdir -m 0700 "$work/state"
@@ -50,15 +58,15 @@ chmod 0444 "$work/smoke.json"
 )
 ```
 
-Connect a local MQTT client to `127.0.0.1:28883`, then stop the broker with Ctrl-C. Check that it exited cleanly and that `test -s "$work/state/mqextended.db.mqx"` succeeds. This checks the broker's file access as an unprivileged user; `systemd-analyze verify` checks the unit, not the running service's sandbox.
+Connect an MQTT client to `127.0.0.1:28883`, then stop the broker with Ctrl-C. It should exit cleanly, and `test -s "$work/state/mqextended.db.mqx"` should succeed. This shows that the broker can read and write its files as an unprivileged user. `systemd-analyze verify` checks the unit file only, not the sandbox of the running service.
 
 ## Install a standalone Linux service
 
-This is an opt-in **new** systemd installation. Do not proceed if `mqextended.service`, the `mqextended` user or group, or any of `/opt/mqextended`, `/etc/mqextended`, `/var/lib/mqextended` and `/var/lib/private/mqextended` already exist (including symlinks). Ensure the sample port is free before starting the service.
+These steps make a **new** installation. Stop if any of these already exist, even as symlinks: `mqextended.service`, the `mqextended` user or group, `/opt/mqextended`, `/etc/mqextended`, `/var/lib/mqextended` or `/var/lib/private/mqextended`. Make sure the port in the sample configuration is free.
 
-Use systemd 245 or newer and a host with the [matching runtime libraries](#linux-broker-build). Check the hashes before installing; when receiving a bundle from someone else, confirm the digest of `SHA256SUMS` against a trusted copy. A manifest shipped with the bundle detects corruption but does not authenticate its origin.
+The server needs systemd 245 or newer and the [runtime libraries](#linux-broker-build) the program was built against. Check the hashes before installing. If someone else gave you the bundle, compare the digest of `SHA256SUMS` with a copy you trust. The file inside the bundle shows damage, but it does not prove where the bundle came from.
 
-Set `bundle` to the path of your staged bundle and `release` to a unique directory name with no slashes, such as the source commit hash. Run the following only as an administrator on the intended deployment host:
+Set `bundle` to the path of the bundle and `release` to a name for this release with no slashes, such as the source commit hash. Run this as an administrator on the server:
 
 ```sh
 (
@@ -74,7 +82,13 @@ Set `bundle` to the path of your staged bundle and `release` to a unique directo
 )
 ```
 
-Run `sudo systemctl daemon-reload`, then `sudo systemctl start mqextended.service`. Check `systemctl status mqextended.service` and connect a local MQTT client before opting in to boot startup with `sudo systemctl enable mqextended.service`.
+Then start the service:
 
-Systemd supplies the unprivileged account and the private writable state directory; do not create an account or change the state directory's ownership yourself. The service reads the root-owned `/etc/mqextended/mqextended.json` and stores `mqextended.db.mqx` under `/var/lib/mqextended`, the managed state path. Keep the anonymous listener on loopback. For other configurations, arrange service access to credentials and TLS keys without making secret files world-readable.
+1. Run `sudo systemctl daemon-reload`.
+2. Run `sudo systemctl start mqextended.service`.
+3. Check `systemctl status mqextended.service` and connect an MQTT client from the server itself.
+4. When it works, turn on start at boot with `sudo systemctl enable mqextended.service`.
 
+systemd creates the unprivileged account and the private state directory for the service. Do not create the account or change the directory's owner yourself. The service reads `/etc/mqextended/mqextended.json`, which root owns, and keeps its data in `mqextended.db.mqx` under `/var/lib/mqextended`.
+
+The sample configuration accepts anonymous clients, so keep that listener on loopback. When you add credentials and TLS keys, give the service access to them without making the files readable by everyone.

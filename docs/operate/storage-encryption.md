@@ -1,6 +1,8 @@
 # Storage encryption with AWS KMS
 
-Use `storage_kms` to encrypt standalone native snapshots or a node's Raft snapshots and WAL entry payloads. The broker wraps the data key with an AWS KMS key you pin. Raft indices, votes, node identity, file names and sizes remain visible. Logs, operator configuration, process memory, swap and external service output are outside this storage boundary. This setting does not provision AWS IAM roles or implement the AWS `UpdateEncryptionConfiguration` API.
+The `storage_kms` setting encrypts the data a broker keeps on disk: the saved state of a standalone broker, or a cluster node's Raft snapshots and WAL entry payloads. The broker encrypts with its own data key and stores that key wrapped by an AWS KMS key you choose.
+
+Some things are not covered. Raft indices, votes, node identity, file names and sizes stay readable. Logs, your configuration files, process memory, swap and anything sent to external services are outside this setting. It does not create AWS IAM roles and does not implement the AWS `UpdateEncryptionConfiguration` API.
 
 ## Configure
 

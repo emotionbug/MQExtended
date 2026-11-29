@@ -113,3 +113,14 @@ go-auth를 빌드하기 전에 `MOSQUITTO_BUILD_DIR`과 `MOSQUITTO_CJSON_INCLUDE
 [Linux 브로커 빌드](../install/linux.md#linux-브로커-빌드)의 절차에 따라 릴리스 바이너리를 빌드하고 번들을 준비하세요.
 
 검사 방법은 [테스트](testing.md#명령)를 참고하세요. 워크스페이스 전체의 린트 설정은 저장소 루트의 `Cargo.toml`에 있으며, 각 크레이트는 `[lints] workspace = true`로 이 설정을 사용합니다.
+
+## 마일스톤
+
+프로젝트는 네 단계로 만들었습니다. 각 단계는 테스트(단위 테스트, 동등성 표, Mosquitto와 비교하는 차등 테스트)를 통과하고 커밋하면 끝났습니다.
+
+| 마일스톤 | 범위 | 완료 조건 |
+| --- | --- | --- |
+| M1 기반 | `mqx-topic`, `mqx-codec`, `mqx-auth` | MQExtended 크레이트가 Mosquitto의 토픽 단위 테스트, `mosquitto_passwd` 테스트 벡터, 실제 `mosquitto_pub` 세션을 모두 통과합니다. |
+| M2 단일 노드 브로커 | 세션, QoS 0/1/2, retained 메시지, Will 메시지, Keep Alive, 세션 인계, 브로커 설정과 TCP 및 TLS를 지원하는 `mqx-server` | 실제 `mosquitto_pub`/`mosquitto_sub` 시나리오가 MQExtended와 Mosquitto에서 같은 결과를 냅니다. |
+| M3 클러스터 | Raft로 복제하는 브로커 상태, 각 노드가 자체적으로 상태를 적용할 때 수행하는 전달, 노드 간 세션 인계, 노드 리스와 노드 손실 시의 Will 메시지, 복제하는 영속 인박스 | 클라이언트를 노드 세 개에 분산해도 37개 차등 시나리오의 결과가 Mosquitto와 바이트 단위로 일치합니다. 노드를 강제 종료해도 구독, retained 메시지, 큐에 쌓인 메시지가 유지됩니다. |
+| M4 BifroMQ 동등성 | WebSocket, PROXY 프로토콜 및 Unix 소켓 리스너, MQTT 5, 노드 간 상호 TLS(mTLS), 빠른 발행 경로, 동적 멤버십, `$SYS` 트리와 Mosquitto의 HTTP API, 메트릭과 클러스터 상태, 브리지, 영속화와 `mosquitto.db` 가져오기, 내장 Dynamic Security, 프로세스 동작(systemd, 권한, 시그널) | 모든 기능이 차등 시나리오에서 Mosquitto와 일치합니다. 운영자는 Mosquitto와 같은 모니터링 기능에 더해 클러스터 상태도 확인할 수 있습니다. 운영 중인 Mosquitto 배포는 상태를 유지한 채 이전할 수 있습니다. |
