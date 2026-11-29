@@ -1,5 +1,8 @@
 mod bridge;
+mod json;
 mod plugin;
+#[cfg(test)]
+mod tests;
 
 pub use plugin::FilePlugins;
 
@@ -15,6 +18,8 @@ use std::{
 
 use mqx_bridge::BridgeConfig;
 use mqx_cluster::{ClusterConfig, ClusterSecurity, MAX_SNAPSHOT_SIZE, MAX_STORAGE_RESERVE};
+
+use json::{Json, Object, Unique, Value, exclusive, member, required};
 
 use crate::{ServerError, kubernetes::valid_dns_label};
 
@@ -44,6 +49,7 @@ pub struct ServerConfig {
     pub sys_interval: u16,
     pub enable_control_api: bool,
     pub persistence: PersistenceConfig,
+    pub aws_iot_config: Option<PathBuf>,
     pub cluster: Option<ClusterConfig>,
     pub cluster_qos1_replay_batch: bool,
     pub cluster_kubernetes_rollout: Option<BTreeMap<u64, String>>,
@@ -160,6 +166,12 @@ pub struct ListenerConfig {
     pub bind_interface: Option<String>,
     pub websockets_origins: Vec<String>,
     pub http_dir: Option<PathBuf>,
+    /// Signed HTTPS authority expected on AWS IoT WebSocket upgrades.
+    pub aws_iot_websocket: Option<String>,
+    /// Public TLS authority of a dedicated AWS IoT custom authorizer listener.
+    pub aws_iot_authorizer: Option<String>,
+    /// Exact AWS IoT domain configuration assigned to this listener.
+    pub aws_iot_domain: Option<crate::IotListenerDomain>,
     /// Trusts source addresses and (in v2) TLS authentication from the proxy.
     /// Restrict access to this listener to trusted proxy hosts.
     pub enable_proxy_protocol: Option<ProxyProtocol>,
@@ -236,6 +248,9 @@ pub struct TlsConfig {
     pub certfile: Option<PathBuf>,
     pub keyfile: Option<PathBuf>,
     pub require_certificate: bool,
+    /// Use the verified client certificate as an AWS IoT device principal.
+    pub aws_iot_certificate: bool,
+    pub aws_iot_jitr: Option<IotJitr>,
     pub disable_client_cert_date_checks: bool,
     pub use_identity_as_username: bool,
     pub use_subject_as_username: bool,
@@ -243,6 +258,12 @@ pub struct TlsConfig {
     pub ciphers: Option<String>,
     pub ciphers_tls13: Option<String>,
     pub crlfile: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IotJitr {
+    pub sni: String,
+    pub ca_certificate_id: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -357,6 +378,9 @@ impl Default for ListenerConfig {
             bind_interface: None,
             websockets_origins: Vec::new(),
             http_dir: None,
+            aws_iot_websocket: None,
+            aws_iot_authorizer: None,
+            aws_iot_domain: None,
             enable_proxy_protocol: None,
             proxy_protocol_v2_require_tls: false,
         }
@@ -408,25 +432,27 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ServerError> {
+        let path = path.as_ref();
         let mut parser = Parser::default();
-        parser.read_file(path.as_ref(), false)?;
+        parser.read(&read_file(path)?, path)?;
         parser.finish()
     }
 
-    /// Reads reloadable directives without parsing startup-only plugin declarations.
+    /// Validates the JSON and reads reloadable settings without reinitializing plugins.
     pub fn load_for_reload(path: impl AsRef<Path>) -> Result<Self, ServerError> {
         let mut parser = Parser {
             reloading: true,
             ..Parser::default()
         };
-        parser.read_file(path.as_ref(), false)?;
+        let path = path.as_ref();
+        parser.read(&read_file(path)?, path)?;
         parser.finish()
     }
 
     /// Parses the main configuration; relative filenames resolve from the working directory.
     pub fn parse(input: &str) -> Result<Self, ServerError> {
         let mut parser = Parser::default();
-        parser.read(input.as_bytes(), Path::new("<config>"), false)?;
+        parser.read(input.as_bytes(), Path::new("<config>"))?;
         parser.finish()
     }
 
@@ -483,16 +509,16 @@ impl ServerConfig {
 
 struct Parser {
     config: ServerConfig,
-    default_listener: Option<usize>,
-    tls_version_seen: BTreeSet<usize>,
-    security_seen: bool,
     plugins: Vec<plugin::Plugin>,
+    plugin_references: Vec<plugin::Reference>,
+    listener_sources: Vec<(PathBuf, usize)>,
+    bridge_sources: Vec<(PathBuf, usize)>,
     reloading: bool,
     log_dest_seen: bool,
     log_type_seen: bool,
     log_file_seen: bool,
     auto_recover_seen: bool,
-    cluster: Option<((PathBuf, usize), ClusterSection)>,
+    cluster: Option<(PathBuf, ClusterSection)>,
 }
 
 impl Default for Parser {
@@ -517,6 +543,7 @@ impl Default for Parser {
                 sys_interval: 10,
                 enable_control_api: false,
                 persistence: PersistenceConfig::default(),
+                aws_iot_config: None,
                 cluster: None,
                 cluster_qos1_replay_batch: false,
                 cluster_kubernetes_rollout: None,
@@ -524,9 +551,9 @@ impl Default for Parser {
                 auto_recover_timeout: None,
                 notices: Vec::new(),
             },
-            default_listener: None,
-            tls_version_seen: BTreeSet::new(),
-            security_seen: false,
+            plugin_references: Vec::new(),
+            listener_sources: Vec::new(),
+            bridge_sources: Vec::new(),
             plugins: Vec::new(),
             reloading: false,
             log_dest_seen: false,
@@ -540,12 +567,24 @@ impl Default for Parser {
 
 impl Parser {
     fn finish(mut self) -> Result<ServerConfig, ServerError> {
-        bridge::finish(&mut self.config.bridges)
-            .map_err(|error| ServerError::Arguments(format!("Error: {}", error.0)))?;
-        if let Some(((path, line), mut section)) = self.cluster.take() {
+        let mut bridge_ids = BTreeSet::new();
+        for (bridge, (path, index)) in self.config.bridges.iter_mut().zip(&self.bridge_sources) {
+            let error_at = |error: ParseError| error.at_scope(path, &format!("$.bridges[{index}]"));
+            bridge::finish(bridge).map_err(error_at)?;
+            if !bridge_ids.insert(bridge.local_clientid.as_str()) {
+                return Err(error_at(ParseError(format!(
+                    "Bridge local_clientid '{}' is not unique. Try changing or setting the local_clientid value for one of the bridges.",
+                    bridge.local_clientid,
+                ))));
+            }
+        }
+        drop(bridge_ids);
+        if let Some((path, mut section)) = self.cluster.take() {
             let replay_batch = section.qos1_replay_batch;
             let rollout = section.kubernetes_rollout.take();
-            let mut cluster = section.finish().map_err(|error| error.at(&path, line))?;
+            let mut cluster = section
+                .finish()
+                .map_err(|error| error.at_scope(&path, "$.cluster"))?;
             // Keep legacy replay by default in format 1. Format 2 alone does
             // not prove that the other voters and learners support batching.
             self.config.cluster_qos1_replay_batch =
@@ -555,9 +594,9 @@ impl Parser {
                     || !cluster.peers.contains_key(&cluster.node_id)
                 {
                     return Err(ParseError(
-                        "'cluster_kubernetes_rollout' requires one StatefulSet per configured voter, including this node.".into(),
+                        "'kubernetes_rollout' requires one StatefulSet per configured voter, including this node.".into(),
                     )
-                    .at(&path, line));
+                    .at_scope(&path, "$.cluster"));
                 }
                 self.config.cluster_kubernetes_rollout =
                     Some(cluster.peers.keys().copied().zip(names).collect());
@@ -571,7 +610,7 @@ impl Parser {
             cluster.auto_recover_timeout = self.config.auto_recover_timeout;
             cluster
                 .validate_auto_recover()
-                .map_err(|error| ParseError(error.to_string()).at(&path, line))?;
+                .map_err(|error| ParseError(error.to_string()).at_scope(&path, "$.cluster"))?;
             self.config.cluster = Some(cluster);
             if self.config.persistence.enabled {
                 self.config.notices.push(
@@ -582,14 +621,140 @@ impl Parser {
         }
         if !self.config.auto_recover && self.config.auto_recover_timeout.is_some() {
             return Err(ServerError::Arguments(
-                "'auto_recover_timeout' requires 'auto_recover true'.".into(),
+                "'auto_recover_timeout' requires 'auto_recover' to be true.".into(),
             ));
         }
         // Mosquitto src/conf.c: config__check_bridges validates TLS file pairs
         // for every listener and config__check_proxy checks PROXY v2 separately.
-        for listener in &self.config.listeners {
+        for (listener, (path, index)) in self.config.listeners.iter().zip(&self.listener_sources) {
             let tls = &listener.tls;
-            listener.proxy_options()?;
+            let fail = |message: &str| {
+                ParseError(message.into()).at_scope(path, &format!("$.listeners[{index}]"))
+            };
+            if listener.aws_iot_domain.is_some() && self.config.aws_iot_config.is_none() {
+                return Err(fail("'aws_iot_domain' requires 'aws_iot_config'."));
+            }
+            let rewrites_identity = tls.use_identity_as_username
+                || tls.use_subject_as_username
+                || listener.use_username_as_clientid;
+            if tls.aws_iot_certificate {
+                if self.config.aws_iot_config.is_none() {
+                    return Err(fail("'aws_iot_certificate' requires 'aws_iot_config'."));
+                }
+                if tls.certfile.is_none()
+                    || tls.keyfile.is_none()
+                    || (tls.cafile.is_none() && tls.capath.is_none())
+                    || !tls.require_certificate
+                {
+                    return Err(fail(
+                        "'aws_iot_certificate' requires certfile, keyfile, cafile or capath, and require_certificate: true.",
+                    ));
+                }
+                if listener.enable_proxy_protocol.is_some()
+                    || rewrites_identity
+                    || listener.mount_point.is_some()
+                {
+                    return Err(fail(
+                        "'aws_iot_certificate' cannot be combined with PROXY protocol, username/client ID mapping, or a mount point.",
+                    ));
+                }
+                if listener.protocol == ListenerProtocol::HttpApi {
+                    return Err(fail(
+                        "'aws_iot_certificate' requires an MQTT or WebSocket listener.",
+                    ));
+                }
+            }
+            if let Some(jitr) = &tls.aws_iot_jitr {
+                if listener.protocol != ListenerProtocol::Mqtt
+                    || listener.port == 0
+                    || listener.unix_socket_path.is_some()
+                    || !tls.aws_iot_certificate
+                    || tls.disable_client_cert_date_checks
+                    || tls.cafile.is_none()
+                    || tls.capath.is_some()
+                    || listener.aws_iot_websocket.is_some()
+                    || listener.aws_iot_authorizer.is_some()
+                {
+                    return Err(fail(
+                        "'aws_iot_jitr' requires direct TCP MQTT, aws_iot_certificate, cafile without capath, and client certificate date checks.",
+                    ));
+                }
+                if listener
+                    .aws_iot_domain
+                    .as_ref()
+                    .is_some_and(|domain| !jitr.sni.eq_ignore_ascii_case(&domain.domain_name))
+                {
+                    return Err(fail(
+                        "'aws_iot_jitr' SNI must match the AWS IoT domain name.",
+                    ));
+                }
+            }
+            let authority_mode = match (&listener.aws_iot_websocket, &listener.aws_iot_authorizer) {
+                (Some(_), Some(_)) => {
+                    return Err(fail(
+                        "'aws_iot_authorizer' cannot be combined with 'aws_iot_websocket'.",
+                    ));
+                }
+                (Some(authority), None) => Some(("aws_iot_websocket", authority)),
+                (None, Some(authority)) => Some(("aws_iot_authorizer", authority)),
+                (None, None) => None,
+            };
+            if let Some((option, authority)) = authority_mode {
+                let parsed = crate::iot_endpoint::parse_authority(authority).ok_or_else(|| {
+                    fail(&format!(
+                        "'{option}' requires a hostname or IP authority with an optional nonzero port.",
+                    ))
+                })?;
+                if option == "aws_iot_authorizer"
+                    && !matches!(
+                        rustls::pki_types::ServerName::try_from(parsed.host()),
+                        Ok(rustls::pki_types::ServerName::DnsName(_))
+                    )
+                {
+                    return Err(fail(
+                        "'aws_iot_authorizer' requires a DNS hostname for TLS SNI; IP literals are unsupported.",
+                    ));
+                }
+                if self.config.aws_iot_config.is_none() {
+                    return Err(fail(&format!("'{option}' requires 'aws_iot_config'.")));
+                }
+                let (protocol_allowed, protocol_description) = match option {
+                    "aws_iot_websocket" => (
+                        listener.protocol == ListenerProtocol::Websockets,
+                        "a WebSocket",
+                    ),
+                    _ => (
+                        matches!(
+                            listener.protocol,
+                            ListenerProtocol::Mqtt | ListenerProtocol::Websockets
+                        ),
+                        "an MQTT or WebSocket",
+                    ),
+                };
+                if !protocol_allowed
+                    || listener.port == 0
+                    || tls.certfile.is_none()
+                    || tls.keyfile.is_none()
+                {
+                    return Err(fail(&format!(
+                        "'{option}' requires {protocol_description} TCP listener with certfile and keyfile.",
+                    )));
+                }
+                if listener.enable_proxy_protocol.is_some()
+                    || tls.require_certificate
+                    || tls.aws_iot_certificate
+                    || rewrites_identity
+                    || listener.mount_point.is_some()
+                {
+                    return Err(fail(&format!(
+                        "'{option}' cannot be combined with PROXY protocol, client certificate authentication, username/client ID mapping, or a mount point.",
+                    )));
+                }
+            }
+            let location = || format!(" (at {}, $.listeners[{index}])", path.display());
+            listener
+                .proxy_options()
+                .map_err(|error| ServerError::Arguments(format!("{error}{}", location())))?;
             let message = match (&tls.certfile, &tls.keyfile) {
                 (Some(_), None) | (None, Some(_)) => {
                     "Both certfile and keyfile must be provided to enable a TLS listener."
@@ -604,7 +769,7 @@ impl Parser {
             };
             return Err(ServerError::Tls {
                 port: listener.port,
-                message: message.into(),
+                message: format!("{message}{}", location()),
             });
         }
 
@@ -636,400 +801,363 @@ impl Parser {
         Ok(self.config)
     }
 
-    fn read_file(&mut self, path: &Path, included: bool) -> Result<(), ServerError> {
-        let bytes = fs::read(path).map_err(|source| ServerError::File {
-            operation: "Unable to open config file",
-            path: path.into(),
-            source,
-        })?;
-        self.read(&bytes, path, included)
-    }
-
-    // Mosquitto src/conf.c: config__read_file_core. Includes don't inherit the caller's current listener.
-    // The current plugin is likewise per-file, but named loads can be used by later files.
-    fn read(&mut self, input: &[u8], path: &Path, included: bool) -> Result<(), ServerError> {
-        let mut current = None;
-        let mut connection = None;
-        let mut plugin = None;
-        for (index, raw) in input.split(|&byte| byte == b'\n').enumerate() {
-            if matches!(raw.first(), None | Some(b'#' | b'\r')) {
-                continue;
-            }
-            let err = |message: ParseError| message.at(path, index + 1);
-            let line = std::str::from_utf8(raw)
-                .map_err(|_| err(ParseError::from("Malformed UTF-8 in configuration.")))?
-                .trim_end_matches('\r')
-                .trim_start_matches(' ');
-            if line.is_empty() {
-                continue;
-            }
-            let (name, value) = line.split_once(' ').unwrap_or((line, ""));
-            if name == "include_dir" {
-                if included {
-                    return Err(err(
+    fn read(&mut self, input: &[u8], path: &Path) -> Result<(), ServerError> {
+        let main = read_document(input, path)?;
+        let mut documents = vec![(path.to_owned(), main)];
+        if let Some(value) = member(&documents[0].1, "include_dir") {
+            let dir = value.path().map_err(|error| error.at_scope(path, "$"))?;
+            for file in include_files(&dir)? {
+                let object = read_document(&read_file(&file)?, &file)?;
+                if object.contains_key("include_dir") {
+                    return Err(ParseError(
                         "The include_dir option is only valid in the main configuration file."
                             .into(),
-                    ));
-                }
-                if value.is_empty() {
-                    return Err(err(empty(name)));
-                }
-                for file in include_files(Path::new(value))? {
-                    self.read_file(&file, true)?;
-                }
-            } else if name.starts_with("cluster_") {
-                let (_, section) = self
-                    .cluster
-                    .get_or_insert_with(|| ((path.into(), index + 1), ClusterSection::default()));
-                section.directive(Value { name, value }).map_err(err)?;
-            } else if name == "connection" {
-                let name = Value { name, value }.word().map_err(err)?;
-                if self.config.bridges.iter().any(|bridge| bridge.name == name) {
-                    return Err(err(format!("Duplicate bridge name '{name}'.").into()));
-                }
-                connection = Some(self.config.bridges.len());
-                self.config.bridges.push(BridgeConfig::new(name.into()));
-            } else if bridge::is_directive(name) {
-                let index = connection.ok_or_else(|| {
-                    err(
-                        format!("The '{name}' option requires a bridge to be defined first.")
-                            .into(),
                     )
-                })?;
-                bridge::directive(
-                    &mut self.config.bridges[index],
-                    Value { name, value },
-                    &mut self.config.notices,
-                )
-                .map_err(err)?;
-            } else {
-                self.directive(Value { name, value }, &mut current, &mut plugin)
-                    .map_err(err)?;
+                    .at_scope(&file, "$"));
+                }
+                documents.push((file, object));
             }
+        }
+
+        // Establish the security mode before consuming any root or listener
+        // credentials. As before, once enabled, a later file cannot disable it.
+        for (path, object) in &documents {
+            if let Some(value) = member(object, "per_listener_settings") {
+                let enabled = value.boolean().map_err(|error| error.at_scope(path, "$"))?;
+                self.config.per_listener_settings |= enabled;
+            }
+        }
+
+        for (path, object) in &documents {
+            self.document(path, object)?;
         }
         Ok(())
     }
 
-    fn push_listener(&mut self, listener: ListenerConfig) -> usize {
-        let index = self.config.listeners.len();
-        self.config.listeners.push(listener);
-        index
-    }
+    fn document(&mut self, path: &Path, object: &Object) -> Result<(), ServerError> {
+        let root = |error: ParseError| error.at_scope(path, "$");
+        exclusive(object, "packet_buffer_size", "websockets_headers_size").map_err(root)?;
+        exclusive(object, "persistence", "retained_persistence").map_err(root)?;
 
-    fn implicit_listener(&mut self, current: &mut Option<usize>, name: &str) -> usize {
-        if let Some(index) = *current {
-            return index;
+        if let Some(value) = member(object, "cluster") {
+            let (_, section) = self
+                .cluster
+                .get_or_insert_with(|| (path.into(), ClusterSection::default()));
+            section
+                .apply(value)
+                .map_err(|error| error.at_scope(path, "$.cluster"))?;
         }
-        let index = if let Some(index) = self.default_listener {
-            index
-        } else {
-            self.config.notices.push(format!(
-                "Creating default listener due to '{name}' option. Define a 'listener' first."
-            ));
-            let index = self.push_listener(ListenerConfig::default());
-            self.default_listener = Some(index);
-            index
-        };
-        *current = Some(index);
-        index
+        if let Some(value) = member(object, "plugins") {
+            self.root_plugins(value, path)?;
+        }
+        if let Some(value) = member(object, "listeners") {
+            for (index, json) in value.array().map_err(root)?.iter().enumerate() {
+                let scope = format!("$.listeners[{index}]");
+                let object = Value::new("listener", json)
+                    .object()
+                    .map_err(|error| error.at_scope(path, &scope))?;
+                let listener = self
+                    .listener(object)
+                    .map_err(|error| error.at_scope(path, &scope))?;
+                if object.contains_key("dhparamfile") {
+                    self.config
+                        .notices
+                        .push("Warning: dhparamfile is no longer required.".into());
+                }
+                let listener_index = self.config.listeners.len();
+                self.config.local_only = false;
+                self.config.listeners.push(listener);
+                self.listener_sources.push((path.into(), index));
+                if let Some(value) = member(object, "plugins") {
+                    self.listener_plugins(value, listener_index, path, &scope)?;
+                }
+            }
+        }
+        if let Some(value) = member(object, "bridges") {
+            for (index, json) in value.array().map_err(root)?.iter().enumerate() {
+                let scope = format!("$.bridges[{index}]");
+                let bridge = bridge::parse(Value::new("bridge", json), &mut self.config.notices)
+                    .map_err(|error| error.at_scope(path, &scope))?;
+                if self
+                    .config
+                    .bridges
+                    .iter()
+                    .any(|other| other.name == bridge.name)
+                {
+                    return Err(
+                        ParseError(format!("Duplicate bridge name '{}'.", bridge.name))
+                            .at_scope(path, &scope),
+                    );
+                }
+                self.config.bridges.push(bridge);
+                self.bridge_sources.push((path.into(), index));
+            }
+        }
+        for (name, json) in object {
+            self.global(Value::new(name, json)).map_err(root)?;
+        }
+        Ok(())
     }
 
-    fn directive(
-        &mut self,
-        v: Value<'_>,
-        current: &mut Option<usize>,
-        plugin: &mut Option<usize>,
-    ) -> ParseResult<()> {
+    fn listener(&self, object: &Object) -> ParseResult<ListenerConfig> {
+        exclusive(object, "max_qos", "maximum_qos")?;
+        exclusive(object, "allow_anonymous", "listener_allow_anonymous")?;
+        exclusive(object, "auto_id_prefix", "listener_auto_id_prefix")?;
+        let port = required(object, "port")?.uint16()?;
+        let host = member(object, "host").map(Value::string).transpose()?;
+        let unix_socket_path = member(object, "unix_socket_path")
+            .map(Value::path)
+            .transpose()?;
+        if port == 0 {
+            if !cfg!(unix) || unix_socket_path.is_none() || host.is_some() {
+                return Err(
+                    "A listener with port 0 requires a Unix socket path and no host.".into(),
+                );
+            }
+        } else if unix_socket_path.is_some() {
+            return Err("'unix_socket_path' is only valid for a listener with port 0.".into());
+        }
+        let mut listener = ListenerConfig {
+            port,
+            host,
+            unix_socket_path,
+            ..ListenerConfig::default()
+        };
+        for (name, json) in object {
+            let v = Value::new(name, json);
+            match v.name {
+                "port" | "host" | "unix_socket_path" | "plugins" => (),
+                "listener_allow_anonymous" | "listener_auto_id_prefix" => {
+                    security_option(&mut listener.security, v)?;
+                }
+                "allow_anonymous"
+                | "allow_zero_length_clientid"
+                | "auto_id_prefix"
+                | "password_file"
+                | "acl_file" => {
+                    if !self.config.per_listener_settings {
+                        return Err(format!(
+                            "Listener-local '{name}' requires 'per_listener_settings' to be true."
+                        )
+                        .into());
+                    }
+                    security_option(&mut listener.security, v)?;
+                }
+                "mount_point" => {
+                    let mount = v.string()?;
+                    mqx_topic::validate_topic_name(&mount).map_err(|_| {
+                        ParseError(format!("Invalid 'mount_point' value ({mount}). Does it contain a wildcard character?"))
+                    })?;
+                    listener.mount_point = Some(mount);
+                }
+                "accept_protocol_versions" => {
+                    let versions = v.array()?;
+                    if versions.is_empty() {
+                        return Err(empty(name));
+                    }
+                    listener.disable_protocol_v3 = true;
+                    listener.disable_protocol_v4 = true;
+                    listener.disable_protocol_v5 = true;
+                    for version in versions {
+                        match Value::new(name, version).integer()? {
+                            3 => listener.disable_protocol_v3 = false,
+                            4 => listener.disable_protocol_v4 = false,
+                            5 => listener.disable_protocol_v5 = false,
+                            bad => return Err(invalid(name, bad)),
+                        }
+                    }
+                }
+                "max_topic_alias" => listener.max_topic_alias = v.uint16()?,
+                "max_topic_alias_broker" => listener.max_topic_alias_broker = v.uint16()?,
+                "cafile" => listener.tls.cafile = Some(v.path()?),
+                "tls_version" => {
+                    listener.tls.version = match v.text()? {
+                        "tlsv1.2" => TlsVersion::Tls12OrNewer,
+                        "tlsv1.3" => TlsVersion::Tls13,
+                        version => {
+                            return Err(format!("Unsupported tls_version \"{version}\".").into());
+                        }
+                    };
+                }
+                "websockets_origin" => {
+                    for origin in v.array()? {
+                        listener
+                            .websockets_origins
+                            .push(Value::new(name, origin).string()?);
+                    }
+                }
+                "http_dir" => {
+                    let path = v.path()?;
+                    listener.http_dir = Some(path.canonicalize().map_err(|error| {
+                        ParseError(format!(
+                            "Unable to resolve 'http_dir' '{}': {error}",
+                            path.display()
+                        ))
+                    })?);
+                }
+                "enable_proxy_protocol" => {
+                    listener.enable_proxy_protocol =
+                        Some(ProxyProtocol::try_from(v.integer()?).map_err(|_| {
+                            ParseError::from("enable_proxy_protocol must be 1 or 2.")
+                        })?);
+                }
+                "proxy_protocol_v2_require_tls" => {
+                    listener.proxy_protocol_v2_require_tls = v.boolean()?
+                }
+                "protocol" => {
+                    listener.protocol = match v.text()? {
+                        "mqtt" => ListenerProtocol::Mqtt,
+                        "websockets" => ListenerProtocol::Websockets,
+                        "http_api" => ListenerProtocol::HttpApi,
+                        bad => return Err(invalid(name, bad)),
+                    };
+                }
+                "socket_domain" => {
+                    listener.socket_domain = match v.text()? {
+                        "ipv4" => SocketDomain::Ipv4,
+                        "ipv6" => SocketDomain::Ipv6,
+                        bad => return Err(invalid(name, bad)),
+                    };
+                }
+                "max_connections" => listener.max_connections = v.nonnegative()?,
+                "max_qos" | "maximum_qos" => {
+                    listener.max_qos =
+                        v.range(0, 2, "'max_qos' must be between 0 and 2 inclusive.")? as u8;
+                }
+                "bind_interface" => {
+                    if !cfg!(target_os = "linux") {
+                        return Err(unsupported(name, "interface binding on this platform"));
+                    }
+                    listener.bind_interface = Some(v.string()?);
+                }
+                "capath" => listener.tls.capath = Some(v.path()?),
+                "certfile" => listener.tls.certfile = Some(v.path()?),
+                "keyfile" => listener.tls.keyfile = Some(v.path()?),
+                "ciphers" => listener.tls.ciphers = Some(v.string()?),
+                "ciphers_tls1.3" => listener.tls.ciphers_tls13 = Some(v.string()?),
+                "crlfile" => listener.tls.crlfile = Some(v.path()?),
+                "require_certificate" => listener.tls.require_certificate = v.boolean()?,
+                "use_identity_as_username" => {
+                    listener.tls.use_identity_as_username = v.boolean()?
+                }
+                "use_subject_as_username" => listener.tls.use_subject_as_username = v.boolean()?,
+                "use_username_as_clientid" => listener.use_username_as_clientid = v.boolean()?,
+                "disable_client_cert_date_checks" => {
+                    listener.tls.disable_client_cert_date_checks = v.boolean()?
+                }
+                "aws_iot_certificate" => listener.tls.aws_iot_certificate = v.boolean()?,
+                "aws_iot_jitr" => {
+                    let jitr = v.object()?;
+                    for key in jitr.keys() {
+                        if !matches!(key.as_str(), "sni" | "ca_certificate_id") {
+                            return Err(format!("Unknown 'aws_iot_jitr' member '{key}'.").into());
+                        }
+                    }
+                    let sni = required(jitr, "sni")?.string()?.to_ascii_lowercase();
+                    if !matches!(
+                        rustls::pki_types::ServerName::try_from(sni.as_str()),
+                        Ok(rustls::pki_types::ServerName::DnsName(_))
+                    ) {
+                        return Err("'aws_iot_jitr' requires a DNS hostname for SNI.".into());
+                    }
+                    let ca_certificate_id = required(jitr, "ca_certificate_id")?.string()?;
+                    if ca_certificate_id.len() != 64
+                        || !ca_certificate_id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err("'aws_iot_jitr' ca_certificate_id must be a lowercase SHA-256 fingerprint.".into());
+                    }
+                    listener.tls.aws_iot_jitr = Some(IotJitr {
+                        sni,
+                        ca_certificate_id,
+                    });
+                }
+                "aws_iot_websocket" => listener.aws_iot_websocket = Some(v.string()?),
+                "aws_iot_authorizer" => listener.aws_iot_authorizer = Some(v.string()?),
+                "aws_iot_domain" => {
+                    let domain = v.object()?;
+                    for key in domain.keys() {
+                        if !matches!(
+                            key.as_str(),
+                            "configuration_name"
+                                | "domain_name"
+                                | "server_certificate_arn"
+                                | "security_policy"
+                        ) {
+                            return Err(format!("Unknown 'aws_iot_domain' member '{key}'.").into());
+                        }
+                    }
+                    let read_required = |name| -> ParseResult<String> {
+                        required(domain, name)
+                            .and_then(Value::string)
+                            .map_err(|error| format!("'aws_iot_domain': {}", error.0).into())
+                    };
+                    let security_policy = member(domain, "security_policy")
+                        .map(Value::string)
+                        .transpose()
+                        .map_err(|error| format!("'aws_iot_domain': {}", error.0))?;
+                    listener.aws_iot_domain = Some(crate::IotListenerDomain {
+                        configuration_name: read_required("configuration_name")?,
+                        domain_name: read_required("domain_name")?,
+                        server_certificate_arn: read_required("server_certificate_arn")?,
+                        security_policy,
+                    });
+                }
+                "dhparamfile" => {
+                    // Kept as a deprecated compatibility member; no DH file is needed.
+                    v.path()?;
+                }
+                "tls_keyform" => match v.text()? {
+                    "pem" => (),
+                    "engine" => return Err(unsupported(name, "OpenSSL engine keys")),
+                    bad => return Err(invalid(name, bad)),
+                },
+                "psk_file" | "psk_hint" => return Err(unsupported(name, "TLS PSK")),
+                "tls_engine" | "tls_engine_kpass_sha1" => {
+                    return Err(unsupported(name, "OpenSSL engines"));
+                }
+                _ => return Err(format!("Unknown configuration variable '{name}'.").into()),
+            }
+        }
+        Ok(listener)
+    }
+
+    fn global(&mut self, v: Value<'_>) -> ParseResult<()> {
         let name = v.name;
         match name {
+            "include_dir"
+            | "per_listener_settings"
+            | "listeners"
+            | "cluster"
+            | "plugins"
+            | "bridges" => (),
+            "aws_iot_config" => {
+                let path = v.unique_string(self.config.aws_iot_config.is_some())?;
+                self.config.aws_iot_config = Some(path.into());
+            }
+            "auto_recover" if !self.auto_recover_seen => {
+                self.config.auto_recover = v.boolean()?;
+                self.auto_recover_seen = true;
+            }
+            "auto_recover_timeout" if self.config.auto_recover_timeout.is_none() => {
+                self.config.auto_recover_timeout = Some(Duration::from_millis(v.positive()?));
+            }
             "auto_recover" | "auto_recover_timeout" => {
-                let mut words = v.words().take_while(|word| !word.starts_with('#'));
-                let word = words.next().ok_or_else(|| empty(name))?;
-                if words.next().is_some() {
-                    return Err(format!("'{name}' requires one value.").into());
-                }
-                if name == "auto_recover" && !self.auto_recover_seen {
-                    self.config.auto_recover = v.boolean()?;
-                    self.auto_recover_seen = true;
-                } else if name == "auto_recover_timeout"
-                    && self.config.auto_recover_timeout.is_none()
-                {
-                    let millis = word
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|&millis| millis != 0)
-                        .ok_or_else(|| invalid(name, word))?;
-                    self.config.auto_recover_timeout = Some(Duration::from_millis(millis));
-                } else {
-                    return Err(format!("Duplicate '{name}' value in configuration.").into());
-                }
-            }
-            "listener" => {
-                let mut words = v.words();
-                let mut port_value = v;
-                port_value.name = "listener port";
-                let port = port_value.integer()?;
-                words.next();
-                let endpoint = words.next().filter(|word| !word.starts_with('#'));
-                // Mosquitto src/conf.c: config__read_file_core stores a port-zero
-                // endpoint as a Unix socket path, not a TCP bind hostname.
-                let (port, host, unix_socket_path) = if cfg!(unix) && port == 0 {
-                    let path = endpoint
-                        .and_then(|word| word.split('\0').next())
-                        .filter(|path| !path.is_empty())
-                        .ok_or("A listener with port 0 must provide a Unix socket path.")?;
-                    (0, None, Some(PathBuf::from(path)))
-                } else {
-                    (checked_port(port)?, endpoint.map(str::to_owned), None)
-                };
-                self.config.local_only = false;
-                *current = Some(self.push_listener(ListenerConfig {
-                    port,
-                    host,
-                    unix_socket_path,
-                    ..ListenerConfig::default()
-                }));
-            }
-            "port" | "bind_address" => {
-                // src/conf.c: config__read_file_core gives only `port` an alternative.
-                self.deprecated(
-                    name,
-                    if name == "port" {
-                        "Please use 'listener' instead."
-                    } else {
-                        ""
-                    },
-                );
-                let mut default = None;
-                let index = self.implicit_listener(&mut default, name);
-                *current = Some(index);
-                self.config.local_only = false;
-                let listener = &mut self.config.listeners[index];
-                if name == "port" {
-                    listener.port = checked_port(v.integer()?)?;
-                } else {
-                    let value = Value {
-                        name: "default listener bind_address",
-                        ..v
-                    };
-                    listener.host = Some(value.unique_string(listener.host.is_some())?);
-                }
-            }
-            "per_listener_settings" => {
-                self.deprecated(
-                    name,
-                    "Please see the documentation for how to achieve the same effect.",
-                );
-                if !self.config.per_listener_settings {
-                    let enable = v.boolean()?;
-                    if enable && self.security_seen {
-                        return Err(
-                            "per_listener_settings must be set before any other security settings."
-                                .into(),
-                        );
-                    }
-                    self.config.per_listener_settings = enable;
-                }
+                return Err(format!("Duplicate '{name}' value in configuration.").into());
             }
             "allow_anonymous"
             | "allow_zero_length_clientid"
             | "auto_id_prefix"
             | "password_file"
             | "acl_file" => {
+                if self.config.per_listener_settings {
+                    return Err(format!("Root '{name}' cannot be used with 'per_listener_settings' set to true; specify it on a listener.").into());
+                }
                 if name == "auto_id_prefix" {
                     self.deprecated(name, "Please use 'listener_auto_id_prefix' instead.");
                 }
-                let security = if self.config.per_listener_settings {
-                    let index = require_listener(*current, name)?;
-                    if name == "allow_anonymous" {
-                        self.config.notices.push("You are using the 'allow_anonymous' option with 'per_listener_settings true'. Please replace this with 'listener_allow_anonymous'.".into());
-                    }
-                    &mut self.config.listeners[index].security
-                } else {
-                    &mut self.config.security
-                };
-                self.security_seen = true;
-                match name {
-                    "allow_anonymous" => security.allow_anonymous = Some(v.boolean()?),
-                    "allow_zero_length_clientid" => {
-                        security.allow_zero_length_clientid = v.boolean()?
-                    }
-                    "auto_id_prefix" => {
-                        security.auto_id_prefix = Some(v.prefix(security.auto_id_prefix.is_some())?)
-                    }
-                    "password_file" => security.password_file = Some(v.path()?),
-                    "acl_file" => security.acl_file = Some(v.path()?),
-                    _ => unreachable!(),
-                }
-            }
-            "listener_allow_anonymous"
-            | "listener_auto_id_prefix"
-            | "mount_point"
-            | "accept_protocol_versions"
-            | "max_topic_alias"
-            | "max_topic_alias_broker"
-            | "cafile"
-            | "tls_version"
-            | "http_dir"
-            | "websockets_origin"
-            | "enable_proxy_protocol"
-            | "proxy_protocol_v2_require_tls" => {
-                let explicit = if name == "accept_protocol_versions" {
-                    current.filter(|index| Some(*index) != self.default_listener)
-                } else {
-                    *current
-                };
-                let index = require_listener(explicit, name)?;
-                let listener = &mut self.config.listeners[index];
-                match name {
-                    "listener_allow_anonymous" => {
-                        listener.security.allow_anonymous = Some(v.boolean()?)
-                    }
-                    "listener_auto_id_prefix" => {
-                        listener.security.auto_id_prefix =
-                            Some(v.prefix(listener.security.auto_id_prefix.is_some())?)
-                    }
-                    "mount_point" => {
-                        let mount = v.string()?;
-                        mqx_topic::validate_topic_name(&mount).map_err(|_| {
-                            ParseError(format!("Invalid 'mount_point' value ({mount}). Does it contain a wildcard character?"))
-                        })?;
-                        listener.mount_point = Some(mount);
-                    }
-                    "accept_protocol_versions" => {
-                        let mut versions = v
-                            .value
-                            .split([',', ' ', '\t'])
-                            .filter(|word| !word.is_empty())
-                            .peekable();
-                        if versions.peek().is_none() {
-                            return Err(empty(name));
-                        }
-                        listener.disable_protocol_v3 = true;
-                        listener.disable_protocol_v4 = true;
-                        listener.disable_protocol_v5 = true;
-                        for version in versions {
-                            match version {
-                                "3" => listener.disable_protocol_v3 = false,
-                                "4" => listener.disable_protocol_v4 = false,
-                                "5" => listener.disable_protocol_v5 = false,
-                                _ => (),
-                            }
-                        }
-                    }
-                    "max_topic_alias" | "max_topic_alias_broker" => {
-                        let maximum = v.range(
-                            0,
-                            i32::from(u16::MAX),
-                            &format!("Invalid '{name}' value in configuration."),
-                        )? as u16;
-                        if name == "max_topic_alias" {
-                            listener.max_topic_alias = maximum;
-                        } else {
-                            listener.max_topic_alias_broker = maximum;
-                        }
-                    }
-                    "cafile" => listener.tls.cafile = Some(v.path()?),
-                    "tls_version" => {
-                        let version = v.unique_string(!self.tls_version_seen.insert(index))?;
-                        listener.tls.version = match version.as_str() {
-                            "tlsv1.2" => TlsVersion::Tls12OrNewer,
-                            "tlsv1.3" => TlsVersion::Tls13,
-                            _ => {
-                                let error = format!("Unsupported tls_version \"{version}\".");
-                                return Err(error.into());
-                            }
-                        };
-                    }
-                    "websockets_origin" => listener.websockets_origins.push(v.string()?),
-                    "http_dir" => {
-                        let path = PathBuf::from(v.unique_string(listener.http_dir.is_some())?);
-                        listener.http_dir = Some(path.canonicalize().map_err(|error| {
-                            ParseError(format!(
-                                "Unable to resolve 'http_dir' '{}': {error}",
-                                path.display()
-                            ))
-                        })?);
-                    }
-                    "enable_proxy_protocol" => {
-                        listener.enable_proxy_protocol =
-                            Some(ProxyProtocol::try_from(v.integer()?).map_err(|_| {
-                                ParseError::from("enable_proxy_protocol must be 1 or 2.")
-                            })?);
-                    }
-                    "proxy_protocol_v2_require_tls" => {
-                        listener.proxy_protocol_v2_require_tls = v.boolean()?
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            "protocol"
-            | "socket_domain"
-            | "max_connections"
-            | "max_qos"
-            | "maximum_qos"
-            | "bind_interface"
-            | "capath"
-            | "certfile"
-            | "keyfile"
-            | "ciphers"
-            | "ciphers_tls1.3"
-            | "crlfile"
-            | "require_certificate"
-            | "use_identity_as_username"
-            | "use_subject_as_username"
-            | "use_username_as_clientid" => {
-                let index = self.implicit_listener(current, name);
-                let listener = &mut self.config.listeners[index];
-                match name {
-                    "protocol" => match v.word()? {
-                        "mqtt" => listener.protocol = ListenerProtocol::Mqtt,
-                        "websockets" => listener.protocol = ListenerProtocol::Websockets,
-                        "http_api" => listener.protocol = ListenerProtocol::HttpApi,
-                        value => return Err(invalid(name, value)),
-                    },
-                    "socket_domain" => {
-                        listener.socket_domain = match v.word()? {
-                            "ipv4" => SocketDomain::Ipv4,
-                            "ipv6" => SocketDomain::Ipv6,
-                            value => {
-                                return Err(format!(
-                                    "Invalid 'socket_domain' value '{value}' in configuration."
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                    "max_connections" => listener.max_connections = v.nonnegative()?,
-                    "max_qos" | "maximum_qos" => {
-                        listener.max_qos =
-                            v.range(0, 2, "'max_qos' must be between 0 and 2 inclusive.")? as u8
-                    }
-                    "bind_interface" => {
-                        if !cfg!(target_os = "linux") {
-                            return Err(unsupported(name, "interface binding on this platform"));
-                        }
-                        listener.bind_interface =
-                            Some(v.unique_string(listener.bind_interface.is_some())?);
-                    }
-                    "capath" => listener.tls.capath = Some(v.path()?),
-                    "certfile" => listener.tls.certfile = Some(v.path()?),
-                    "keyfile" => listener.tls.keyfile = Some(v.path()?),
-                    "ciphers" => listener.tls.ciphers = Some(v.string()?),
-                    "ciphers_tls1.3" => listener.tls.ciphers_tls13 = Some(v.string()?),
-                    "crlfile" => listener.tls.crlfile = Some(v.path()?),
-                    "require_certificate" => listener.tls.require_certificate = v.boolean()?,
-                    "use_identity_as_username" => {
-                        listener.tls.use_identity_as_username = v.boolean()?
-                    }
-                    "use_subject_as_username" => {
-                        listener.tls.use_subject_as_username = v.boolean()?
-                    }
-                    "use_username_as_clientid" => {
-                        listener.use_username_as_clientid = v.boolean()?
-                    }
-                    _ => unreachable!(),
-                }
+                security_option(&mut self.config.security, v)?;
             }
             "clientid_prefixes" => {
                 self.deprecated(name, "");
@@ -1064,21 +1192,26 @@ impl Parser {
                     "Note: It is recommended to replace `message_size_limit` with `max_packet_size`."
                         .into(),
                 );
-                let value = v.integer()? as u32;
-                if value > 268_435_455 {
+                let value = v.integer()?;
+                if !(0..=268_435_455).contains(&value) {
                     return Err(invalid(name, value));
                 }
                 self.config.limits.message_size_limit = value as usize;
             }
             "persistent_client_expiration" | "retain_max_age" => {
-                let value = v.word()?;
+                let allow_zero = name == "retain_max_age";
+                if allow_zero && v.json.as_u64() == Some(0) {
+                    self.config.limits.retain_max_age = None;
+                    return Ok(());
+                }
+                let value = v.text()?;
                 let limit = if name == "retain_max_age" {
                     &mut self.config.limits.retain_max_age
                 } else {
                     &mut self.config.limits.persistent_client_expiration
                 };
                 // MQExtended's opt-outs restore Mosquitto's no-expiry defaults.
-                if value == "never" || (name == "retain_max_age" && value == "0") {
+                if value == "never" || (allow_zero && value == "0") {
                     *limit = None;
                     return Ok(());
                 }
@@ -1091,15 +1224,16 @@ impl Parser {
                     Some(b'y') => 86400 * 365,
                     _ => 0,
                 };
-                let seconds = if unit == 0 {
-                    0
-                } else {
-                    i64::from(atoi(&value[..value.len() - 1])) * unit
-                };
-                if seconds <= 0 {
-                    return Err(format!("Invalid '{name}' duration in configuration.").into());
-                }
-                *limit = Some(Duration::from_secs(seconds as u64));
+                let seconds = value
+                    .get(..value.len() - 1)
+                    .filter(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                    .and_then(|amount| amount.checked_mul(unit))
+                    .filter(|&seconds| seconds != 0)
+                    .ok_or_else(|| format!("Invalid '{name}' duration in configuration."))?;
+                *limit = Some(Duration::from_secs(seconds));
             }
             "queue_qos0_messages" => self.config.limits.queue_qos0_messages = v.boolean()?,
             "retain_available" => self.config.limits.retain_available = v.boolean()?,
@@ -1115,8 +1249,7 @@ impl Parser {
             }
             "log_dest" => self.log_dest(v)?,
             "log_file_max_size" => {
-                let size = v.word()?;
-                self.config.log.file_max_size = size.parse().map_err(|_| invalid(name, size))?;
+                self.config.log.file_max_size = v.unsigned()?;
             }
             "log_type" => self.log_type(v)?,
             "connection_messages" => self.config.log.connection_messages = v.boolean()?,
@@ -1154,7 +1287,9 @@ impl Parser {
             }
             // Mosquitto src/conf.c: config__read_file_core only parses this
             // directive when built with libwebsockets.
-            "websockets_log_level" => {}
+            "websockets_log_level" => {
+                v.integer()?;
+            }
             "autosave_on_changes" => {
                 self.config.persistence.autosave_on_changes = v.boolean()?;
             }
@@ -1181,42 +1316,31 @@ impl Parser {
                         .into(),
                 );
             }
-            "dhparamfile" => self
-                .config
-                .notices
-                .push("Warning: dhparamfile is no longer required.".into()),
-            "retry_interval" => self
-                .config
-                .notices
-                .push("Warning: The 'retry_interval' option is no longer available.".into()),
+            "dhparamfile" => {
+                v.path()?;
+                self.config
+                    .notices
+                    .push("Warning: dhparamfile is no longer required.".into());
+            }
+            "retry_interval" => {
+                v.integer()?;
+                self.config
+                    .notices
+                    .push("Warning: The 'retry_interval' option is no longer available.".into());
+            }
             "memory_limit" => {
-                // Mosquitto's conf__parse_ssize_t uses atol, unlike ordinary integers.
-                let value = decimal_prefix(v.word()?).unwrap_or(0);
-                if value < 0 {
-                    return Err(invalid(name, value));
-                }
+                let value = v.unsigned()?;
                 if value > 0 {
                     return Err(unsupported(name, "a process-wide allocation limit"));
                 }
             }
             "enable_control_api" => self.config.enable_control_api = v.boolean()?,
-            "disable_client_cert_date_checks" => {
-                let index = require_listener(*current, name)?;
-                self.config.listeners[index]
-                    .tls
-                    .disable_client_cert_date_checks = v.boolean()?;
+            "port" | "bind_address" => {
+                return Err(format!(
+                    "Set '{name}' on an explicit listener using 'port' or 'host'."
+                )
+                .into());
             }
-            "tls_keyform" => {
-                if v.string()? == "engine" {
-                    return Err(unsupported(name, "OpenSSL engine keys"));
-                }
-                self.implicit_listener(current, name);
-            }
-            "psk_file" | "psk_hint" => return Err(unsupported(name, "TLS PSK")),
-            "tls_engine" | "tls_engine_kpass_sha1" => {
-                return Err(unsupported(name, "OpenSSL engines"));
-            }
-            _ if plugin::is_directive(name) => self.plugin_directive(v, *current, plugin)?,
             _ => return Err(format!("Unknown configuration variable '{name}'.").into()),
         }
         Ok(())
@@ -1230,70 +1354,70 @@ impl Parser {
     }
 
     fn log_dest(&mut self, v: Value<'_>) -> ParseResult<()> {
-        let dest = v.word()?;
         if !self.log_dest_seen {
             self.log_dest_seen = true;
             self.config.log.destinations.clear();
         }
-        let dest = match dest {
-            "none" => {
-                self.config.log.destinations.clear();
-                return Ok(());
-            }
-            "stderr" => LogDestination::Stderr,
-            "stdout" => LogDestination::Stdout,
-            "syslog" => LogDestination::Syslog,
-            "topic" => LogDestination::Topic,
-            "dlt" => LogDestination::Dlt,
-            "file" => {
+        for json in v.array()? {
+            let value = Value::new(v.name, json);
+            let dest = if json.is_object() {
+                let file = value.object()?;
+                let path = required(file, "file")?.path()?;
+                if file.len() != 1 {
+                    return Err("'log_dest' file object may contain only 'file'.".into());
+                }
                 if self.log_file_seen {
                     return Err("Duplicate \"log_dest file\" value.".into());
                 }
                 self.log_file_seen = true;
-                let rest = v
-                    .value
-                    .trim_start_matches(' ')
-                    .strip_prefix("file")
-                    .expect("first word is file");
-                let path = rest.trim_start_matches([' ', '\t']);
-                if path.is_empty() {
-                    return Err("Empty \"log_dest file\" value in configuration.".into());
+                LogDestination::File(path)
+            } else {
+                match value.text()? {
+                    "none" => {
+                        self.config.log.destinations.clear();
+                        continue;
+                    }
+                    "stderr" => LogDestination::Stderr,
+                    "stdout" => LogDestination::Stdout,
+                    "syslog" => LogDestination::Syslog,
+                    "topic" => LogDestination::Topic,
+                    "dlt" => LogDestination::Dlt,
+                    bad => return Err(invalid(v.name, bad)),
                 }
-                LogDestination::File(path.into())
-            }
-            _ => return Err(invalid(v.name, dest)),
-        };
-        self.config.log.destinations.insert(dest);
+            };
+            self.config.log.destinations.insert(dest);
+        }
         Ok(())
     }
 
     fn log_type(&mut self, v: Value<'_>) -> ParseResult<()> {
-        let kind = v.word()?;
         if !self.log_type_seen {
             self.log_type_seen = true;
             self.config.log.types.clear();
         }
-        let kind = match kind {
-            "none" => {
-                self.config.log.types.clear();
-                return Ok(());
-            }
-            "all" => {
-                self.config.log.verbose();
-                return Ok(());
-            }
-            "error" => LogType::Error,
-            "warning" => LogType::Warning,
-            "notice" => LogType::Notice,
-            "information" => LogType::Information,
-            "debug" => LogType::Debug,
-            "subscribe" => LogType::Subscribe,
-            "unsubscribe" => LogType::Unsubscribe,
-            "internal" => LogType::Internal,
-            "websockets" => LogType::Websockets,
-            _ => return Err(invalid(v.name, kind)),
-        };
-        self.config.log.types.insert(kind);
+        for json in v.array()? {
+            let kind = match Value::new(v.name, json).text()? {
+                "none" => {
+                    self.config.log.types.clear();
+                    continue;
+                }
+                "all" => {
+                    self.config.log.verbose();
+                    continue;
+                }
+                "error" => LogType::Error,
+                "warning" => LogType::Warning,
+                "notice" => LogType::Notice,
+                "information" => LogType::Information,
+                "debug" => LogType::Debug,
+                "subscribe" => LogType::Subscribe,
+                "unsubscribe" => LogType::Unsubscribe,
+                "internal" => LogType::Internal,
+                "websockets" => LogType::Websockets,
+                bad => return Err(invalid(v.name, bad)),
+            };
+            self.config.log.types.insert(kind);
+        }
         Ok(())
     }
 }
@@ -1323,177 +1447,173 @@ struct ClusterSection {
 }
 
 impl ClusterSection {
-    fn directive(&mut self, value: Value<'_>) -> ParseResult<()> {
-        let name = value.name;
-        let positive = |word: &str| -> ParseResult<u64> {
-            word.parse()
-                .ok()
-                .filter(|number| *number > 0)
-                .ok_or_else(|| invalid(name, word))
-        };
-        let duration = |word| positive(word).map(Duration::from_millis);
-        let address = |word: &str| -> ParseResult<SocketAddr> {
-            word.parse::<SocketAddr>()
+    fn apply(&mut self, value: Value<'_>) -> ParseResult<()> {
+        fn address(value: Value<'_>) -> ParseResult<SocketAddr> {
+            let text = value.text()?;
+            text.parse::<SocketAddr>()
                 .ok()
                 .filter(|addr| addr.port() != 0)
-                .ok_or_else(|| invalid(name, word))
-        };
-        let path = match name {
-            "cluster_data_dir" => Some(&mut self.data_dir),
-            "cluster_cafile" => Some(&mut self.cafile),
-            "cluster_certfile" => Some(&mut self.certfile),
-            "cluster_keyfile" => Some(&mut self.keyfile),
-            _ => None,
-        };
-        if let Some(path) = path {
-            *path = Some(PathBuf::from(value.unique_string(path.is_some())?));
-            return Ok(());
+                .ok_or_else(|| invalid(value.name, text))
         }
-        if name == "cluster_kubernetes_rollout" {
-            if self.kubernetes_rollout.is_some() {
-                return Err(format!("Duplicate '{name}' value in configuration.").into());
-            }
-            let mut unique = BTreeSet::new();
-            let names = value
-                .words()
-                .take_while(|word| !word.starts_with('#'))
-                .map(|word| {
-                    // Leave room for the "-0" Pod suffix.
-                    if !valid_dns_label(word, 61) || !unique.insert(word) {
-                        return Err(invalid(name, word));
+
+        for (name, json) in value.object()? {
+            let v = Value::new(name, json);
+            let duration = || v.positive().map(Duration::from_millis);
+            match v.name {
+                "data_dir" | "cafile" | "certfile" | "keyfile" => {
+                    let field = match v.name {
+                        "data_dir" => &mut self.data_dir,
+                        "cafile" => &mut self.cafile,
+                        "certfile" => &mut self.certfile,
+                        _ => &mut self.keyfile,
+                    };
+                    *field = Some(v.unique_string(field.is_some())?.into());
+                }
+                "node_id" if self.node_id.is_none() => self.node_id = Some(v.positive()?),
+                "bind" if self.bind.is_none() => self.bind = Some(address(v)?),
+                "join" if self.join.is_none() => self.join = Some(v.boolean()?),
+                "membership_generation" if self.membership_generation.is_none() => {
+                    self.membership_generation = Some(v.unsigned()?);
+                }
+                "state_format" if self.state_format.is_none() => {
+                    self.state_format =
+                        Some(v.range(1, 2, "'state_format' must be 1 or 2.")? as u16);
+                }
+                "qos1_replay_batch" if self.qos1_replay_batch.is_none() => {
+                    self.qos1_replay_batch = Some(v.boolean()?);
+                }
+                "peers" => {
+                    for (key, json) in v.object()? {
+                        let id = key
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&id| id > 0 && key.bytes().all(|byte| byte.is_ascii_digit()))
+                            .ok_or_else(|| invalid("peers node id", key))?;
+                        let addr = address(Value::new(key, json))?;
+                        if addr.ip().is_unspecified() {
+                            return Err(format!("'peers' address {addr} must be routable.").into());
+                        }
+                        if self.peers.contains_key(&id) {
+                            return Err(format!("Duplicate 'peers' node id {id}.").into());
+                        }
+                        if self.peers.values().any(|other| *other == addr) {
+                            return Err(format!("Duplicate 'peers' address {addr}.").into());
+                        }
+                        self.peers.insert(id, addr);
                     }
-                    Ok(word.to_owned())
-                })
-                .collect::<ParseResult<Vec<_>>>()?;
-            if names.is_empty() {
-                return Err(empty(name));
-            }
-            self.kubernetes_rollout = Some(names);
-            return Ok(());
-        }
-        let count = match name {
-            "cluster_peer" | "cluster_election_timeout" => 2,
-            "cluster_node_id"
-            | "cluster_bind"
-            | "cluster_join"
-            | "cluster_membership_generation"
-            | "cluster_state_format"
-            | "cluster_qos1_replay_batch"
-            | "cluster_heartbeat_interval"
-            | "cluster_lease_interval"
-            | "cluster_lease_timeout"
-            | "cluster_request_timeout"
-            | "cluster_insecure_plaintext"
-            | "cluster_max_snapshot_size"
-            | "cluster_storage_reserve" => 1,
-            _ => return Err(format!("Unknown configuration variable '{name}'.").into()),
-        };
-        let mut words = value.words().take_while(|word| !word.starts_with('#'));
-        let first = words.next().ok_or_else(|| empty(name))?;
-        let second = words.next();
-        if second.is_some() != (count == 2) || words.next().is_some() {
-            return Err(format!("'{name}' requires {count} value(s).").into());
-        }
-        let duplicate = || ParseError(format!("Duplicate '{name}' value in configuration."));
-        match name {
-            "cluster_node_id" if self.node_id.is_none() => self.node_id = Some(positive(first)?),
-            "cluster_bind" if self.bind.is_none() => self.bind = Some(address(first)?),
-            "cluster_join" if self.join.is_none() => self.join = Some(value.boolean()?),
-            "cluster_membership_generation" if self.membership_generation.is_none() => {
-                self.membership_generation = Some(first.parse().map_err(|_| invalid(name, first))?);
-            }
-            "cluster_state_format" if self.state_format.is_none() => {
-                self.state_format = Some(match first {
-                    "1" => 1,
-                    "2" => 2,
-                    _ => return Err(invalid(name, first)),
-                });
-            }
-            "cluster_qos1_replay_batch" if self.qos1_replay_batch.is_none() => {
-                self.qos1_replay_batch = Some(value.boolean()?);
-            }
-            "cluster_peer" => {
-                let id = positive(first)?;
-                let addr = address(second.expect("two arguments"))?;
-                if addr.ip().is_unspecified() {
-                    return Err(format!("'cluster_peer' address {addr} must be routable.").into());
                 }
-                if self.peers.contains_key(&id) {
-                    return Err(format!("Duplicate 'cluster_peer' node id {id}.").into());
+                "kubernetes_rollout" if self.kubernetes_rollout.is_none() => {
+                    let mut unique = BTreeSet::new();
+                    let names = v
+                        .array()?
+                        .iter()
+                        .map(|json| {
+                            let text = Value::new(name, json).text()?;
+                            // Leave room for the "-0" Pod suffix.
+                            if !valid_dns_label(text, 61) || !unique.insert(text) {
+                                return Err(invalid(name, text));
+                            }
+                            Ok(text.to_owned())
+                        })
+                        .collect::<ParseResult<Vec<_>>>()?;
+                    if names.is_empty() {
+                        return Err(empty(name));
+                    }
+                    self.kubernetes_rollout = Some(names);
                 }
-                if self.peers.values().any(|other| *other == addr) {
-                    return Err(format!("Duplicate 'cluster_peer' address {addr}.").into());
+                "heartbeat_interval" if self.heartbeat.is_none() => {
+                    self.heartbeat = Some(duration()?)
                 }
-                self.peers.insert(id, addr);
-            }
-            "cluster_heartbeat_interval" if self.heartbeat.is_none() => {
-                self.heartbeat = Some(duration(first)?)
-            }
-            "cluster_election_timeout" if self.election.is_none() => {
-                self.election = Some((duration(first)?, duration(second.expect("two arguments"))?));
-            }
-            "cluster_lease_interval" if self.lease_interval.is_none() => {
-                self.lease_interval = Some(duration(first)?)
-            }
-            "cluster_lease_timeout" if self.lease_timeout.is_none() => {
-                self.lease_timeout = Some(duration(first)?)
-            }
-            "cluster_request_timeout" if self.request_timeout.is_none() => {
-                self.request_timeout = Some(duration(first)?)
-            }
-            "cluster_insecure_plaintext" if self.insecure_plaintext.is_none() => {
-                self.insecure_plaintext = Some(value.boolean()?);
-            }
-            "cluster_max_snapshot_size" if self.max_snapshot_size.is_none() => {
-                let size = first.parse().map_err(|_| invalid(name, first))?;
-                if !(1..=MAX_SNAPSHOT_SIZE).contains(&size) {
-                    return Err(format!(
-                        "'{name}' must be between 1 and {MAX_SNAPSHOT_SIZE} bytes."
-                    )
-                    .into());
+                "election_timeout" if self.election.is_none() => {
+                    let [min, max] = v.array()? else {
+                        return Err(
+                            "'election_timeout' requires [minimum, maximum] in milliseconds."
+                                .into(),
+                        );
+                    };
+                    self.election = Some((
+                        Duration::from_millis(Value::new(name, min).positive()?),
+                        Duration::from_millis(Value::new(name, max).positive()?),
+                    ));
                 }
-                self.max_snapshot_size = Some(size);
+                "lease_interval" if self.lease_interval.is_none() => {
+                    self.lease_interval = Some(duration()?)
+                }
+                "lease_timeout" if self.lease_timeout.is_none() => {
+                    self.lease_timeout = Some(duration()?)
+                }
+                "request_timeout" if self.request_timeout.is_none() => {
+                    self.request_timeout = Some(duration()?)
+                }
+                "insecure_plaintext" if self.insecure_plaintext.is_none() => {
+                    self.insecure_plaintext = Some(v.boolean()?)
+                }
+                "max_snapshot_size" if self.max_snapshot_size.is_none() => {
+                    let size = v.positive()?;
+                    if size > MAX_SNAPSHOT_SIZE {
+                        return Err(format!(
+                            "'{name}' must be between 1 and {MAX_SNAPSHOT_SIZE} bytes."
+                        )
+                        .into());
+                    }
+                    self.max_snapshot_size = Some(size);
+                }
+                "storage_reserve" if self.storage_reserve.is_none() => {
+                    let size = v.unsigned()?;
+                    if size > MAX_STORAGE_RESERVE {
+                        return Err(format!(
+                            "'{name}' must be between 0 and {MAX_STORAGE_RESERVE} bytes."
+                        )
+                        .into());
+                    }
+                    self.storage_reserve = Some(size);
+                }
+                "node_id"
+                | "bind"
+                | "join"
+                | "membership_generation"
+                | "state_format"
+                | "qos1_replay_batch"
+                | "kubernetes_rollout"
+                | "heartbeat_interval"
+                | "election_timeout"
+                | "lease_interval"
+                | "lease_timeout"
+                | "request_timeout"
+                | "insecure_plaintext"
+                | "max_snapshot_size"
+                | "storage_reserve" => {
+                    return Err(format!("Duplicate '{name}' value in configuration.").into());
+                }
+                _ => return Err(format!("Unknown configuration variable '{name}'.").into()),
             }
-            "cluster_storage_reserve" if self.storage_reserve.is_none() => {
-                let size = first
-                    .parse()
-                    .ok()
-                    .filter(|size| *size <= MAX_STORAGE_RESERVE)
-                    .ok_or_else(|| {
-                        format!("'{name}' must be between 0 and {MAX_STORAGE_RESERVE} bytes.")
-                    })?;
-                self.storage_reserve = Some(size);
-            }
-            _ => return Err(duplicate()),
         }
         Ok(())
     }
 
     fn finish(self) -> ParseResult<ClusterConfig> {
         let requires = |option| ParseError(format!("Cluster configuration requires '{option}'."));
-        let id = self.node_id.ok_or_else(|| requires("cluster_node_id"))?;
-        let bind = self.bind.ok_or_else(|| requires("cluster_bind"))?;
-        let data_dir = self.data_dir.ok_or_else(|| requires("cluster_data_dir"))?;
+        let id = self.node_id.ok_or_else(|| requires("node_id"))?;
+        let bind = self.bind.ok_or_else(|| requires("bind"))?;
+        let data_dir = self.data_dir.ok_or_else(|| requires("data_dir"))?;
         let join = self.join.unwrap_or(false);
         let generation = self.membership_generation.unwrap_or(0);
         if (join || generation == 0) && !self.peers.contains_key(&id) {
-            return Err(format!(
-                "Cluster configuration requires a 'cluster_peer' entry for node {id}."
-            )
-            .into());
+            return Err(
+                format!("Cluster configuration requires a 'peers' entry for node {id}.").into(),
+            );
         }
         if self.peers.is_empty() || (join && self.peers.len() < 2) {
-            return Err("Cluster configuration requires peers, including an existing seed for 'cluster_join true'.".into());
+            return Err("Cluster configuration requires peers, including an existing seed when 'join' is true.".into());
         }
         if self.state_format == Some(1) && (join || generation != 0) {
-            return Err("Dynamic membership requires 'cluster_state_format 2'.".into());
+            return Err("Dynamic membership requires 'state_format' 2.".into());
         }
         let allow_plaintext = self.insecure_plaintext == Some(true);
         let security = match (self.cafile, self.certfile, self.keyfile) {
             (Some(_), Some(_), Some(_)) if allow_plaintext => {
                 return Err(
-                    "'cluster_insecure_plaintext true' cannot be used with cluster TLS files."
-                        .into(),
+                    "'insecure_plaintext' cannot be enabled with cluster TLS files.".into(),
                 );
             }
             (Some(ca_file), Some(cert_file), Some(key_file)) => ClusterSecurity::Tls {
@@ -1504,15 +1624,17 @@ impl ClusterSection {
             (None, None, None) if allow_plaintext => {
                 // A plaintext opt-in is not an opt-in to exposing it on every interface.
                 if bind.ip().to_canonical().is_unspecified() {
-                    return Err("A wildcard 'cluster_bind' requires cluster TLS.".into());
+                    return Err("A wildcard 'bind' requires cluster TLS.".into());
                 }
                 ClusterSecurity::InsecurePlaintext
             }
             (None, None, None) => {
-                return Err("Cluster transport requires 'cluster_cafile', 'cluster_certfile', and 'cluster_keyfile'. Use peer certificates with Common Name mqx-node-<id>, or explicitly set 'cluster_insecure_plaintext true' on an isolated network.".into());
+                return Err("Cluster transport requires 'cafile', 'certfile', and 'keyfile'. Use peer certificates with Common Name mqx-node-<id>, or explicitly set 'insecure_plaintext' to true on an isolated network.".into());
             }
             _ => {
-                return Err("Cluster TLS requires 'cluster_cafile', 'cluster_certfile', and 'cluster_keyfile' together.".into());
+                return Err(
+                    "Cluster TLS requires 'cafile', 'certfile', and 'keyfile' together.".into(),
+                );
             }
         };
         let mut config = ClusterConfig::new(id, bind, self.peers, data_dir, security);
@@ -1529,13 +1651,10 @@ impl ClusterSection {
             config.election_timeout_max = max;
         }
         if config.election_timeout_min >= config.election_timeout_max {
-            return Err("'cluster_election_timeout' minimum must be less than its maximum.".into());
+            return Err("'election_timeout' minimum must be less than its maximum.".into());
         }
         if config.election_timeout_min <= config.heartbeat_interval {
-            return Err(
-                "'cluster_election_timeout' minimum must exceed 'cluster_heartbeat_interval'."
-                    .into(),
-            );
+            return Err("'election_timeout' minimum must exceed 'heartbeat_interval'.".into());
         }
         if let Some(interval) = self.lease_interval {
             config.lease_interval = interval;
@@ -1544,7 +1663,7 @@ impl ClusterSection {
             config.lease_timeout = timeout;
         }
         if config.lease_timeout <= config.lease_interval {
-            return Err("'cluster_lease_timeout' must exceed 'cluster_lease_interval'.".into());
+            return Err("'lease_timeout' must exceed 'lease_interval'.".into());
         }
         if let Some(timeout) = self.request_timeout {
             config.request_timeout = timeout;
@@ -1557,105 +1676,20 @@ impl ClusterSection {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Value<'a> {
-    name: &'a str,
-    value: &'a str,
-}
-
-impl<'a> Value<'a> {
-    fn words(self) -> impl Iterator<Item = &'a str> {
-        self.value.split(' ').filter(|word| !word.is_empty())
-    }
-
-    fn word(self) -> ParseResult<&'a str> {
-        self.words().next().ok_or_else(|| empty(self.name))
-    }
-
-    // Mosquitto src/conf.c: conf__parse_bool/conf__parse_int/conf__parse_string.
-    // Only space separates tokens; strtol skips leading ASCII whitespace and uses base zero.
-    fn boolean(self) -> ParseResult<bool> {
-        match self.word()? {
-            "false" | "0" => Ok(false),
-            "true" | "1" => Ok(true),
-            value => Err(invalid(self.name, value)),
+fn security_option(security: &mut SecurityConfig, value: Value<'_>) -> ParseResult<()> {
+    match value.name {
+        "allow_anonymous" | "listener_allow_anonymous" => {
+            security.allow_anonymous = Some(value.boolean()?)
         }
-    }
-
-    fn integer(self) -> ParseResult<i32> {
-        let word = self.word()?.trim_start_matches(c_space);
-        let (negative, digits) = if let Some(digits) = word.strip_prefix('-') {
-            (true, digits)
-        } else {
-            (false, word.strip_prefix('+').unwrap_or(word))
-        };
-        let (base, digits) = if let Some(digits) = digits
-            .strip_prefix("0x")
-            .or_else(|| digits.strip_prefix("0X"))
-        {
-            (16, digits)
-        } else if digits.starts_with('0') {
-            (8, digits)
-        } else {
-            (10, digits)
-        };
-        if digits.is_empty() || !digits.bytes().all(|byte| char::from(byte).is_digit(base)) {
-            return Err(format!("'{}' value not a number.", self.name).into());
+        "allow_zero_length_clientid" => security.allow_zero_length_clientid = value.boolean()?,
+        "auto_id_prefix" | "listener_auto_id_prefix" => {
+            security.auto_id_prefix = Some(value.prefix(security.auto_id_prefix.is_some())?);
         }
-        let out_of_range = || ParseError(format!("'{}' value out of range.", self.name));
-        let absolute = i64::from_str_radix(digits, base).map_err(|_| out_of_range())?;
-        i32::try_from(if negative { -absolute } else { absolute }).map_err(|_| out_of_range())
+        "password_file" => security.password_file = Some(value.path()?),
+        "acl_file" => security.acl_file = Some(value.path()?),
+        _ => unreachable!("checked security member"),
     }
-
-    fn range(self, min: i32, max: i32, message: &str) -> ParseResult<i32> {
-        let value = self.integer()?;
-        if (min..=max).contains(&value) {
-            Ok(value)
-        } else {
-            Err(message.into())
-        }
-    }
-
-    fn uint16(self) -> ParseResult<u16> {
-        let value = self.integer()?;
-        u16::try_from(value).map_err(|_| invalid(self.name, value))
-    }
-
-    fn nonnegative(self) -> ParseResult<usize> {
-        Ok(self.integer()?.max(0) as usize)
-    }
-
-    fn string(self) -> ParseResult<String> {
-        self.unique_string(false)
-    }
-
-    fn unique_string(self, defined: bool) -> ParseResult<String> {
-        if defined && !self.value.is_empty() {
-            return Err(format!("Duplicate '{}' value in configuration.", self.name).into());
-        }
-        let value = self.value.trim_matches(c_space);
-        if value.is_empty() {
-            return Err(empty(self.name));
-        }
-        if value.len() > usize::from(u16::MAX)
-            || mqx_codec::validate_utf8(value.as_bytes()).is_err()
-        {
-            return Err("Malformed UTF-8 in configuration.".into());
-        }
-        Ok(value.into())
-    }
-
-    fn path(self) -> ParseResult<PathBuf> {
-        self.string().map(PathBuf::from)
-    }
-
-    fn prefix(self, defined: bool) -> ParseResult<String> {
-        let prefix = self.unique_string(defined)?;
-        if prefix.len() > 50 {
-            return Err(format!("'{}' length must be <= 50.", self.name).into());
-        }
-        Ok(prefix)
-    }
+    Ok(())
 }
 
 fn c_space(ch: char) -> bool {
@@ -1702,10 +1736,23 @@ fn decimal_prefix(s: &str) -> Option<i64> {
     }))
 }
 
-fn checked_port(port: i32) -> ParseResult<u16> {
-    match u16::try_from(port) {
-        Ok(port) if port != 0 => Ok(port),
-        _ => Err(invalid("port", port)),
+fn read_file(path: &Path) -> Result<Vec<u8>, ServerError> {
+    fs::read(path).map_err(|source| ServerError::File {
+        operation: "Unable to open config file",
+        path: path.into(),
+        source,
+    })
+}
+
+fn read_document(input: &[u8], path: &Path) -> Result<Object, ServerError> {
+    let Unique(json) = serde_json::from_slice(input).map_err(|error| ServerError::Config {
+        path: path.into(),
+        line: error.line().max(1),
+        message: format!("Invalid JSON configuration: {error}"),
+    })?;
+    match json {
+        Json::Object(object) => Ok(object),
+        _ => Err(ParseError("The configuration must be a JSON object.".into()).at_scope(path, "$")),
     }
 }
 
@@ -1718,8 +1765,11 @@ fn include_files(path: &Path) -> Result<Vec<PathBuf>, ServerError> {
     let mut files = Vec::new();
     for entry in fs::read_dir(path).map_err(fail)? {
         let entry = entry.map_err(fail)?;
-        if entry.path().extension() == Some(OsStr::new("conf")) {
-            files.push(entry.path());
+        let path = entry.path();
+        if path.extension() == Some(OsStr::new("json"))
+            && !entry.file_type().map_err(fail)?.is_dir()
+        {
+            files.push(path);
         }
     }
     // Mosquitto src/conf_includedir.c: scmp_p compares case-insensitively, then case, *per byte*.
@@ -1750,12 +1800,12 @@ impl<T: Into<String>> From<T> for ParseError {
 }
 
 impl ParseError {
-    fn at(self, path: &Path, line: usize) -> ServerError {
-        ServerError::Config {
-            path: path.into(),
-            line,
-            message: format!("Error: {}", self.0),
-        }
+    fn at_scope(self, path: &Path, scope: &str) -> ServerError {
+        ServerError::Arguments(format!(
+            "Error: {} (at {}, {scope})",
+            self.0,
+            path.display()
+        ))
     }
 }
 
@@ -1772,10 +1822,4 @@ fn unsupported(name: &str, feature: &str) -> ParseError {
         "Unsupported configuration directive '{name}': MQExtended does not implement {feature}."
     )
     .into()
-}
-
-fn require_listener(current: Option<usize>, name: &str) -> ParseResult<usize> {
-    current.ok_or_else(|| {
-        format!("The '{name}' option requires a listener to be defined first.").into()
-    })
 }

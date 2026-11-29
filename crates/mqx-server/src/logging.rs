@@ -789,7 +789,10 @@ mod tests {
 
     #[test]
     fn dlt_and_none_do_not_enable_stderr_or_topics_in_this_build() {
-        for destinations in ["log_dest dlt\n", "log_dest stderr\nlog_dest none\n"] {
+        for destinations in [
+            r#"{"log_dest":["dlt"]}"#,
+            r#"{"log_dest":["stderr","none"]}"#,
+        ] {
             let log = crate::ServerConfig::parse(destinations).unwrap().log;
             assert!(!Sinks::new(&log).enabled(LogType::Error));
         }
@@ -799,12 +802,12 @@ mod tests {
     fn file_rotation_limit_defaults_to_64_mib_and_accepts_byte_counts() {
         assert_eq!(LogConfig::default().file_max_size, 64 * 1024 * 1024);
         for size in [0, 127, u64::MAX] {
-            let log = crate::ServerConfig::parse(&format!("log_file_max_size {size}\n"))
+            let log = crate::ServerConfig::parse(&format!(r#"{{"log_file_max_size":{size}}}"#))
                 .unwrap()
                 .log;
             assert_eq!(log.file_max_size, size);
         }
-        assert!(crate::ServerConfig::parse("log_file_max_size -1\n").is_err());
+        assert!(crate::ServerConfig::parse(r#"{"log_file_max_size":-1}"#).is_err());
     }
 
     fn file_sink(path: &Path, max_size: u64) -> LogFile {
@@ -967,7 +970,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The original basename fits NAME_MAX, but not with the appended timestamp.
         let path = dir.path().join("l".repeat(255));
-        let config = crate::ServerConfig::parse("log_dest topic\nlog_timestamp false\n")
+        let config = crate::ServerConfig::parse(r#"{"log_dest":["topic"],"log_timestamp":false}"#)
             .unwrap()
             .log;
         let mut sinks = Sinks::new(&config);
@@ -1032,7 +1035,9 @@ mod tests {
         receiver
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let log = crate::ServerConfig::parse("log_facility 7\n").unwrap().log;
+        let log = crate::ServerConfig::parse(r#"{"log_facility":7}"#)
+            .unwrap()
+            .log;
         let time = Local
             .with_ymd_and_hms(2026, 1, 2, 3, 4, 5)
             .single()

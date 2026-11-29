@@ -13,6 +13,7 @@ use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
+use serde_json::{Value, json};
 use tokio::{
     net::{TcpStream, UnixDatagram},
     process::{Child, Command},
@@ -81,7 +82,19 @@ fn listen_address() -> SocketAddr {
         .unwrap()
 }
 
-fn config(address: SocketAddr) -> String {
+fn config(address: SocketAddr, overrides: Value) -> Value {
+    let mut config = json!({
+        "user":"root", "listeners":[{"port":address.port(),"host":"127.0.0.1"}],
+        "allow_anonymous":true,"sys_interval":0,
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(overrides.as_object().unwrap().clone());
+    config
+}
+
+fn reference_config(address: SocketAddr) -> String {
     format!(
         "user root\nlistener {} 127.0.0.1\nallow_anonymous true\nsys_interval 0\n",
         address.port()
@@ -99,11 +112,15 @@ async fn broker_raises_nofile_soft_limit_to_the_inherited_hard_limit() {
     let dir = tempfile::tempdir().unwrap();
     let notify_path = dir.path().join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
-    fs::write(dir.path().join("broker.conf"), config(listen_address())).unwrap();
+    fs::write(
+        dir.path().join("broker.json"),
+        config(listen_address(), json!({})).to_string(),
+    )
+    .unwrap();
     let mut child = command("/bin/sh", dir.path())
         .arg("-c")
         .arg(format!("ulimit -Sn 32 && ulimit -Hn {hard} && exec \"$@\""))
-        .args(["sh", BIN, "-c", "broker.conf"])
+        .args(["sh", BIN, "-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .spawn()
         .unwrap();
@@ -127,17 +144,18 @@ async fn ready_follows_pid_file_and_listeners_and_no_stopping_packet_is_sent() {
     let notify = UnixDatagram::bind(&notify_path).unwrap();
     let address = listen_address();
     let pid_file = dir.path().join("broker.pid");
-    let path = dir.path().join("broker.conf");
+    let path = dir.path().join("broker.json");
     fs::write(
         &path,
-        format!(
-            "{}pid_file broker.pid\nlog_dest stdout\nlog_type all\n",
-            config(address)
-        ),
+        config(
+            address,
+            json!({"pid_file":"broker.pid","log_dest":["stdout"],"log_type":["all"]}),
+        )
+        .to_string(),
     )
     .unwrap();
     let mut child = command(BIN, dir.path())
-        .args(["-q", "-v", "-c", "broker.conf"])
+        .args(["-q", "-v", "-c", "broker.json"])
         .env("UMASK_SET", "0027")
         .env("NOTIFY_SOCKET", &notify_path)
         .stdout(Stdio::piped())
@@ -179,15 +197,18 @@ async fn daemon_child_detaches_redirects_descriptors_and_keeps_cwd_and_umask() {
     let pid_file = dir.path().join("broker.pid");
     let log_file = dir.path().join("broker.log");
     fs::write(
-        dir.path().join("broker.conf"),
-        format!(
-            "{}pid_file broker.pid\nlog_dest stdout\nlog_dest stderr\nlog_dest file broker.log\n",
-            config(address)
-        ),
+        dir.path().join("broker.json"),
+        config(
+            address,
+            json!({
+                "pid_file":"broker.pid","log_dest":["stdout","stderr",{"file":"broker.log"}],
+            }),
+        )
+        .to_string(),
     )
     .unwrap();
     let parent = command(BIN, dir.path())
-        .args(["--daemon", "-c", "broker.conf"])
+        .args(["--daemon", "-c", "broker.json"])
         .env("UMASK_SET", "0077")
         .env("NOTIFY_SOCKET", &notify_path)
         .stdout(Stdio::piped())
@@ -228,11 +249,14 @@ async fn daemon_child_detaches_redirects_descriptors_and_keeps_cwd_and_umask() {
 async fn invalid_umask_and_pid_file_fail_before_logging_or_listeners() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
-        dir.path().join("broker.conf"),
-        format!(
-            "{}pid_file missing/broker.pid\nlog_dest none\nlog_timestamp false\n",
-            config(listen_address())
-        ),
+        dir.path().join("broker.json"),
+        config(
+            listen_address(),
+            json!({
+                "pid_file":"missing/broker.pid","log_dest":["none"],"log_timestamp":false,
+            }),
+        )
+        .to_string(),
     )
     .unwrap();
     for (mask, code, diagnostic) in [
@@ -249,7 +273,7 @@ async fn invalid_umask_and_pid_file_fail_before_logging_or_listeners() {
         ("022", 14, "Error: Unable to write pid file."),
     ] {
         let output = command(BIN, dir.path())
-            .args(["-c", "broker.conf"])
+            .args(["-c", "broker.json"])
             .env("UMASK_SET", mask)
             .output()
             .await
@@ -268,14 +292,14 @@ async fn occupied_mqtt_listener_uses_the_reference_startup_exit_code() {
     let dir = tempfile::tempdir().unwrap();
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     fs::write(
-        dir.path().join("broker.conf"),
-        config(socket.local_addr().unwrap()),
+        dir.path().join("broker.json"),
+        config(socket.local_addr().unwrap(), json!({})).to_string(),
     )
     .unwrap();
     let output = timeout(
         WAIT,
         command(BIN, dir.path())
-            .args(["-c", "broker.conf"])
+            .args(["-c", "broker.json"])
             .output(),
     )
     .await
@@ -286,24 +310,23 @@ async fn occupied_mqtt_listener_uses_the_reference_startup_exit_code() {
     // listeners.c: listeners__start_single_mqtt also returns 1 when the
     // certificate cannot be loaded or the host does not resolve.
     fs::write(dir.path().join("junk.pem"), "junk\n").unwrap();
-    for listener in [
-        format!(
-            "{}certfile junk.pem\nkeyfile junk.pem\n",
-            config(listen_address())
-        ),
-        "user root\nlistener 1888 no.such.host.invalid\n".to_owned(),
+    for config in [
+        json!({"user":"root","listeners":[{
+            "port":listen_address().port(),"host":"127.0.0.1","certfile":"junk.pem","keyfile":"junk.pem",
+        }]}),
+        json!({"user":"root","listeners":[{"port":1888,"host":"no.such.host.invalid"}]}),
     ] {
-        fs::write(dir.path().join("broker.conf"), &listener).unwrap();
+        fs::write(dir.path().join("broker.json"), config.to_string()).unwrap();
         let output = timeout(
             WAIT,
             command(BIN, dir.path())
-                .args(["-c", "broker.conf"])
+                .args(["-c", "broker.json"])
                 .output(),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{listener}");
+        assert_eq!(output.status.code(), Some(1), "{config}");
     }
 }
 
@@ -311,12 +334,12 @@ async fn occupied_mqtt_listener_uses_the_reference_startup_exit_code() {
 async fn config_check_does_not_daemonize_or_create_pid_and_log_files() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
-        dir.path().join("broker.conf"),
-        "pid_file broker.pid\nlog_dest file broker.log\nlog_timestamp false\n",
+        dir.path().join("broker.json"),
+        r#"{"pid_file":"broker.pid","log_dest":[{"file":"broker.log"}],"log_timestamp":false}"#,
     )
     .unwrap();
     let output = command(BIN, dir.path())
-        .args(["-d", "-c", "broker.conf", "--test-config"])
+        .args(["-d", "-c", "broker.json", "--test-config"])
         .env("UMASK_SET", "invalid-but-ignored")
         .output()
         .await
@@ -335,17 +358,27 @@ async fn logger_reloads_destinations_and_connection_notices() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("broker.conf");
+    let path = dir.path().join("broker.json");
     let first_log = dir.path().join("before.log");
     let second_log = dir.path().join("after.log");
     let removed_log = dir.path().join("rotated.log");
     let notify_path = dir.path().join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
     let address = listen_address();
-    let base = config(address);
-    fs::write(&path, format!("{base}log_dest file before.log\nlog_type information\nlog_type notice\nlog_timestamp false\nconnection_messages false\n")).unwrap();
+    fs::write(
+        &path,
+        config(
+            address,
+            json!({
+                "log_dest":[{"file":"before.log"}],"log_type":["information","notice"],
+                "log_timestamp":false,"connection_messages":false,
+            }),
+        )
+        .to_string(),
+    )
+    .unwrap();
     let mut child = command(BIN, dir.path())
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .stdout(Stdio::piped())
         .spawn()
@@ -390,13 +423,9 @@ async fn logger_reloads_destinations_and_connection_notices() {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = removed_log;
-    fs::write(
-        &path,
-        format!(
-            "{base}log_dest file after.log\nlog_timestamp_format %Y\nconnection_messages true\n"
-        ),
-    )
-    .unwrap();
+    fs::write(&path, config(address, json!({
+        "log_dest":[{"file":"after.log"}],"log_timestamp_format":"%Y","connection_messages":true,
+    })).to_string()).unwrap();
     kill(id(&child), Signal::SIGHUP).unwrap();
     eventually(|| second_log.exists()).await;
     assert!(
@@ -444,15 +473,18 @@ async fn file_rotation_coexists_with_external_rename_and_sighup() {
     let seed = [b'x'; 4096];
     fs::write(&active, seed).unwrap();
     fs::write(
-        dir.path().join("broker.conf"),
-        format!(
-            "{}log_dest file broker.log\nlog_file_max_size 4096\nlog_timestamp false\n",
-            config(listen_address())
-        ),
+        dir.path().join("broker.json"),
+        config(
+            listen_address(),
+            json!({
+                "log_dest":[{"file":"broker.log"}],"log_file_max_size":4096,"log_timestamp":false,
+            }),
+        )
+        .to_string(),
     )
     .unwrap();
     let mut child = command(BIN, dir.path())
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .spawn()
         .unwrap();
@@ -553,17 +585,19 @@ async fn root_only_identity_mapping_and_privilege_drop_order() {
 
     // Mosquitto src/mosquitto.c: main parses the config before dropping
     // privileges, then applies the umask, daemonises and opens runtime files.
-    let path = dir.path().join("broker.conf");
+    let path = dir.path().join("broker.json");
     let pid_file = run.join("broker.pid");
     let socket_file = run.join("mqtt.sock");
     let log_file = run.join("broker.log");
-    let config = "listener 0 run/mqtt.sock\nallow_anonymous true\n\
-                  pid_file run/broker.pid\nsys_interval 0\nlog_timestamp false\n";
-    fs::write(&path, format!("user {ABSENT}\n{config}")).unwrap();
+    let mut config = json!({
+        "user":ABSENT,"listeners":[{"port":0,"unix_socket_path":"run/mqtt.sock"}],
+        "allow_anonymous":true,"pid_file":"run/broker.pid","sys_interval":0,"log_timestamp":false,
+    });
+    fs::write(&path, config.to_string()).unwrap();
     mode(&path, 0o600);
     let broker = || {
         let mut cmd = command(BIN, dir.path());
-        cmd.args(["-c", "broker.conf"])
+        cmd.args(["-c", "broker.json"])
             .env("NOTIFY_SOCKET", &notify_path)
             .env("UMASK_SET", "0077");
         cmd
@@ -662,11 +696,9 @@ async fn root_only_identity_mapping_and_privilege_drop_order() {
     let passwords = dir.path().join("passwords");
     fs::write(&passwords, "").unwrap();
     mode(&passwords, 0o600);
-    fs::write(
-        &path,
-        format!("user nobody\npassword_file passwords\n{config}"),
-    )
-    .unwrap();
+    config["user"] = json!("nobody");
+    config["password_file"] = json!("passwords");
+    fs::write(&path, config.to_string()).unwrap();
     let output = timeout(WAIT, broker().output()).await.unwrap().unwrap();
     assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -681,14 +713,8 @@ async fn root_only_identity_mapping_and_privilege_drop_order() {
     // Keep the password file root-owned; only the target group can read it.
     chown(&passwords, None, Some(gid)).unwrap();
     mode(&passwords, 0o640);
-    fs::write(
-        &path,
-        format!(
-            "user nobody\npassword_file passwords\n{config}\
-             log_dest stdout\nlog_dest stderr\nlog_dest file run/broker.log\n"
-        ),
-    )
-    .unwrap();
+    config["log_dest"] = json!(["stdout","stderr",{"file":"run/broker.log"}]);
+    fs::write(&path, config.to_string()).unwrap();
     let parent = broker()
         .arg("-d")
         .stdin(Stdio::piped())
@@ -752,18 +778,21 @@ async fn root_only_identity_mapping_and_privilege_drop_order() {
 
 const SAVE_ERROR: &str = "Error during saving in-memory database";
 
-fn persistence_command(dir: &Path, address: SocketAddr, extra: &str) -> Command {
+fn persistence_command(dir: &Path, address: SocketAddr, extra: Value) -> Command {
+    let mut options =
+        json!({"persistence":true,"log_dest":[{"file":"broker.log"}],"log_type":["all"]});
+    options
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
     fs::write(
-        dir.join("broker.conf"),
-        format!(
-            "{}persistence true\nlog_dest file broker.log\nlog_type all\n{extra}\n",
-            config(address)
-        ),
+        dir.join("broker.json"),
+        config(address, options).to_string(),
     )
     .unwrap();
     let mut command = command(BIN, dir);
     command
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", dir.join("notify"));
     command
 }
@@ -814,7 +843,7 @@ async fn persistence_retries_failed_change_save_without_more_client_traffic() {
     let mut command = persistence_command(
         dir.path(),
         address,
-        "autosave_interval 1\nautosave_on_changes true",
+        json!({"autosave_interval":1,"autosave_on_changes":true}),
     );
     let mut child = command.spawn().unwrap();
     ready(&notify).await;
@@ -858,7 +887,7 @@ async fn persistence_upgrades_legacy_native_message_ages_before_ready() {
     old_image.write_snapshot(&native).unwrap();
     let old_inode = fs::metadata(&native).unwrap().ino();
 
-    let mut command = persistence_command(dir.path(), address, "autosave_interval 0");
+    let mut command = persistence_command(dir.path(), address, json!({"autosave_interval":0}));
     let mut child = command.spawn().unwrap();
     ready(&notify).await;
     child.kill().await.unwrap();
@@ -878,9 +907,10 @@ async fn persistence_upgrades_legacy_native_message_ages_before_ready() {
 async fn persistence_failed_final_save_exits_nonzero() {
     let dir = tempfile::tempdir().unwrap();
     let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();
-    let mut child = persistence_command(dir.path(), listen_address(), "autosave_interval 0")
-        .spawn()
-        .unwrap();
+    let mut child =
+        persistence_command(dir.path(), listen_address(), json!({"autosave_interval":0}))
+            .spawn()
+            .unwrap();
     ready(&notify).await;
     let snapshot = dir.path().join("mosquitto.db.mqx");
     fs::create_dir(&snapshot).unwrap();
@@ -931,6 +961,13 @@ async fn lifecycle_logs(binary: &Path, dir: &Path, args: &[&str]) -> Vec<String>
 }
 
 fn compare_build_features(mut mqx: Vec<String>, reference: Vec<String>) {
+    // The same scenario now uses different config formats and filenames.
+    if let Some(line) = mqx
+        .iter_mut()
+        .find(|line| *line == "Config loaded from broker.json.")
+    {
+        *line = "Config loaded from reference.conf.".to_owned();
+    }
     // Reference builds can select a different feature set. Check what we report
     // first and normalize only the compile-time capabilities that can differ.
     for (ours, alternate) in [
@@ -968,18 +1005,28 @@ fn compare_build_features(mut mqx: Vec<String>, reference: Vec<String>) {
 async fn startup_reload_and_shutdown_logs_match_the_reference() {
     let reference = reference("MOSQUITTO_BUILD_DIR");
     let dir = tempfile::tempdir().unwrap();
+    let address = listen_address();
     fs::write(
-        dir.path().join("broker.conf"),
+        dir.path().join("reference.conf"),
         format!(
             "{}listener 0 mqtt.sock\nallow_anonymous true\n",
-            config(listen_address())
+            reference_config(address)
         ),
     )
     .unwrap();
+    let mut configured = config(address, json!({}));
+    configured["listeners"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"port":0,"unix_socket_path":"mqtt.sock"}));
+    fs::write(dir.path().join("broker.json"), configured.to_string()).unwrap();
     let port = listen_address().port().to_string();
-    for args in [["-c", "broker.conf"], ["-p", &port]] {
-        let upstream = lifecycle_logs(&reference, dir.path(), &args).await;
-        let ours = lifecycle_logs(Path::new(BIN), dir.path(), &args).await;
+    for (reference_args, mqx_args) in [
+        (["-c", "reference.conf"], ["-c", "broker.json"]),
+        (["-p", &port], ["-p", &port]),
+    ] {
+        let upstream = lifecycle_logs(&reference, dir.path(), &reference_args).await;
+        let ours = lifecycle_logs(Path::new(BIN), dir.path(), &mqx_args).await;
         compare_build_features(ours, upstream);
     }
 }
@@ -1052,7 +1099,7 @@ async fn refused_connect_logs_match_the_reference() {
     assert!(status.success());
     let address = listen_address();
     fs::write(
-        dir.path().join("broker.conf"),
+        dir.path().join("reference.conf"),
         format!(
             "listener {} 127.0.0.1\nallow_anonymous false\npassword_file passwords\n\
              clientid_prefixes pfx-\nallow_zero_length_clientid false\nmessage_size_limit 10\n",
@@ -1060,6 +1107,10 @@ async fn refused_connect_logs_match_the_reference() {
         ),
     )
     .unwrap();
+    fs::write(dir.path().join("broker.json"), json!({
+        "listeners":[{"port":address.port(),"host":"127.0.0.1"}],"allow_anonymous":false,"password_file":"passwords",
+        "clientid_prefixes":"pfx-","allow_zero_length_clientid":false,"message_size_limit":10,
+    }).to_string()).unwrap();
     let login = Some(("pfx-user", "secret"));
     let cases = [
         raw_connect(4, "pfx-badpw", None, Some(("pfx-user", "wrong"))),
@@ -1071,10 +1122,13 @@ async fn refused_connect_logs_match_the_reference() {
         raw_connect(4, "pfx-will", Some(&[b'x'; 11]), login),
     ];
     let mut transcripts = Vec::new();
-    for binary in [reference.as_path(), Path::new(BIN)] {
+    for (binary, name) in [
+        (reference.as_path(), "reference.conf"),
+        (Path::new(BIN), "broker.json"),
+    ] {
         let log_path = dir.path().join("refusals.log");
         let mut child = command(binary, dir.path())
-            .args(["-c", "broker.conf"])
+            .args(["-c", name])
             .stderr(Stdio::from(fs::File::create(&log_path).unwrap()))
             .spawn()
             .unwrap();
@@ -1143,7 +1197,7 @@ async fn tls_client_negotiation_logs_match_the_reference() {
     assert!(status.success());
     let address = listen_address();
     fs::write(
-        dir.path().join("broker.conf"),
+        dir.path().join("reference.conf"),
         format!(
             "listener {} 127.0.0.1\ncertfile server.crt\nkeyfile server.key\n\
              allow_anonymous true\nconnection_messages false\n",
@@ -1151,11 +1205,18 @@ async fn tls_client_negotiation_logs_match_the_reference() {
         ),
     )
     .unwrap();
+    fs::write(dir.path().join("broker.json"), json!({
+        "listeners":[{"port":address.port(),"host":"127.0.0.1","certfile":"server.crt","keyfile":"server.key"}],
+        "allow_anonymous":true,"connection_messages":false,
+    }).to_string()).unwrap();
     let mut transcripts = Vec::new();
-    for binary in [reference.as_path(), Path::new(BIN)] {
+    for (binary, name) in [
+        (reference.as_path(), "reference.conf"),
+        (Path::new(BIN), "broker.json"),
+    ] {
         let log_path = dir.path().join("tls.log");
         let mut child = command(binary, dir.path())
-            .args(["-c", "broker.conf"])
+            .args(["-c", name])
             .stderr(Stdio::from(fs::File::create(&log_path).unwrap()))
             .spawn()
             .unwrap();
@@ -1197,19 +1258,22 @@ async fn tls_client_negotiation_logs_match_the_reference() {
 async fn built_in_websockets_use_reference_listener_log() {
     let reference = reference("MOSQUITTO_WS_BUILD_DIR");
     let dir = tempfile::tempdir().unwrap();
+    let address = listen_address();
     fs::write(
-        dir.path().join("broker.conf"),
-        format!("{}protocol websockets\n", config(listen_address())),
+        dir.path().join("reference.conf"),
+        format!("{}protocol websockets\n", reference_config(address)),
     )
     .unwrap();
-    let args = ["-c", "broker.conf"];
-    let upstream = lifecycle_logs(&reference, dir.path(), &args).await;
+    let mut configured = config(address, json!({}));
+    configured["listeners"][0]["protocol"] = json!("websockets");
+    fs::write(dir.path().join("broker.json"), configured.to_string()).unwrap();
+    let upstream = lifecycle_logs(&reference, dir.path(), &["-c", "reference.conf"]).await;
     assert!(
         upstream
             .iter()
             .any(|line| line == "Websockets support available.")
     );
-    let ours = lifecycle_logs(Path::new(BIN), dir.path(), &args).await;
+    let ours = lifecycle_logs(Path::new(BIN), dir.path(), &["-c", "broker.json"]).await;
     compare_build_features(ours, upstream);
 }
 
@@ -1223,15 +1287,19 @@ async fn http_listener_inventory_reports_a_unix_listener_by_path() {
     let address = listen_address();
     let socket = "mqtt\"local\".sock";
     fs::write(
-        dir.path().join("broker.conf"),
-        format!(
-            "{}protocol http_api\nlistener 0 {socket}\n",
-            config(address)
-        ),
+        dir.path().join("broker.json"),
+        config(
+            address,
+            json!({"listeners":[
+                {"port":address.port(),"host":"127.0.0.1","protocol":"http_api"},
+                {"port":0,"unix_socket_path":socket},
+            ]}),
+        )
+        .to_string(),
     )
     .unwrap();
     let mut child = command(BIN, dir.path())
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .spawn()
         .unwrap();
@@ -1267,11 +1335,15 @@ async fn systemd_watchdog_pings_follow_ready_only_when_requested() {
     let notify_path = dir.path().join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
     let address = listen_address();
-    fs::write(dir.path().join("broker.conf"), config(address)).unwrap();
+    fs::write(
+        dir.path().join("broker.json"),
+        config(address, json!({})).to_string(),
+    )
+    .unwrap();
 
     // watchdog.c: WATCHDOG_USEC=2000000 gives a one-second half interval.
     let mut child = command(BIN, dir.path())
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .env("WATCHDOG_USEC", "2000000")
         .spawn()
@@ -1291,7 +1363,7 @@ async fn systemd_watchdog_pings_follow_ready_only_when_requested() {
     for watchdog in [None, Some("abc"), Some("1999999")] {
         let mut command = command(BIN, dir.path());
         command
-            .args(["-c", "broker.conf"])
+            .args(["-c", "broker.json"])
             .env("NOTIFY_SOCKET", &notify_path);
         if let Some(watchdog) = watchdog {
             command.env("WATCHDOG_USEC", watchdog);
@@ -1310,32 +1382,36 @@ async fn systemd_watchdog_pings_follow_ready_only_when_requested() {
 }
 
 #[tokio::test]
-async fn sighup_applies_reread_listener_settings_to_new_connections() {
+async fn sighup_applies_valid_listener_settings_and_keeps_them_on_invalid_json() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("broker.conf");
+    let path = dir.path().join("broker.json");
     let notify_path = dir.path().join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
     let mounted = listen_address();
     let plain = listen_address();
-    let base = format!("{}listener {} 127.0.0.1\n", config(plain), mounted.port());
-    fs::write(&path, format!("{base}mount_point a/\n")).unwrap();
+    let mut options = config(
+        plain,
+        json!({
+            "listeners":[{"port":plain.port(),"host":"127.0.0.1"},{"port":mounted.port(),"host":"127.0.0.1","mount_point":"a/"}],
+            "connection_messages":false,
+        }),
+    );
+    fs::write(&path, options.to_string()).unwrap();
     let mut child = command(BIN, dir.path())
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .spawn()
         .unwrap();
     ready(&notify).await;
 
-    // conf.c: config__read_file_core resets and rereads the listener in place.
-    fs::write(
-        &path,
-        format!("{base}mount_point b/\nlog_dest file reloaded.log\n"),
-    )
-    .unwrap();
+    let reloaded = dir.path().join("reloaded.log");
+    options["listeners"][1]["mount_point"] = json!("b/");
+    options["log_dest"] = json!([{"file":reloaded}]);
+    fs::write(&path, options.to_string()).unwrap();
     kill(id(&child), Signal::SIGHUP).unwrap();
-    eventually(|| dir.path().join("reloaded.log").exists()).await;
+    eventually(|| reloaded.exists()).await;
 
     let connect = async |address, id: &[u8]| {
         let mut stream = TcpStream::connect(address).await.unwrap();
@@ -1370,6 +1446,23 @@ async fn sighup_applies_reread_listener_settings_to_new_connections() {
         .unwrap()
         .unwrap();
     assert_eq!(&publish, b"\x30\x06\x00\x03b/xA");
+    let before = fs::read_to_string(&reloaded).unwrap().lines().count();
+    let rejected_log = dir.path().join("rejected.log");
+    options["log_dest"] = json!([{"file":rejected_log}]);
+    options["listeners"][1]["mount_point"] = json!("c/");
+    options["persistence"] = json!("true"); // Invalid JSON type; none of the new settings should apply.
+    fs::write(&path, options.to_string()).unwrap();
+    kill(id(&child), Signal::SIGHUP).unwrap();
+    // Wait for both the SIGHUP notice and its failed-reload warning, without relying on wording.
+    eventually(|| fs::read_to_string(&reloaded).unwrap().lines().count() >= before + 2).await;
+    assert!(!rejected_log.exists());
+    let mut publisher = connect(mounted, b"after-rollback").await;
+    publisher.write_all(b"\x30\x04\x00\x01xB").await.unwrap();
+    timeout(WAIT, observer.read_exact(&mut publish))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&publish, b"\x30\x06\x00\x03b/xB");
     stop(&mut child).await;
 }
 
@@ -1382,18 +1475,13 @@ async fn rejected_proxy_headers_log_the_reference_notices() {
     let notify = UnixDatagram::bind(&notify_path).unwrap();
     let v1 = listen_address();
     let v2 = listen_address();
-    fs::write(
-        dir.path().join("broker.conf"),
-        format!(
-            "{}enable_proxy_protocol 1\nlistener {} 127.0.0.1\nenable_proxy_protocol 2\n\
-            proxy_protocol_v2_require_tls true\nlog_dest file broker.log\nconnection_messages false\n",
-            config(v1),
-            v2.port()
-        ),
-    )
-    .unwrap();
+    fs::write(dir.path().join("broker.json"), config(v1, json!({
+        "listeners":[{"port":v1.port(),"host":"127.0.0.1","enable_proxy_protocol":1},
+                     {"port":v2.port(),"host":"127.0.0.1","enable_proxy_protocol":2,"proxy_protocol_v2_require_tls":true}],
+        "log_dest":[{"file":"broker.log"}],"connection_messages":false,
+    })).to_string()).unwrap();
     let mut child = command(BIN, dir.path())
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .spawn()
         .unwrap();
@@ -1440,7 +1528,7 @@ async fn corrupt_persistence_database_exits_with_the_reference_status() {
         fs::write(dir.path().join(file), b"garbage-not-a-db").unwrap();
         let output = timeout(
             WAIT,
-            persistence_command(dir.path(), listen_address(), "auto_recover false")
+            persistence_command(dir.path(), listen_address(), json!({"auto_recover":false}))
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .output(),
@@ -1497,7 +1585,7 @@ async fn auto_recover_does_not_reimport_stale_state_after_a_crash() {
     fs::write(&native, invalid).unwrap();
     let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();
     let address = listen_address();
-    let mut child = persistence_command(dir.path(), address, "autosave_interval 0")
+    let mut child = persistence_command(dir.path(), address, json!({"autosave_interval":0}))
         .spawn()
         .unwrap();
     ready(&notify).await;
@@ -1510,7 +1598,7 @@ async fn auto_recover_does_not_reimport_stale_state_after_a_crash() {
     let mut child = persistence_command(
         dir.path(),
         address,
-        "auto_recover false\nautosave_interval 0",
+        json!({"auto_recover":false,"autosave_interval":0}),
     )
     .spawn()
     .unwrap();
@@ -1537,7 +1625,7 @@ async fn auto_recover_retries_a_blocked_discard_and_saves_pending_changes() {
     let mut child = persistence_command(
         dir.path(),
         address,
-        "auto_recover true\nautosave_interval 1\nautosave_on_changes true",
+        json!({"auto_recover":true,"autosave_interval":1,"autosave_on_changes":true}),
     )
     .spawn()
     .unwrap();
@@ -1570,7 +1658,7 @@ async fn auto_recover_does_not_discard_a_valid_replacement() {
     let mut child = persistence_command(
         dir.path(),
         address,
-        "auto_recover true\nautosave_interval 0",
+        json!({"auto_recover":true,"autosave_interval":0}),
     )
     .spawn()
     .unwrap();
@@ -1599,7 +1687,7 @@ async fn auto_recover_rejects_an_invalid_persistence_location() {
         persistence_command(
             dir.path(),
             address,
-            "auto_recover true\npersistence_location not-a-directory",
+            json!({"auto_recover":true,"persistence_location":"not-a-directory"}),
         )
         .status(),
     )
@@ -1620,7 +1708,7 @@ async fn auto_recover_rejects_an_invalid_persistence_location() {
     let mut child = persistence_command(
         dir.path(),
         address,
-        "auto_recover true\npersistence false\npersistence_location not-a-directory",
+        json!({"auto_recover":true,"persistence":false,"persistence_location":"not-a-directory"}),
     )
     .spawn()
     .unwrap();
@@ -1666,7 +1754,7 @@ async fn auto_recover_discards_bad_persistence_and_saves_a_fresh_snapshot() {
         let mut child = persistence_command(
             dir.path(),
             address,
-            "autosave_interval 0\nauto_recover true",
+            json!({"autosave_interval":0,"auto_recover":true}),
         )
         .spawn()
         .unwrap();
@@ -1722,7 +1810,7 @@ async fn auto_recover_leaves_non_regular_persistence_paths_in_place() {
             let mut child = persistence_command(
                 dir.path(),
                 listen_address(),
-                "autosave_interval 0\nauto_recover true",
+                json!({"autosave_interval":0,"auto_recover":true}),
             )
             .env("MOSQUITTO_UNSAFE_ALLOW_SYMLINKS", "1")
             .spawn()
@@ -1766,7 +1854,7 @@ async fn occupied_listener_exits_nonzero_and_a_restart_can_bind_it() {
     let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();
     let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
-    let mut command = persistence_command(dir.path(), address, "auto_recover true");
+    let mut command = persistence_command(dir.path(), address, json!({"auto_recover":true}));
     let status = timeout(WAIT, command.status()).await.unwrap().unwrap();
     assert_eq!(status.code(), Some(1));
 
@@ -1789,17 +1877,20 @@ async fn proxied_peers_are_logged_with_the_reference_address_text() {
     let v1 = listen_address();
     let v2 = listen_address();
     fs::write(
-        dir.path().join("broker.conf"),
-        format!(
-            "{}enable_proxy_protocol 1\nlistener {} 127.0.0.1\nenable_proxy_protocol 2\n\
-            log_dest file broker.log\n",
-            config(v1),
-            v2.port()
-        ),
+        dir.path().join("broker.json"),
+        config(
+            v1,
+            json!({
+                "listeners":[{"port":v1.port(),"host":"127.0.0.1","enable_proxy_protocol":1},
+                             {"port":v2.port(),"host":"127.0.0.1","enable_proxy_protocol":2}],
+                "log_dest":[{"file":"broker.log"}],
+            }),
+        )
+        .to_string(),
     )
     .unwrap();
     let mut child = command(BIN, dir.path())
-        .args(["-c", "broker.conf"])
+        .args(["-c", "broker.json"])
         .env("NOTIFY_SOCKET", &notify_path)
         .spawn()
         .unwrap();

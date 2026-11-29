@@ -20,14 +20,17 @@ pub(super) const PREFETCH_BYTES: usize = 256 * 1024;
 const BATCH_PACKETS: usize = 32;
 
 pub(super) fn eligible(packet: &Frame, listener: &ListenerPolicy, config: &BrokerConfig) -> bool {
-    let (qos, retain) = match packet {
-        Frame::Legacy(Packet::Publish(packet)) => (packet.qos, packet.retain),
-        Frame::V5(Packet5::Publish(packet)) => (packet.qos, packet.retain),
+    let (qos, retain, topic) = match packet {
+        Frame::Legacy(Packet::Publish(packet)) => {
+            (packet.qos, packet.retain, packet.topic.as_str())
+        }
+        Frame::V5(Packet5::Publish(packet)) => (packet.qos, packet.retain, packet.topic.as_str()),
         _ => return false,
     };
     qos != QoS::ExactlyOnce
         && qos as u8 <= listener.max_qos as u8
         && (!retain || config.retain_available)
+        && ordinary_topic(topic, listener, config)
 }
 
 fn prepare<S>(
@@ -197,5 +200,68 @@ pub(super) fn can_follow(
     input
         .first()
         .is_some_and(|&header| next_is_eligible(header, listener, config))
-        && super::frame_size(input).is_some_and(|size| size <= budget.min(input.len()))
+        && super::frame_size(input).is_some_and(|size| {
+            size <= budget.min(input.len())
+                && (config.iot.is_none()
+                    || topic_prefix(&input[..size])
+                        .is_some_and(|topic| ordinary_topic(topic, listener, config)))
+        })
+}
+
+fn ordinary_topic(topic: &str, listener: &ListenerPolicy, config: &BrokerConfig) -> bool {
+    config.iot.is_none()
+        || (!topic.is_empty() // An alias must first be resolved by the single-packet handler.
+            && !super::iot_provisioning::reserved(topic, listener.mount_point.as_deref()))
+}
+
+// Inspect only the MQTT publish topic header. Leave a provisioning frame in
+// the input buffer for the single-frame handler to sanitize before proposing.
+fn topic_prefix(frame: &[u8]) -> Option<&str> {
+    let body_start = 2 + frame.get(1..)?.iter().take(4).position(|b| b & 0x80 == 0)?;
+    let body = frame.get(body_start..)?;
+    let size = usize::from(u16::from_be_bytes(body.get(..2)?.try_into().ok()?));
+    std::str::from_utf8(body.get(2..2 + size)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(topic: &str) -> Vec<u8> {
+        let mut frame = vec![0x30, (topic.len() + 2) as u8, 0, topic.len() as u8];
+        frame.extend_from_slice(topic.as_bytes());
+        frame
+    }
+
+    #[test]
+    fn raw_provisioning_and_resolved_aliases_leave_the_batch() {
+        let config = BrokerConfig {
+            iot: Some(("us-east-1".into(), "123456789012".into())),
+            ..Default::default()
+        };
+        let listener = ListenerPolicy::default();
+        assert!(can_follow(
+            &frame("telemetry/live"),
+            1024,
+            &listener,
+            &config
+        ));
+        assert!(!can_follow(
+            &frame("$aws/certificates/create/json"),
+            1024,
+            &listener,
+            &config
+        ));
+        assert!(!can_follow(&frame(""), 1024, &listener, &config));
+        let listener = ListenerPolicy {
+            mount_point: Some("$aws".into()),
+            ..listener
+        };
+        assert!(!can_follow(
+            &frame("/provisioning-templates/factory/provision/json"),
+            1024,
+            &listener,
+            &config
+        ));
+    }
 }

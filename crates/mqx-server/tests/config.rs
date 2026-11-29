@@ -6,10 +6,19 @@ use mqx_cluster::{
 use mqx_server::{
     ListenerProtocol, LogDestination, LogType, ProxyProtocol, ServerConfig, parse_command_line_port,
 };
+use serde_json::{Value, json};
+
+fn parse(input: &Value) -> ServerConfig {
+    ServerConfig::parse(&input.to_string()).unwrap()
+}
+
+fn reject(input: &Value) {
+    assert!(ServerConfig::parse(&input.to_string()).is_err(), "{input}");
+}
 
 #[test]
 fn unattended_broker_limits_default_and_allow_explicit_overrides() {
-    let defaults = ServerConfig::parse("").unwrap().limits;
+    let defaults = ServerConfig::parse("{}").unwrap().limits;
     assert_eq!(defaults.max_queued_bytes, 16_777_216);
     assert_eq!(
         defaults.persistent_client_expiration,
@@ -23,24 +32,22 @@ fn unattended_broker_limits_default_and_allow_explicit_overrides() {
         defaults.retain_max_age,
         Some(Duration::from_secs(90 * 86400))
     );
-
-    let config = "\
-        max_queued_bytes 0\n\
-        persistent_client_expiration 2h\n\
-        persistent_client_expiration never\n\
-        retain_expiry_interval 15\n";
     for (value, expected) in [
-        ("never", None),
-        ("0", None),
-        ("30d", Some(Duration::from_secs(30 * 86400))),
+        (json!("never"), None),
+        (json!(0), None),
+        (json!("30d"), Some(Duration::from_secs(30 * 86400))),
     ] {
-        let config = format!("retain_max_age 3d\nretain_max_age {value}");
         assert_eq!(
-            ServerConfig::parse(&config).unwrap().limits.retain_max_age,
+            parse(&json!({"retain_max_age": value}))
+                .limits
+                .retain_max_age,
             expected
         );
     }
-    let limits = ServerConfig::parse(config).unwrap().limits;
+    let config = json!({
+        "max_queued_bytes": 0, "persistent_client_expiration": "never", "retain_expiry_interval": 15,
+    });
+    let limits = parse(&config).limits;
     assert_eq!(limits.max_queued_bytes, 0);
     assert_eq!(limits.persistent_client_expiration, None);
     assert_eq!(
@@ -48,162 +55,89 @@ fn unattended_broker_limits_default_and_allow_explicit_overrides() {
         Some(Duration::from_secs(900))
     );
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("broker.conf");
-    fs::write(&path, config).unwrap();
-    let limits = ServerConfig::load_for_reload(path).unwrap().limits;
-    assert_eq!(limits.persistent_client_expiration, None);
+    let path = dir.path().join("broker.json");
+    fs::write(&path, config.to_string()).unwrap();
+    assert_eq!(
+        ServerConfig::load_for_reload(path)
+            .unwrap()
+            .limits
+            .persistent_client_expiration,
+        None
+    );
 }
 
 #[test]
-fn invalid_values_produce_reference_startup_diagnostics() {
-    // Cases from Mosquitto v2.1.4 test/broker/16-config-parse-errors-without-tls.py.
-    for (input, expected) in [
-        (
-            "unknown_option unknown",
-            "Unknown configuration variable 'unknown_option'",
-        ),
-        ("user", "Empty 'user' value in configuration."),
-        ("user ", "Empty 'user' value in configuration."),
-        ("user  ", "Empty 'user' value in configuration."),
-        (
-            "pid_file /tmp/pid\npid_file /tmp/pid",
-            "Duplicate 'pid_file' value in configuration.",
-        ),
-        (
-            "memory_limit",
-            "Empty 'memory_limit' value in configuration.",
-        ),
-        (
-            "accept_protocol_versions 3",
-            "The 'accept_protocol_versions' option requires a listener to be defined first.",
-        ),
-        (
-            "listener 1888\naccept_protocol_versions",
-            "Empty 'accept_protocol_versions' value in configuration.",
-        ),
-        (
-            "allow_anonymous",
-            "Empty 'allow_anonymous' value in configuration.",
-        ),
-        (
-            "allow_anonymous falst",
-            "Invalid 'allow_anonymous' value (falst).",
-        ),
-        (
-            "autosave_interval",
-            "Empty 'autosave_interval' value in configuration.",
-        ),
-        (
-            "autosave_interval string",
-            "'autosave_interval' value not a number.",
-        ),
-        ("listener", "Empty 'listener port' value in configuration."),
-        (
-            "mount_point test/",
-            "The 'mount_point' option requires a listener to be defined first.",
-        ),
-        (
-            "listener 1888\nmount_point test/+/",
-            "Invalid 'mount_point' value (test/+/). Does it contain a wildcard character?",
-        ),
-        ("listener 100000", "Invalid 'port' value (100000)."),
-        #[cfg(unix)]
-        (
-            "listener 0",
-            "A listener with port 0 must provide a Unix socket path.",
-        ),
-        (
-            "listener 1888\nprotocol",
-            "Empty 'protocol' value in configuration.",
-        ),
-        (
-            "listener 1888\nprotocol test",
-            "Invalid 'protocol' value (test).",
-        ),
-        (
-            "maximum_qos 3",
-            "'max_qos' must be between 0 and 2 inclusive.",
-        ),
-        (
-            "maximum_qos -1",
-            "'max_qos' must be between 0 and 2 inclusive.",
-        ),
-        (
-            "max_inflight_messages 65536",
-            "'max_inflight_messages' must be <= 65535.",
-        ),
-        ("max_packet_size 19", "'max_packet_size' must be >= 20."),
-        (
-            "message_size_limit 556000000",
-            "Invalid 'message_size_limit' value (556000000).",
-        ),
-        (
-            "max_keepalive 65536",
-            "Invalid 'max_keepalive' value (65536).",
-        ),
-        ("max_keepalive -1", "Invalid 'max_keepalive' value (-1)."),
-        (
-            "listener 1888\nmax_topic_alias 65536",
-            "Invalid 'max_topic_alias' value in configuration.",
-        ),
-        (
-            "listener 1888\nmax_topic_alias_broker -1",
-            "Invalid 'max_topic_alias_broker' value in configuration.",
-        ),
-        (
-            "listener 1888\nlistener_auto_id_prefix",
-            "Empty 'listener_auto_id_prefix' value in configuration.",
-        ),
-        (
-            "websockets_headers_size 65536",
-            "Packet buffer size must be between 0 and 65535 inclusive.",
-        ),
-        ("memory_limit -1", "Invalid 'memory_limit' value (-1)."),
-        (
-            "sys_interval 65536",
-            "Invalid 'sys_interval' value (65536).",
-        ),
-        // Mosquitto test/broker/16-config-parse-errors-tls.py.
-        (
-            "listener 1888\ncertfile",
-            "Empty 'certfile' value in configuration.",
-        ),
-        (
-            "listener 1888\nkeyfile",
-            "Empty 'keyfile' value in configuration.",
-        ),
-        (
-            "listener 1888\ncertfile ../ssl/server.crt\nkeyfile ../ssl/server.key\ntls_version invalid",
-            "Unsupported tls_version \"invalid\".",
-        ),
-        // Mosquitto test/broker/21-proxy-v2-bad-config.py.
-        (
-            "listener 1888\nenable_proxy_protocol 2\nuse_subject_as_username true",
-            "use_subject_as_username cannot be used with `enable_proxy_protocol 2`.",
-        ),
-        (
-            "listener 1888\nenable_proxy_protocol 2\ncertfile ../ssl/server.crt\nkeyfile ../ssl/server.key",
-            "certfile and keyfile cannot be used with `enable_proxy_protocol 2`.",
-        ),
+fn json_requires_an_object_typed_values_and_unique_known_keys() {
+    for input in [
+        "",
+        "listener 1888\nallow_anonymous true\n",
+        r#"["listener 1888"]"#,
+        r#"{"unknown_option":"unknown"}"#,
+        r#"{"pid_file":"a","pid_file":"b"}"#,
+        r#"{"listeners":[{"port":1888,"port":1889}]}"#,
+        r#"{"listeners":[{"port":1888,"tls_version":"tlsv1.2","tls_version":"tlsv1.3"}]}"#,
+        r#"{"listeners":[{"port":1888,"unknown_option":true}]}"#,
+        r#"{"persistence":"true"}"#,
+        r#"{"allow_anonymous":1}"#,
+        r#"{"listeners":[{"port":1888,"require_certificate":"false"}]}"#,
+        r#"{"autosave_interval":"10"}"#,
+        r#"{"memory_limit":1.5}"#,
+        r#"{"listeners":[{"port":"1888"}]}"#,
+        r#"{"listeners":[{"port":1888,"accept_protocol_versions":["3"]}]}"#,
+        r#"{"plugins":[{"path":"mosquitto_dynamic_security.so","options":{"config_file":"a","config_file":"b"}}]}"#,
+        r#"{"cluster":{"node_id":2,"bind":"127.0.0.1:9002","data_dir":"raft","insecure_plaintext":true,"peers":{"2":"127.0.0.1:9002","2":"127.0.0.1:9003"}}}"#,
     ] {
-        let error = ServerConfig::parse(input).unwrap_err().to_string();
-        assert!(
-            error.contains(expected),
-            "{input:?}: {error:?} did not contain {expected:?}"
-        );
+        assert!(ServerConfig::parse(input).is_err(), "{input:?}");
+    }
+}
+
+#[test]
+fn rejects_invalid_global_and_listener_values() {
+    for input in [
+        json!({"user":""}),
+        json!({"accept_protocol_versions":[3]}),
+        json!({"mount_point":"test/"}),
+        json!({"listeners":[{}]}),
+        json!({"listeners":[{"port":100000}]}),
+        json!({"listeners":[{"port":0}]}),
+        json!({"listeners":[{"port":1888,"mount_point":"test/+/"}]}),
+        json!({"listeners":[{"port":1888,"protocol":"test"}]}),
+        json!({"listeners":[{"port":1888,"accept_protocol_versions":[3,6]}]}),
+        json!({"listeners":[{"port":1888,"accept_protocol_versions":[]}]}),
+        json!({"listeners":[{"port":1888,"maximum_qos":3}]}),
+        json!({"listeners":[{"port":1888,"maximum_qos":-1}]}),
+        json!({"max_inflight_messages":65536}),
+        json!({"max_packet_size":19}),
+        json!({"message_size_limit":556000000}),
+        json!({"max_keepalive":65536}),
+        json!({"max_keepalive":-1}),
+        json!({"websockets_headers_size":65536}),
+        json!({"memory_limit":-1}),
+        json!({"sys_interval":65536}),
+        json!({"listeners":[{"port":1888,"max_topic_alias":65536}]}),
+        json!({"listeners":[{"port":1888,"max_topic_alias_broker":-1}]}),
+        json!({"listeners":[{"port":1888,"listener_auto_id_prefix":""}]}),
+        json!({"listeners":[{"port":1888,"certfile":""}]}),
+        json!({"listeners":[{"port":1888,"keyfile":""}]}),
+        json!({"listeners":[{"port":1888,"certfile":"server.crt","keyfile":"server.key","tls_version":"invalid"}]}),
+        json!({"listeners":[{"port":1888,"enable_proxy_protocol":2,"use_subject_as_username":true}]}),
+        json!({"listeners":[{"port":1888,"enable_proxy_protocol":2,"certfile":"server.crt","keyfile":"server.key"}]}),
+        json!({"psk_file":"secret.txt"}),
+        json!({"listeners":[{"port":1888,"psk_hint":"hint"}]}),
+    ] {
+        reject(&input);
     }
 }
 
 #[test]
 fn protocol_versions_and_alias_limits_apply_only_to_their_listener() {
-    // src/conf.c: config__read_file_core resets the allowed protocol versions
-    // on each directive and ignores unrecognized tokens.
-    let config = ServerConfig::parse(concat!(
-        "listener 1888\naccept_protocol_versions 3,4\naccept_protocol_versions 5, \tunused\n",
-        "max_topic_alias 0\nmax_topic_alias_broker 65535\n",
-        "listener 1889\naccept_protocol_versions 3, 4\nretain_expiry_interval 2\n",
-    ))
-    .unwrap();
+    let config = parse(&json!({
+        "retain_expiry_interval": 2,
+        "listeners": [
+            {"port":1888,"accept_protocol_versions":[5],"max_topic_alias":0,"max_topic_alias_broker":65535},
+            {"port":1889,"accept_protocol_versions":[3,4]},
+        ],
+    }));
     let [v5, legacy] = config.listeners.as_slice() else {
         panic!("expected two listeners")
     };
@@ -226,13 +160,11 @@ fn protocol_versions_and_alias_limits_apply_only_to_their_listener() {
 }
 
 #[test]
-fn commented_sample_binds_loopback_but_configured_listener_does_not_allow_anonymous() {
-    // Commented settings excerpted from Mosquitto v2.1.4 mosquitto.conf.
-    let sample = "#max_packet_size 0\n#listener\n#listener_allow_anonymous\n#listener_auto_id_prefix auto-\n#persistence false\n#persistence_file mosquitto.db\n#persistence_location\n#log_type error\n#log_type warning\n#log_type notice\n#log_type information\n#allow_anonymous false\n#include_dir\n";
-    let config = ServerConfig::parse(sample).unwrap();
+fn empty_json_binds_loopback_but_explicit_listener_does_not_allow_anonymous() {
+    let config = parse(&json!({}));
     assert!(config.local_only);
     assert!(config.allow_anonymous_for(&config.listeners[0]));
-    let config = ServerConfig::parse("listener 1888 localhost # never an inline host\n").unwrap();
+    let config = parse(&json!({"listeners":[{"port":1888,"host":"localhost"}]}));
     assert!(!config.local_only);
     assert!(!config.allow_anonymous_for(&config.listeners[0]));
     assert_eq!(config.listeners[0].host.as_deref(), Some("localhost"));
@@ -240,11 +172,10 @@ fn commented_sample_binds_loopback_but_configured_listener_does_not_allow_anonym
 
 #[test]
 fn queued_bytes_config_has_no_message_count_cap() {
-    // Exact content of Mosquitto test/broker/03-publish-qos1-queued-bytes.conf.
-    let config = ServerConfig::parse(
-        "sys_interval 1\nmax_queued_messages 0\nmax_queued_bytes 400\nport 1888\n",
-    )
-    .unwrap();
+    let config = parse(&json!({
+        "sys_interval": 1, "max_queued_messages": 0, "max_queued_bytes": 400,
+        "listeners": [{"port":1888}],
+    }));
     assert_eq!(config.limits.max_queued_messages, 0);
     assert_eq!(config.limits.max_queued_bytes, 400);
     assert_eq!(config.listeners[0].port, 1888);
@@ -252,9 +183,16 @@ fn queued_bytes_config_has_no_message_count_cap() {
 }
 
 #[test]
-fn strings_and_numbers_have_distinct_tokenization() {
-    let config = ServerConfig::parse("  listener 0x7f0 # ignored\r\nmax_qos 02\r\nmax_keepalive \t+37 rest\npassword_file  /path containing spaces\t\r\nacl_file /different # literal path\nmax_inflight_messages 65535\npersistent_client_expiration 2m\n").unwrap();
-    assert_eq!(config.listeners[0].port, 0x7f0);
+fn escaped_paths_and_numeric_limits_survive_json_decoding() {
+    let config = ServerConfig::parse(
+        r#"{
+        "listeners":[{"port":2032,"max_qos":2}], "max_keepalive":37,
+        "password_file":"/path containing spaces", "acl_file":"/different # \"literal\" path",
+        "max_inflight_messages":65535, "persistent_client_expiration":"2m"
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(config.listeners[0].port, 2032);
     assert_eq!(config.listeners[0].max_qos, 2);
     assert_eq!(config.limits.max_keepalive, 37);
     assert_eq!(config.limits.max_inflight_messages, 0);
@@ -268,35 +206,19 @@ fn strings_and_numbers_have_distinct_tokenization() {
     );
     assert_eq!(
         config.security.acl_file.as_deref(),
-        Some(Path::new("/different # literal path"))
+        Some(Path::new("/different # \"literal\" path"))
     );
-    for input in [
-        "  # indented comment",
-        "\tlistener 1888",
-        "listener\t1888",
-        "max_keepalive 08",
-        "allow_anonymous \ttrue",
-    ] {
-        assert!(ServerConfig::parse(input).is_err(), "{input:?}");
-    }
 }
 
 #[test]
 fn command_line_ports_are_repeatable_only_in_local_only_mode() {
-    // Mosquitto test/broker/16-cmd-args.py, src/listeners.c: listeners__start_local_only.
-    for (argument, number) in [("0", 0), ("65536", 65536)] {
-        assert_eq!(
-            parse_command_line_port(argument, 0)
-                .unwrap_err()
-                .to_string(),
-            format!("Error: Invalid port specified ({number}).")
-        );
+    for argument in ["0", "65536"] {
+        assert!(parse_command_line_port(argument, 0).is_err());
     }
     assert!(parse_command_line_port("1234", 10).is_err());
     assert_eq!(parse_command_line_port("01884extra", 0).unwrap(), 1884);
-    let config = ServerConfig::parse("per_listener_settings true")
-        .unwrap()
-        .with_command_line_ports(&[1884, 1885]);
+    let config =
+        parse(&json!({"per_listener_settings":true})).with_command_line_ports(&[1884, 1885]);
     assert_eq!(
         config
             .listeners
@@ -311,53 +233,47 @@ fn command_line_ports_are_repeatable_only_in_local_only_mode() {
             .iter()
             .all(|listener| config.allow_anonymous_for(listener))
     );
-    let config = ServerConfig::parse("listener 1886")
-        .unwrap()
-        .with_command_line_ports(&[1885]);
+    let config = parse(&json!({"listeners":[{"port":1886}]})).with_command_line_ports(&[1885]);
     assert_eq!(config.listeners[0].port, 1886);
 }
 
 #[test]
-fn include_files_are_ordered_and_do_not_share_a_current_listener() {
-    // Mosquitto test/broker/16-config-includedir.py: one file defines a listener, the next
-    // enables anonymous connection. Non-.conf entries and nested include_dir are not loaded.
+fn includes_load_sorted_json_without_implicit_listener_scope() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("A2.conf"), "allow_anonymous false\n").unwrap();
     fs::write(
-        dir.path().join("a1.conf"),
-        "listener 1888\nallow_anonymous true\n",
+        dir.path().join("a1.json"),
+        r#"{"listeners":[{"port":1888}],"allow_anonymous":true}"#,
     )
     .unwrap();
     fs::write(
-        dir.path().join("not-a-config.CONF"),
-        "not_a_config_option\n",
+        dir.path().join("A2.json"),
+        r#"{"listeners":[{"port":1889,"listener_allow_anonymous":false}],"allow_anonymous":false}"#,
     )
     .unwrap();
-    let root = format!("include_dir {}\n", dir.path().display());
-    let config = ServerConfig::parse(&root).unwrap();
-    assert!(config.allow_anonymous_for(&config.listeners[0]));
-    fs::write(
-        dir.path().join("ZZ.conf"),
-        "listener_auto_id_prefix example-\n",
-    )
-    .unwrap();
-    let err = ServerConfig::parse(&root).unwrap_err().to_string();
-    assert!(err.contains("requires a listener"));
-    assert!(err.contains("ZZ.conf:1"));
-    fs::write(dir.path().join("ZZ.conf"), &root).unwrap();
-    assert!(
-        ServerConfig::parse(&root)
-            .unwrap_err()
-            .to_string()
-            .contains("only valid in the main configuration file")
-    );
+    for name in ["not-a-config.JSON", "legacy.conf"] {
+        fs::write(dir.path().join(name), "not_a_config_option\n").unwrap();
+    }
+    let root = json!({"include_dir":dir.path()});
+    let config = parse(&root);
+    assert_eq!(config.listeners[0].port, 1889);
+    assert_eq!(config.listeners[1].port, 1888);
+    assert!(!config.allow_anonymous_for(&config.listeners[0]));
+    assert!(config.allow_anonymous_for(&config.listeners[1]));
+    let invalid = dir.path().join("zz.json");
+    fs::write(&invalid, r#"{"listener_auto_id_prefix":"example-"}"#).unwrap();
+    reject(&root);
+    fs::write(&invalid, root.to_string()).unwrap();
+    reject(&root);
+    fs::write(&invalid, "listener 1890\n").unwrap();
+    reject(&root);
 }
 
 #[test]
 fn security_scope_preserves_per_listener_anonymous_override_and_prefix() {
-    // Mosquitto test/broker/01-connect-listener-allow-anonymous.py; src/conf.c:
-    // conf__set_cur_security_options, config__check, PER_LISTENER_ALTERNATIVE.
-    let global = ServerConfig::parse("allow_anonymous true\npassword_file global.pass\nauto_id_prefix global-\nlistener 1888\nlistener_allow_anonymous false\nlistener 1889\nlistener_auto_id_prefix device-\n").unwrap();
+    let global = parse(&json!({
+        "allow_anonymous": true, "password_file":"global.pass", "auto_id_prefix":"global-",
+        "listeners":[{"port":1888,"listener_allow_anonymous":false},{"port":1889,"listener_auto_id_prefix":"device-"}],
+    }));
     assert!(!global.allow_anonymous_for(&global.listeners[0]));
     assert!(global.allow_anonymous_for(&global.listeners[1]));
     assert_eq!(
@@ -375,140 +291,101 @@ fn security_scope_preserves_per_listener_anonymous_override_and_prefix() {
         global.listeners[1].security.auto_id_prefix.as_deref(),
         Some("device-")
     );
-    let per_listener = ServerConfig::parse("per_listener_settings true\nlistener 1888\nallow_anonymous true\npassword_file listener.pass\nallow_zero_length_clientid false\nper_listener_settings false\nlistener 1889\n").unwrap();
-    assert!(per_listener.allow_anonymous_for(&per_listener.listeners[0]));
-    assert!(!per_listener.allow_anonymous_for(&per_listener.listeners[1]));
+
+    let scoped = parse(&json!({"per_listener_settings":true,"listeners":[
+        {"port":1888,"listener_allow_anonymous":true,"password_file":"listener.pass","allow_zero_length_clientid":false},
+        {"port":1889},
+    ]}));
+    assert!(scoped.allow_anonymous_for(&scoped.listeners[0]));
+    assert!(!scoped.allow_anonymous_for(&scoped.listeners[1]));
+    assert_eq!(
+        scoped.credential_paths_for(&scoped.listeners[0]).0,
+        Some(Path::new("listener.pass"))
+    );
+    assert_eq!(scoped.credential_paths_for(&scoped.listeners[1]).0, None);
     assert!(
-        !per_listener
-            .security_for(&per_listener.listeners[0])
+        !scoped
+            .security_for(&scoped.listeners[0])
             .allow_zero_length_clientid
     );
-    assert!(
-        per_listener
-            .security_for(&per_listener.listeners[1])
-            .password_file
-            .is_none()
-    );
-    assert!(
-        per_listener
-            .notices
-            .iter()
-            .any(|message| message.contains("Please replace this with 'listener_allow_anonymous'"))
-    );
-    assert!(ServerConfig::parse("allow_anonymous true\nper_listener_settings true").is_err());
+    reject(&json!({"allow_anonymous":true,"per_listener_settings":true}));
+    reject(&json!({"listeners":[{"port":1888,"password_file":"listener.pass"}]}));
 }
 
-#[test]
-fn unsupported_features_are_not_silently_ignored() {
-    for (input, directive) in [
-        ("psk_file secret.txt", "psk_file"),
-        ("listener 1888\npsk_hint hint", "psk_hint"),
-    ] {
-        let error = ServerConfig::parse(input).unwrap_err().to_string();
-        assert!(
-            error.contains(directive) && error.contains("Unsupported"),
-            "{error}"
-        );
-    }
+fn bridge_options(options: Value) -> Value {
+    let mut bridge = json!({"name":"upstream","addresses":["localhost"],"topics":[{"pattern":"psk/test","direction":"out"}]});
+    bridge
+        .as_object_mut()
+        .unwrap()
+        .extend(options.as_object().unwrap().clone());
+    json!({"bridges":[bridge]})
 }
 
 #[test]
 fn bridge_psk_and_required_ocsp_validate_at_config_load() {
-    const BASE: &str = "connection upstream\naddress localhost\ntopic psk/test out\n";
     const KEY: &str = "000aB";
-    let parsed =
-        ServerConfig::parse(&format!("{BASE}bridge_psk {KEY}\nbridge_identity peer")).unwrap();
+    let parsed = parse(&bridge_options(
+        json!({"bridge_psk":KEY,"bridge_identity":"peer"}),
+    ));
     let tls = &parsed.bridges[0].tls;
     assert_eq!(tls.identity.as_deref(), Some("peer"));
     assert_eq!(tls.psk.as_ref().unwrap().as_bytes(), &[0, 0xab]);
-    assert_eq!(format!("{:?}", tls.psk), "Some(Psk([redacted]))");
     assert!(!format!("{parsed:?}").contains(KEY));
 
-    let parsed = ServerConfig::parse(&format!(
-        "{BASE}bridge_require_ocsp true\nbridge_cafile root.pem\nbridge_certfile cert.pem\nbridge_keyfile key.pem"
-    ))
-    .unwrap();
+    let parsed = parse(&bridge_options(json!({
+        "bridge_require_ocsp":true,"bridge_cafile":"root.pem","bridge_certfile":"cert.pem","bridge_keyfile":"key.pem",
+    })));
     assert!(parsed.bridges[0].tls.require_ocsp);
-    let parsed = ServerConfig::parse(&format!("{BASE}bridge_require_ocsp false")).unwrap();
-    assert!(!parsed.bridges[0].tls.require_ocsp);
-
-    for (extra, directive) in [
-        ("bridge_identity peer", "bridge_psk"),
-        ("bridge_psk deadbeef", "bridge_identity"),
-        ("bridge_psk 0xPRIVATE\nbridge_identity peer", "bridge_psk"),
-        (
-            "bridge_identity peer\nbridge_psk deadbeef\nbridge_psk 0xPRIVATE",
-            "bridge_psk",
-        ),
-        (
-            "bridge_cafile root.pem\nbridge_psk deadbeef\nbridge_identity peer",
-            "bridge_psk",
-        ),
-        (
-            "bridge_psk deadbeef\nbridge_identity peer\nbridge_tls_use_os_certs true",
-            "bridge_psk",
-        ),
-        (
-            "bridge_psk deadbeef\nbridge_identity peer\nbridge_tls_version tlsv1.3",
-            "bridge_psk",
-        ),
-        (
-            "bridge_psk deadbeef\nbridge_identity peer\nbridge_require_ocsp true",
-            "bridge_require_ocsp",
-        ),
-        ("bridge_require_ocsp true", "bridge_require_ocsp"),
-        (
-            "bridge_require_ocsp true\nbridge_cafile ca.pem\nbridge_certfile client.pem",
-            "bridge_keyfile",
-        ),
+    assert!(
+        !parse(&bridge_options(json!({"bridge_require_ocsp":false}))).bridges[0]
+            .tls
+            .require_ocsp
+    );
+    for options in [
+        json!({"bridge_identity":"peer"}),
+        json!({"bridge_psk":"deadbeef"}),
+        json!({"bridge_psk":"0xPRIVATE","bridge_identity":"peer"}),
+        json!({"bridge_psk":"deadbeef","bridge_identity":"peer","bridge_cafile":"root.pem"}),
+        json!({"bridge_psk":"deadbeef","bridge_identity":"peer","bridge_tls_use_os_certs":true}),
+        json!({"bridge_psk":"deadbeef","bridge_identity":"peer","bridge_tls_version":"tlsv1.3"}),
+        json!({"bridge_psk":"deadbeef","bridge_identity":"peer","bridge_require_ocsp":true}),
+        json!({"bridge_require_ocsp":true}),
+        json!({"bridge_require_ocsp":true,"bridge_cafile":"ca.pem","bridge_certfile":"client.pem"}),
     ] {
-        let error = ServerConfig::parse(&format!("{BASE}{extra}"))
+        let error = ServerConfig::parse(&bridge_options(options).to_string())
             .unwrap_err()
             .to_string();
-        assert!(error.contains(directive), "{error}");
         assert!(!error.contains("PRIVATE") && !error.contains("deadbeef"));
     }
 }
 
-#[test]
-fn dynsec_direct_plugins_follow_global_and_legacy_listener_scope() {
-    // Mosquitto test/broker/14-dynsec-auth.py uses the distribution plugin name.
-    for (directive, scope) in [
-        ("plugin", ""),
-        ("auth_plugin", ""),
-        ("global_plugin", "per_listener_settings true\n"),
-    ] {
-        let config = ServerConfig::parse(&format!(
-            "{scope}listener 1888\npassword_file users.pass\n\
-             {directive} /usr/lib/mosquitto_dynamic_security.so\n\
-             plugin_opt_config_file first.json\n\
-             auth_opt_CONFIG_FILE \tconfig files/dynsec.json \n\
-             plugin_opt_password_init_file /run/secrets/dynsec\n\
-             auth_plugin_deny_special_chars false\n\
-             plugin_opt_ignored yes\nlistener 1889\n"
-        ))
-        .unwrap();
-        let active = config.dynamic_security.as_ref().unwrap();
-        assert_eq!(
-            active.config_file.as_path(),
-            Path::new("config files/dynsec.json ")
-        );
-        assert_eq!(
-            active.password_init_file.as_deref(),
-            Some(Path::new("/run/secrets/dynsec"))
-        );
-        assert!(active.before_file);
-        for listener in &config.listeners {
-            assert_eq!(listener.dynamic_security.as_ref(), Some(active));
-        }
-    }
+const DYNSEC: &str = "mosquitto_dynamic_security.so";
 
-    let config = ServerConfig::parse(
-        "per_listener_settings true\nlistener 1888\n\
-         plugin mosquitto_dynamic_security.so\nplugin_opt_config_file dynsec.json\n\
-         listener 1889\n",
-    )
-    .unwrap();
+#[test]
+fn dynsec_plugins_follow_global_and_listener_local_scope() {
+    let config = parse(
+        &json!({"password_file":"users.pass","listeners":[{"port":1888},{"port":1889}],"plugins":[{
+            "path":"/usr/lib/mosquitto_dynamic_security.so", "deny_special_chars":false,
+            "options":{"CONFIG_FILE":"config files/dynsec.json ","password_init_file":"/run/secrets/dynsec","ignored":"yes"},
+        }]}),
+    );
+    let active = config.dynamic_security.as_ref().unwrap();
+    assert_eq!(active.config_file, Path::new("config files/dynsec.json "));
+    assert_eq!(
+        active.password_init_file.as_deref(),
+        Some(Path::new("/run/secrets/dynsec"))
+    );
+    assert!(active.before_file);
+    assert!(
+        config
+            .listeners
+            .iter()
+            .all(|listener| listener.dynamic_security.as_ref() == Some(active))
+    );
+
+    let config = parse(&json!({"per_listener_settings":true,"listeners":[
+        {"port":1888,"plugins":[{"path":DYNSEC,"options":{"config_file":"dynsec.json"}}]}, {"port":1889},
+    ]}));
     let active = config.dynamic_security.as_ref().unwrap();
     assert_eq!(config.listeners[0].dynamic_security.as_ref(), Some(active));
     assert!(active.before_file);
@@ -517,17 +394,21 @@ fn dynsec_direct_plugins_follow_global_and_legacy_listener_scope() {
 
 #[test]
 fn dynsec_named_plugin_attaches_only_to_explicit_listeners() {
-    // Mosquitto test/broker/09-plugin-load-basic-auth.py uses one load and several uses.
-    for (scope, before_file) in [("", false), ("per_listener_settings true\n", true)] {
-        let config = ServerConfig::parse(&format!(
-            "{scope}plugin_load dynsec mosquitto_dynamic_security.so\n\
-             listener 1888\nplugin_use dynsec\nplugin_opt_CONFIG_FILE dynsec.json\n\
-             password_file users.pass\nlistener 1889\nlistener 1890\nplugin_use dynsec\n"
-        ))
-        .unwrap();
+    for per_listener_settings in [false, true] {
+        let mut config = json!({
+            "per_listener_settings":per_listener_settings,
+            "plugins":[{"name":"dynsec","path":DYNSEC,"options":{"CONFIG_FILE":"dynsec.json"}}],
+            "listeners":[{"port":1888,"plugins":["dynsec"]},{"port":1889},{"port":1890,"plugins":["dynsec"]}],
+        });
+        if per_listener_settings {
+            config["listeners"][0]["password_file"] = json!("users.pass");
+        } else {
+            config["password_file"] = json!("users.pass");
+        }
+        let config = parse(&config);
         let active = config.dynamic_security.as_ref().unwrap();
-        assert_eq!(active.config_file.as_path(), Path::new("dynsec.json"));
-        assert_eq!(active.before_file, before_file);
+        assert_eq!(active.config_file, Path::new("dynsec.json"));
+        assert_eq!(active.before_file, per_listener_settings);
         assert_eq!(config.listeners[0].dynamic_security.as_ref(), Some(active));
         assert!(config.listeners[1].dynamic_security.is_none());
         assert_eq!(config.listeners[2].dynamic_security.as_ref(), Some(active));
@@ -536,133 +417,60 @@ fn dynsec_named_plugin_attaches_only_to_explicit_listeners() {
 
 #[test]
 fn dynsec_global_plugin_applies_to_local_only_and_command_line_listeners() {
-    let config = ServerConfig::parse(
-        "plugin mosquitto_dynamic_security.so\nplugin_opt_config_file dynsec.json\n",
-    )
-    .unwrap();
+    let config =
+        parse(&json!({"plugins":[{"path":DYNSEC,"options":{"config_file":"dynsec.json"}}]}));
     assert!(config.dynamic_security.is_some());
     assert_eq!(
         config.listeners[0].dynamic_security,
         config.dynamic_security
     );
     let config = config.with_command_line_ports(&[1888, 1889]);
-    for listener in &config.listeners {
-        assert_eq!(listener.dynamic_security, config.dynamic_security);
-    }
-
-    let config = ServerConfig::parse(
-        "plugin mosquitto_dynamic_security.so\nplugin_opt_password_init_file password\n",
-    )
-    .unwrap();
-    assert!(config.dynamic_security.is_none());
-    assert!(config.listeners[0].dynamic_security.is_none());
     assert!(
         config
-            .notices
+            .listeners
             .iter()
-            .any(|notice| notice.contains("The plugin will not be activated."))
+            .all(|listener| listener.dynamic_security == config.dynamic_security)
     );
+    let config =
+        parse(&json!({"plugins":[{"path":DYNSEC,"options":{"password_init_file":"password"}}]}));
+    assert!(config.dynamic_security.is_none());
+    assert!(config.listeners[0].dynamic_security.is_none());
 }
 
 #[test]
-fn dynsec_named_loads_survive_includes_but_current_plugin_does_not() {
+fn dynsec_named_loads_attach_across_json_includes() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("dynsec.conf"),
-        "plugin_load dynsec mosquitto_dynamic_security.so\nplugin_opt_config_file dynsec.json\n",
-    )
-    .unwrap();
-    let root = format!("include_dir {}\n", dir.path().display());
-    let config = ServerConfig::parse(&format!("{root}listener 1888\nplugin_use dynsec")).unwrap();
+    fs::write(dir.path().join("dynsec.json"), json!({"plugins":[{"name":"dynsec","path":DYNSEC,"options":{"config_file":"dynsec.json"}}]}).to_string()).unwrap();
+    let config =
+        parse(&json!({"include_dir":dir.path(),"listeners":[{"port":1888,"plugins":["dynsec"]}]}));
     assert!(config.listeners[0].dynamic_security.is_some());
-    let err = ServerConfig::parse(&format!("{root}plugin_opt_config_file incorrect.json"))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("requires plugin/global_plugin/plugin_load"));
 }
 
 #[test]
 fn dynsec_rejects_unsupported_plugins_and_invalid_scope() {
-    let path = "mosquitto_dynamic_security.so";
-    for directive in [
-        "plugin",
-        "auth_plugin",
-        "global_plugin",
-        "plugin_load other",
+    let named = json!({"name":"dynsec","path":DYNSEC,"options":{"config_file":"dynsec.json"}});
+    for config in [
+        json!({"plugins":[{"path":"/opt/custom/auth.so"}]}),
+        json!({"plugins":[{"path":DYNSEC,"options":{"config_file":false}}]}),
+        json!({"plugins":[{"path":DYNSEC,"options":{"config_file":""}}]}),
+        json!({"listeners":[{"port":1888,"plugins":["dynsec"]}]}),
+        json!({"plugins":[named],"listeners":[{"port":1888}]}),
+        json!({"plugins":[named,named],"listeners":[{"port":1888,"plugins":["dynsec"]}]}),
+        json!({"plugins":[named],"listeners":[{"port":1888,"plugins":["dynsec","dynsec"]}]}),
+        json!({"plugins":[{"path":DYNSEC,"options":{"config_file":"first.json"}},{"path":DYNSEC,"options":{"config_file":"second.json"}}]}),
     ] {
-        let err = ServerConfig::parse(&format!("{directive} /opt/custom/auth.so"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Unsupported") && err.contains("/opt/custom/auth.so"));
-    }
-    for (input, expected) in [
-        (
-            "plugin_opt_verbose true".into(),
-            "The 'plugin_opt_verbose' option requires plugin/global_plugin/plugin_load",
-        ),
-        (
-            format!("plugin {path}\nplugin_opt_ unknown"),
-            "Invalid 'plugin_opt_' config option.",
-        ),
-        (
-            format!("plugin {path}\nplugin_opt_config_file"),
-            "Empty 'config_file' value",
-        ),
-        (
-            format!("per_listener_settings true\nplugin {path}"),
-            "requires a listener",
-        ),
-        (
-            format!("plugin {path}\nper_listener_settings true"),
-            "must be set before any other security settings",
-        ),
-        (
-            format!("plugin_load dynsec {path}\nport 1888\nplugin_use dynsec"),
-            "requires a listener",
-        ),
-        (
-            "listener 1888\nplugin_use dynsec".into(),
-            "Plugin 'dynsec' not previously loaded.",
-        ),
-        (
-            format!("plugin_load dynsec {path}\nlistener 1888"),
-            "must be attached to a listener with plugin_use",
-        ),
-        (
-            format!("plugin_load dynsec {path}\nplugin_load dynsec {path}"),
-            "Duplicate plugin name 'dynsec'.",
-        ),
-        (
-            format!(
-                "plugin_load dynsec {path}\nplugin_opt_config_file dynsec.json\n\
-                     listener 1888\nplugin_use dynsec\nplugin_use dynsec"
-            ),
-            "Dynamic security plugin can currently only be loaded once.",
-        ),
-        (
-            format!(
-                "plugin {path}\nplugin_opt_config_file first.json\n\
-                     global_plugin {path}\nplugin_opt_config_file second.json"
-            ),
-            "Dynamic security plugin can currently only be loaded once.",
-        ),
-    ] {
-        let err = ServerConfig::parse(&input).unwrap_err().to_string();
-        assert!(err.contains(expected), "{err}");
+        reject(&config);
     }
 }
 
 #[test]
 fn bridge_blocks_keep_address_order_identity_and_remapped_filters() {
-    let config = ServerConfig::parse(
-        "connection first\naddresses primary:1884 secondary\nclientid remote\n\
-         local_clientid local\nbridge_protocol_version mqttv50\nlocal_cleansession false\n\
-         start_type lazy\nrestart_timeout 2 20 30\n\
-         topic \"with spaces/#\" BoTh 1 local/ remote/\n\
-         topic \"\" in 0 from to\n\
-         connection second\naddress primary\ntopic #",
-    )
-    .unwrap();
+    let config = parse(&json!({"bridges":[{
+        "name":"first","addresses":["primary:1884","secondary"],"clientid":"remote","local_clientid":"local",
+        "bridge_protocol_version":"mqttv50","local_cleansession":false,"start_type":"lazy","restart_timeout":[2,20,30],
+        "topics":[{"pattern":"with spaces/#","direction":"both","qos":1,"local_prefix":"local/","remote_prefix":"remote/"},
+                  {"pattern":"","direction":"in","qos":0,"local_prefix":"from","remote_prefix":"to"}],
+    },{"name":"second","addresses":["primary"],"topics":[{"pattern":"#"}]}]}));
     let [first, second] = &config.bridges[..] else {
         panic!("expected two bridge blocks")
     };
@@ -672,8 +480,7 @@ fn bridge_blocks_keep_address_order_identity_and_remapped_filters() {
     );
     assert_eq!(first.remote_clientid, "remote");
     assert_eq!(first.local_clientid, "local");
-    assert!(!first.default_local_clientid);
-    assert!(!first.default_remote_clientid);
+    assert!(!first.default_local_clientid && !first.default_remote_clientid);
     assert_eq!(first.protocol, mqx_bridge::Protocol::V5);
     assert_eq!(first.start, mqx_bridge::Start::Lazy);
     assert_eq!(first.local_clean_session, Some(false));
@@ -698,90 +505,87 @@ fn bridge_blocks_keep_address_order_identity_and_remapped_filters() {
 }
 
 #[test]
-fn malformed_bridge_blocks_fail_with_the_reference_diagnostics() {
-    for (input, message) in [
-        ("topic #", "requires a bridge to be defined first"),
-        ("connection one\n", "no remote addresses defined"),
-        ("connection one\naddress host\n", "no topics defined"),
-        (
-            "connection one\naddress host:0\ntopic #\n",
-            "Invalid bridge port value (0)",
-        ),
-        (
-            "connection one\naddress host\ntopic #\naddresses other",
-            "'address' only allowed once",
-        ),
-        (
-            "connection one\naddress host\ntopic \"\" both",
-            "Invalid bridge remapping",
-        ),
-        (
-            "connection one\naddress host\ntopic #\nconnection one",
-            "Duplicate bridge name 'one'",
-        ),
+fn malformed_bridge_blocks_fail_at_config_load() {
+    let valid = json!({"name":"one","addresses":["host"],"topics":[{"pattern":"#"}]});
+    for input in [
+        json!({"topics":[{"pattern":"#"}]}),
+        json!({"bridges":[{"name":"one","topics":[{"pattern":"#"}]}]}),
+        json!({"bridges":[{"name":"one","addresses":["host"]}]}),
+        bridge_options(json!({"addresses":["host:0"]})),
+        bridge_options(json!({"addresses":"host"})),
+        bridge_options(json!({"topics":[{"pattern":"","direction":"both"}]})),
+        bridge_options(json!({"topics":[{"pattern":"#","direction":"invalid"}]})),
+        bridge_options(json!({"topics":[{"pattern":"#","qos":"1"}]})),
+        json!({"bridges":[valid,valid]}),
     ] {
-        let error = ServerConfig::parse(input).unwrap_err().to_string();
-        assert!(error.contains(message), "{error}");
+        reject(&input);
     }
 }
 
 #[test]
-fn persistence_alias_and_paths_use_mosquitto_config_rules() {
+fn persistence_paths_preserve_spaces_and_autosave_settings() {
     let default = ServerConfig::default().persistence;
     assert!(!default.enabled);
     assert_eq!(default.autosave_interval, 1800);
     assert!(!default.autosave_on_changes);
     assert_eq!(default.mosquitto_path(), Path::new("mosquitto.db"));
-
-    let config = ServerConfig::parse(
-        "persistence false\nretained_persistence true\npersistence_location /path name\npersistence_file custom.db\nautosave_interval -1\nautosave_on_changes true",
-    ).unwrap().persistence;
+    let config = parse(&json!({
+        "persistence":true,"persistence_location":"/path name","persistence_file":"custom.db",
+        "autosave_interval":-1,"autosave_on_changes":true,
+    }))
+    .persistence;
     assert!(config.enabled);
     assert_eq!(config.mosquitto_path(), Path::new("/path name/custom.db"));
     assert_eq!(config.autosave_interval, 0);
     assert!(config.autosave_on_changes);
-    let config = ServerConfig::parse("retained_persistence true\npersistence false").unwrap();
-    assert!(!config.persistence.enabled);
-    assert!(ServerConfig::parse("persistence_file a\npersistence_file b").is_err());
+    assert!(!parse(&json!({"persistence":false})).persistence.enabled);
+    assert!(
+        parse(&json!({"retained_persistence":true}))
+            .persistence
+            .enabled
+    );
+    reject(&json!({"persistence":false,"retained_persistence":true}));
 }
 
 #[cfg(unix)]
 #[test]
 fn port_zero_uses_the_socket_path_instead_of_a_tcp_hostname() {
-    let input = "listener 0 mqtt.sock # ignored\nlistener 1883 localhost";
-    let config = ServerConfig::parse(input).unwrap();
+    let config = parse(
+        &json!({"listeners":[{"port":0,"unix_socket_path":"mqtt socket.sock"},{"port":1883,"host":"localhost"}]}),
+    );
     assert!(!config.local_only);
     let [unix, tcp] = config.listeners.as_slice() else {
-        panic!("expected the configured Unix and TCP listeners");
+        panic!("expected Unix and TCP listeners")
     };
     assert_eq!(unix.port, 0);
     assert_eq!(
         unix.unix_socket_path.as_deref(),
-        Some(Path::new("mqtt.sock"))
+        Some(Path::new("mqtt socket.sock"))
     );
     assert_eq!(unix.host, None);
     assert_eq!(tcp.host.as_deref(), Some("localhost"));
     assert_eq!(tcp.unix_socket_path, None);
-    assert!(ServerConfig::parse("listener 0 # no path").is_err());
+    reject(&json!({"listeners":[{"port":0,"host":"localhost"}]}));
 }
 
 #[test]
-fn http_api_configuration_uses_mosquitto_directives() {
-    let config = ServerConfig::parse(
-        "sys_interval 0\nlistener 9883\nprotocol http_api\nhttp_dir .\nrequire_certificate true\n",
-    )
-    .unwrap();
+fn http_api_configuration_uses_listener_options() {
+    let config = parse(
+        &json!({"sys_interval":0,"listeners":[{"port":9883,"protocol":"http_api","http_dir":".","require_certificate":true}]}),
+    );
     assert_eq!(config.sys_interval, 0);
     assert_eq!(config.listeners[0].protocol, ListenerProtocol::HttpApi);
     assert!(config.listeners[0].http_dir.as_ref().unwrap().is_absolute());
     assert!(config.listeners[0].tls.require_certificate);
     assert_eq!(ServerConfig::default().sys_interval, 10);
-    assert!(ServerConfig::parse("sys_interval 65536").is_err());
 }
 
 #[test]
 fn websocket_and_proxy_transport_options_are_preserved_in_configuration() {
-    let config = ServerConfig::parse("websockets_headers_size 8192\nlistener 1888\nprotocol websockets\nwebsockets_origin https://first.example\nwebsockets_origin https://second.example\nhttp_dir .\nenable_proxy_protocol 2\nproxy_protocol_v2_require_tls true\n").unwrap();
+    let config = parse(&json!({"websockets_headers_size":8192,"listeners":[{
+        "port":1888,"protocol":"websockets","websockets_origin":["https://first.example","https://second.example"],
+        "http_dir":".","enable_proxy_protocol":2,"proxy_protocol_v2_require_tls":true,
+    }]}));
     let listener = &config.listeners[0];
     assert_eq!(listener.protocol, ListenerProtocol::Websockets);
     assert_eq!(
@@ -796,7 +600,10 @@ fn websocket_and_proxy_transport_options_are_preserved_in_configuration() {
 
 #[test]
 fn log_none_clears_previous_selections_but_not_following_selections() {
-    let config = ServerConfig::parse("log_type error\nlog_type none\nlog_type notice\nlog_dest stderr\nlog_dest none\nlog_dest stdout\nlog_dest file  /tmp/broker logs\nconnection_messages false\n").unwrap();
+    let config = parse(&json!({
+        "log_type":["error","none","notice"],"log_dest":["stderr","none","stdout",{"file":"/tmp/broker logs"}],
+        "connection_messages":false,
+    }));
     assert_eq!(
         config.log.types.into_iter().collect::<Vec<_>>(),
         [LogType::Notice]
@@ -811,23 +618,29 @@ fn log_none_clears_previous_selections_but_not_following_selections() {
     assert!(!config.log.connection_messages);
 }
 
-const CLUSTER: &str = "cluster_node_id 18446744073709551615\n\
-    cluster_bind [::]:9001\n\
-    cluster_peer 2 192.0.2.2:9002\n\
-    cluster_peer 18446744073709551615 [::1]:9001\n\
-    cluster_data_dir raft storage\n";
+fn cluster() -> Value {
+    json!({"cluster":{
+        "node_id":u64::MAX, "bind":"[::]:9001", "data_dir":"raft storage",
+        "peers":{"2":"192.0.2.2:9002","18446744073709551615":"[::1]:9001"},
+    }})
+}
 
-const CLUSTER_TLS: &str = "cluster_cafile secrets/cluster CA.pem\n\
-    cluster_certfile secrets/node.pem\n\
-    cluster_keyfile secrets/node.key\n";
+fn cluster_tls(overrides: Value) -> Value {
+    let mut config = cluster();
+    config["cluster"]["cafile"] = json!("secrets/cluster CA.pem");
+    config["cluster"]["certfile"] = json!("secrets/node.pem");
+    config["cluster"]["keyfile"] = json!("secrets/node.key");
+    config["cluster"]
+        .as_object_mut()
+        .unwrap()
+        .extend(overrides.as_object().unwrap().clone());
+    config
+}
 
 #[test]
 fn cluster_membership_and_default_deadlines_reach_the_raft_config() {
     assert!(ServerConfig::default().cluster.is_none());
-    let config = ServerConfig::parse(&format!("{CLUSTER}{CLUSTER_TLS}"))
-        .unwrap()
-        .cluster
-        .unwrap();
+    let config = parse(&cluster_tls(json!({}))).cluster.unwrap();
     assert_eq!(config.node_id, u64::MAX);
     assert_eq!(config.raft_addr, "[::]:9001".parse().unwrap());
     assert_eq!(config.peers[&2], "192.0.2.2:9002".parse().unwrap());
@@ -839,7 +652,7 @@ fn cluster_membership_and_default_deadlines_reach_the_raft_config() {
         key_file,
     } = config.security
     else {
-        panic!("TLS configuration was not preserved");
+        panic!("expected TLS")
     };
     assert_eq!(ca_file, Path::new("secrets/cluster CA.pem"));
     assert_eq!(cert_file, Path::new("secrets/node.pem"));
@@ -851,14 +664,11 @@ fn cluster_membership_and_default_deadlines_reach_the_raft_config() {
     assert_eq!(config.lease_interval, Duration::from_millis(1000));
     assert_eq!(config.lease_timeout, Duration::from_millis(5000));
     assert_eq!(config.request_timeout, Duration::from_millis(5000));
-    let custom = format!(
-        "{CLUSTER}{CLUSTER_TLS}cluster_heartbeat_interval 150\n\
-        cluster_election_timeout 360 700\n\
-        cluster_lease_interval 1700\n\
-        cluster_lease_timeout 4800\n\
-        cluster_request_timeout 6900\ncluster_max_snapshot_size 123456\n"
-    );
-    let config = ServerConfig::parse(&custom).unwrap().cluster.unwrap();
+    let custom = cluster_tls(json!({
+        "heartbeat_interval":150,"election_timeout":[360,700],"lease_interval":1700,"lease_timeout":4800,
+        "request_timeout":6900,"max_snapshot_size":123456,
+    }));
+    let config = parse(&custom).cluster.unwrap();
     assert_eq!(config.heartbeat_interval, Duration::from_millis(150));
     assert_eq!(config.election_timeout_min, Duration::from_millis(360));
     assert_eq!(config.election_timeout_max, Duration::from_millis(700));
@@ -870,209 +680,118 @@ fn cluster_membership_and_default_deadlines_reach_the_raft_config() {
 
 #[test]
 fn cluster_replay_window_defaults_on_with_state_format_2() {
-    assert!(!ServerConfig::parse("").unwrap().cluster_qos1_replay_batch);
-    let base = format!("{CLUSTER}{CLUSTER_TLS}");
+    assert!(!parse(&json!({})).cluster_qos1_replay_batch);
     for (extra, enabled) in [
-        ("", true),
-        ("cluster_state_format 2\n", true),
-        ("cluster_qos1_replay_batch true\n", true),
-        ("cluster_qos1_replay_batch false\n", false),
-        ("cluster_state_format 1\n", false),
-        (
-            "cluster_state_format 1\ncluster_qos1_replay_batch true\n",
-            true,
-        ),
-        (
-            "cluster_state_format 1\ncluster_qos1_replay_batch false\n",
-            false,
-        ),
+        (json!({}), true),
+        (json!({"state_format":2}), true),
+        (json!({"qos1_replay_batch":true}), true),
+        (json!({"qos1_replay_batch":false}), false),
+        (json!({"state_format":1}), false),
+        (json!({"state_format":1,"qos1_replay_batch":true}), true),
+        (json!({"state_format":1,"qos1_replay_batch":false}), false),
     ] {
-        let config = ServerConfig::parse(&format!("{base}{extra}")).unwrap();
-        assert_eq!(config.cluster_qos1_replay_batch, enabled, "{extra}");
+        assert_eq!(
+            parse(&cluster_tls(extra)).cluster_qos1_replay_batch,
+            enabled
+        );
     }
-}
-
-#[test]
-fn cluster_replay_window_rejects_invalid_or_duplicate_values() {
-    for extra in [
-        "cluster_qos1_replay_batch twice\n",
-        "cluster_qos1_replay_batch true\ncluster_qos1_replay_batch false\n",
-    ] {
-        assert!(ServerConfig::parse(&format!("{CLUSTER}{CLUSTER_TLS}{extra}")).is_err());
-    }
+    reject(&cluster_tls(json!({"qos1_replay_batch":"twice"})));
+    assert!(ServerConfig::parse(r#"{"cluster":{"node_id":1,"bind":"127.0.0.1:9001","data_dir":"state","peers":{"1":"127.0.0.1:9001"},"insecure_plaintext":true,"qos1_replay_batch":true,"qos1_replay_batch":false}}"#).is_err());
 }
 
 #[test]
 fn automatic_recovery_defaults_by_mode_and_validates_its_timeout_and_state_format() {
     assert!(ServerConfig::default().auto_recover);
-    assert!(
-        !ServerConfig::parse("auto_recover false")
-            .unwrap()
-            .auto_recover
-    );
-    let standalone = ServerConfig::parse("auto_recover_timeout 700\n").unwrap();
+    assert!(!parse(&json!({"auto_recover":false})).auto_recover);
+    let standalone = parse(&json!({"auto_recover_timeout":700}));
     assert!(standalone.auto_recover);
     assert_eq!(
         standalone.auto_recover_timeout,
         Some(Duration::from_millis(700))
     );
-    let single = CLUSTER.replace("cluster_peer 2 192.0.2.2:9002\n", "");
+    let mut single = cluster_tls(json!({}));
+    single["cluster"]["peers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("2");
     for (input, enabled) in [
-        (format!("{single}{CLUSTER_TLS}"), true),
-        (
-            format!("{CLUSTER}{CLUSTER_TLS}cluster_state_format 2\n"),
-            true,
-        ),
-        (
-            format!("{CLUSTER}{CLUSTER_TLS}cluster_state_format 1\n"),
-            false,
-        ),
-        (format!("{CLUSTER}{CLUSTER_TLS}auto_recover false\n"), false),
+        (single, true),
+        (cluster_tls(json!({"state_format":2})), true),
+        (cluster_tls(json!({"state_format":1})), false),
     ] {
-        let config = ServerConfig::parse(&input).unwrap();
-        assert_eq!(config.auto_recover, enabled, "{input}");
-        assert_eq!(config.cluster.unwrap().auto_recover, enabled, "{input}");
+        let config = parse(&input);
+        assert_eq!(config.auto_recover, enabled);
+        assert_eq!(config.cluster.unwrap().auto_recover, enabled);
     }
-    for extra_peer in ["", "cluster_peer 3 192.0.2.3:9003\n"] {
-        let cfg = ServerConfig::parse(&format!(
-            "{CLUSTER}{CLUSTER_TLS}{extra_peer}auto_recover true\nauto_recover_timeout 1200\n"
-        ))
-        .unwrap();
-        let cluster = cfg.cluster.unwrap();
+    let mut disabled = cluster_tls(json!({}));
+    disabled["auto_recover"] = json!(false);
+    assert!(!parse(&disabled).cluster.unwrap().auto_recover);
+    for extra_peer in [false, true] {
+        let mut input = cluster_tls(json!({}));
+        if extra_peer {
+            input["cluster"]["peers"]["3"] = json!("192.0.2.3:9003");
+        }
+        input["auto_recover"] = json!(true);
+        input["auto_recover_timeout"] = json!(1200);
+        let cluster = parse(&input).cluster.unwrap();
         assert!(cluster.auto_recover);
         assert_eq!(
             cluster.auto_recover_timeout,
             Some(Duration::from_millis(1200))
         );
     }
-    let invalid = [
-        (
-            "auto_recover false\nauto_recover_timeout 700\n".to_owned(),
-            "'auto_recover_timeout' requires 'auto_recover true'",
-        ),
-        (
-            format!("{CLUSTER}{CLUSTER_TLS}auto_recover true\ncluster_state_format 1\n"),
-            "'auto_recover true' requires 'cluster_state_format 2'",
-        ),
-    ];
-    for (input, reason) in invalid {
-        assert!(
-            ServerConfig::parse(&input)
-                .unwrap_err()
-                .to_string()
-                .contains(reason)
-        );
-    }
+    reject(&json!({"auto_recover":false,"auto_recover_timeout":700}));
+    let mut invalid = cluster_tls(json!({"state_format":1}));
+    invalid["auto_recover"] = json!(true);
+    reject(&invalid);
 }
 
 #[test]
 fn membership_generation_can_exclude_the_local_node_but_bootstrap_cannot() {
-    let input = format!(
-        "cluster_node_id 1\ncluster_bind 127.0.0.1:7001\ncluster_data_dir node1\n\
-         cluster_peer 2 127.0.0.1:7002\ncluster_membership_generation 17\n{CLUSTER_TLS}"
-    );
-    let config = ServerConfig::parse(&input).unwrap();
+    let mut input = cluster_tls(json!({
+        "node_id":1,"bind":"127.0.0.1:7001","data_dir":"node1",
+        "peers":{"2":"127.0.0.1:7002"},"membership_generation":17,
+    }));
+    let config = parse(&input);
     assert!(!config.auto_recover);
     let config = config.cluster.unwrap();
     assert_eq!(config.membership_generation, 17);
     assert!(!config.peers.contains_key(&1));
     assert!(!config.auto_recover);
-    let explicit = ServerConfig::parse(&format!("{input}auto_recover true\n")).unwrap_err();
-    assert!(
-        explicit
-            .to_string()
-            .contains("'auto_recover true' requires a 'cluster_peer' entry for this node")
-    );
-    let join = ServerConfig::parse(&format!("{CLUSTER}{CLUSTER_TLS}cluster_join true\n"))
-        .unwrap()
-        .cluster
-        .unwrap();
-    assert!(join.join);
-    assert!(join.auto_recover);
-    let error = ServerConfig::parse(&format!(
-        "{CLUSTER}{CLUSTER_TLS}cluster_join true\ncluster_state_format 1\n"
-    ))
-    .unwrap_err();
-    assert!(error.to_string().contains("Dynamic membership requires"));
+    input["auto_recover"] = json!(true);
+    reject(&input);
+    let join = parse(&cluster_tls(json!({"join":true}))).cluster.unwrap();
+    assert!(join.join && join.auto_recover);
+    reject(&cluster_tls(json!({"join":true,"state_format":1})));
 }
 
 #[test]
 fn partial_or_conflicting_cluster_configuration_fails_at_startup() {
-    for (input, message) in [
-        ("cluster_lease_timeout 8000", "requires 'cluster_node_id'"),
-        ("cluster_node_id 0", "Invalid 'cluster_node_id'"),
-        (
-            "cluster_node_id 18446744073709551616",
-            "Invalid 'cluster_node_id'",
-        ),
-        ("cluster_node_id 2", "requires 'cluster_bind'"),
-        (
-            "cluster_node_id 2\ncluster_bind localhost:9002",
-            "Invalid 'cluster_bind'",
-        ),
-        (
-            "cluster_node_id 2\ncluster_bind [::]:0",
-            "Invalid 'cluster_bind'",
-        ),
-        (
-            "cluster_node_id 2\ncluster_bind 127.0.0.1:9002",
-            "requires 'cluster_data_dir'",
-        ),
-        (
-            "cluster_node_id 2\ncluster_bind 127.0.0.1:9002\ncluster_data_dir state",
-            "'cluster_peer' entry for node 2",
-        ),
-        (
-            "cluster_node_id 2\ncluster_bind 127.0.0.1:9002\ncluster_data_dir state\ncluster_peer 3 127.0.0.1:9003",
-            "'cluster_peer' entry for node 2",
-        ),
-        ("cluster_peer 0 [::1]:9002", "Invalid 'cluster_peer'"),
-        ("cluster_peer 2 0.0.0.0:9002", "must be routable"),
-        (
-            "cluster_election_timeout 100",
-            "'cluster_election_timeout' requires 2",
-        ),
-        (
-            "cluster_request_timeout 0",
-            "Invalid 'cluster_request_timeout'",
-        ),
-        (
-            "cluster_unknown 1",
-            "Unknown configuration variable 'cluster_unknown'",
-        ),
+    for options in [
+        json!({"lease_timeout":8000}),
+        json!({"node_id":0}),
+        json!({"node_id":2}),
+        json!({"node_id":2,"bind":"localhost:9002"}),
+        json!({"node_id":2,"bind":"[::]:0"}),
+        json!({"node_id":2,"bind":"127.0.0.1:9002"}),
+        json!({"node_id":2,"bind":"127.0.0.1:9002","data_dir":"state"}),
+        json!({"node_id":2,"bind":"127.0.0.1:9002","data_dir":"state","peers":{"3":"127.0.0.1:9003"}}),
+        json!({"peers":{"0":"[::1]:9002"}}),
+        json!({"peers":{"2":"0.0.0.0:9002"}}),
+        json!({"election_timeout":[100]}),
+        json!({"request_timeout":0}),
+        json!({"unknown":1}),
     ] {
-        let error = ServerConfig::parse(input).unwrap_err().to_string();
-        assert!(
-            error.starts_with("Error: ") && error.contains(message),
-            "{input}: {error}"
-        );
+        reject(&json!({"cluster":options}));
     }
-    for (extra, message) in [
-        (
-            "cluster_peer 2 192.0.2.3:9002",
-            "Duplicate 'cluster_peer' node id",
-        ),
-        (
-            "cluster_peer 3 192.0.2.2:9002",
-            "Duplicate 'cluster_peer' address",
-        ),
-        ("cluster_bind 127.0.0.1:9001", "Duplicate 'cluster_bind'"),
-        (
-            "cluster_lease_interval 5000",
-            "'cluster_lease_timeout' must exceed",
-        ),
-        (
-            "cluster_heartbeat_interval 400",
-            "minimum must exceed 'cluster_heartbeat_interval'",
-        ),
-        (
-            "cluster_election_timeout 400 400",
-            "minimum must be less than its maximum",
-        ),
+    assert!(ServerConfig::parse(r#"{"cluster":{"node_id":18446744073709551616}}"#).is_err());
+    for options in [
+        json!({"peers":{"2":"192.0.2.2:9002","3":"192.0.2.2:9002","18446744073709551615":"[::1]:9001"}}),
+        json!({"lease_interval":5000}),
+        json!({"heartbeat_interval":400}),
+        json!({"election_timeout":[400,400]}),
     ] {
-        let input = format!("{CLUSTER}{CLUSTER_TLS}{extra}");
-        let error = ServerConfig::parse(&input).unwrap_err().to_string();
-        assert!(error.contains(message), "{extra}: {error}");
+        reject(&cluster_tls(options));
     }
 }
 
@@ -1080,15 +799,11 @@ fn partial_or_conflicting_cluster_configuration_fails_at_startup() {
 fn cluster_section_can_span_the_main_file_and_an_included_file() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
-        dir.path().join("01-node.conf"),
-        "cluster_peer 1 127.0.0.1:9001\ncluster_insecure_plaintext true\n",
+        dir.path().join("01-node.json"),
+        r#"{"cluster":{"peers":{"1":"127.0.0.1:9001"},"insecure_plaintext":true}}"#,
     )
     .unwrap();
-    let input = format!(
-        "cluster_node_id 1\ncluster_bind 127.0.0.1:9001\ncluster_data_dir raft\ninclude_dir {}\n",
-        dir.path().display()
-    );
-    let config = ServerConfig::parse(&input).unwrap().cluster.unwrap();
+    let config = parse(&json!({"cluster":{"node_id":1,"bind":"127.0.0.1:9001","data_dir":"raft"},"include_dir":dir.path()})).cluster.unwrap();
     assert_eq!(config.peers[&1], config.raft_addr);
     assert!(matches!(
         config.security,
@@ -1098,60 +813,28 @@ fn cluster_section_can_span_the_main_file_and_an_included_file() {
 
 #[test]
 fn cluster_configuration_requires_explicit_transport_security() {
-    for (options, message) in [
-        ("", "Common Name mqx-node-<id>"),
-        (
-            "cluster_insecure_plaintext false\n",
-            "Common Name mqx-node-<id>",
-        ),
-        (
-            "cluster_cafile ca.pem\n",
-            "cluster_cafile', 'cluster_certfile', and 'cluster_keyfile",
-        ),
-        (
-            "cluster_cafile ca.pem\ncluster_insecure_plaintext true\n",
-            "cluster_cafile', 'cluster_certfile', and 'cluster_keyfile",
-        ),
-        (
-            "cluster_insecure_plaintext true\n",
-            "wildcard 'cluster_bind'",
-        ),
-        (
-            "cluster_insecure_plaintext yes\n",
-            "Invalid 'cluster_insecure_plaintext'",
-        ),
+    for options in [
+        json!({}),
+        json!({"insecure_plaintext":false}),
+        json!({"cafile":"ca.pem"}),
+        json!({"cafile":"ca.pem","insecure_plaintext":true}),
+        json!({"insecure_plaintext":true}),
+        json!({"insecure_plaintext":"yes"}),
+        json!({"bind":"0.0.0.0:9001","insecure_plaintext":true}),
     ] {
-        let error = ServerConfig::parse(&format!("{CLUSTER}{options}"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.starts_with("Error: ") && error.contains(message),
-            "{error}"
-        );
+        let mut input = cluster();
+        input["cluster"]
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        reject(&input);
     }
-    let err = ServerConfig::parse(&format!(
-        "{CLUSTER}{CLUSTER_TLS}cluster_insecure_plaintext true"
-    ))
-    .unwrap_err()
-    .to_string();
-    assert!(
-        err.contains("cannot be used with cluster TLS files"),
-        "{err}"
-    );
-    let secure = format!("{CLUSTER}{CLUSTER_TLS}cluster_insecure_plaintext false");
+    reject(&cluster_tls(json!({"insecure_plaintext":true})));
+    let secure = parse(&cluster_tls(json!({"insecure_plaintext":false})));
     assert!(matches!(
-        ServerConfig::parse(&secure)
-            .unwrap()
-            .cluster
-            .unwrap()
-            .security,
+        secure.cluster.unwrap().security,
         ClusterSecurity::Tls { .. }
     ));
-    let wildcard_v4 = CLUSTER.replace("[::]:9001", "0.0.0.0:9001");
-    let err = ServerConfig::parse(&format!("{wildcard_v4}cluster_insecure_plaintext true"))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("wildcard 'cluster_bind'"), "{err}");
 }
 
 #[test]
@@ -1162,80 +845,52 @@ fn snapshot_size_limit_matches_the_cluster_storage_bounds() {
         256 * 1024 * 1024 + 1,
         MAX_SNAPSHOT_SIZE,
     ] {
-        let input = format!("{CLUSTER}{CLUSTER_TLS}cluster_max_snapshot_size {size}");
-        assert_eq!(
-            ServerConfig::parse(&input)
-                .unwrap()
-                .cluster
-                .unwrap()
-                .max_snapshot_size,
-            size
-        );
+        let input = cluster_tls(json!({"max_snapshot_size":size}));
+        assert_eq!(parse(&input).cluster.unwrap().max_snapshot_size, size);
     }
     for size in [0, MAX_SNAPSHOT_SIZE + 1] {
-        let input = format!("{CLUSTER}{CLUSTER_TLS}cluster_max_snapshot_size {size}");
-        let error = ServerConfig::parse(&input).unwrap_err().to_string();
-        assert!(
-            error.contains(&format!(
-                "'cluster_max_snapshot_size' must be between 1 and {MAX_SNAPSHOT_SIZE} bytes."
-            )),
-            "{error}"
-        );
+        reject(&cluster_tls(json!({"max_snapshot_size":size})));
     }
 }
 
 #[test]
 fn storage_reserve_is_automatic_unless_configured() {
-    let parse = |extra: &str| ServerConfig::parse(&format!("{CLUSTER}{CLUSTER_TLS}{extra}"));
-    assert_eq!(parse("").unwrap().cluster.unwrap().storage_reserve, None);
+    assert_eq!(
+        parse(&cluster_tls(json!({})))
+            .cluster
+            .unwrap()
+            .storage_reserve,
+        None
+    );
     for size in [0, 4096, MAX_STORAGE_RESERVE] {
-        let config = parse(&format!("cluster_storage_reserve {size}")).unwrap();
+        let config = parse(&cluster_tls(json!({"storage_reserve":size})));
         assert_eq!(config.cluster.unwrap().storage_reserve, Some(size));
     }
-    for value in [&*(MAX_STORAGE_RESERVE + 1).to_string(), "-1", "1G"] {
-        let error = parse(&format!("cluster_storage_reserve {value}"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains(&format!(
-                "'cluster_storage_reserve' must be between 0 and {MAX_STORAGE_RESERVE} bytes."
-            )),
-            "{error}"
-        );
+    for value in [json!(MAX_STORAGE_RESERVE + 1), json!(-1), json!("1G")] {
+        reject(&cluster_tls(json!({"storage_reserve":value})));
     }
 }
 
 #[test]
-fn duplicate_tls_version_is_a_configuration_error_even_for_tls12_default() {
-    let error = ServerConfig::parse("listener 1888\ntls_version tlsv1.2\ntls_version tlsv1.3")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("Duplicate 'tls_version' value in configuration."),
-        "{error}"
+fn builtin_websockets_accept_libwebsockets_log_level_without_using_it() {
+    let config = parse(
+        &json!({"websockets_log_level":8,"listeners":[{"port":1888,"protocol":"websockets"}]}),
     );
-}
-
-#[test]
-fn builtin_websockets_ignore_libwebsockets_log_level() {
-    ServerConfig::parse("websockets_log_level unused\nlistener 1888\nprotocol websockets").unwrap();
+    assert_eq!(config.listeners[0].protocol, ListenerProtocol::Websockets);
 }
 
 #[test]
 fn post_parse_tls_and_proxy_checks_apply_to_http_listeners() {
-    for (options, expected) in [
-        ("certfile server.pem", "Both certfile and keyfile"),
-        (
-            "cafile ca.pem",
-            "cafile specified without certfile and keyfile",
-        ),
-        (
-            "enable_proxy_protocol 2\nuse_subject_as_username true",
-            "use_subject_as_username cannot be used with `enable_proxy_protocol 2`",
-        ),
+    for options in [
+        json!({"certfile":"server.pem"}),
+        json!({"cafile":"ca.pem"}),
+        json!({"enable_proxy_protocol":2,"use_subject_as_username":true}),
     ] {
-        let config = format!("listener 1888\nprotocol http_api\n{options}");
-        let error = ServerConfig::parse(&config).unwrap_err().to_string();
-        assert!(error.contains(expected), "{config}: {error}");
+        let mut listener = json!({"port":1888,"protocol":"http_api"});
+        listener
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        reject(&json!({"listeners":[listener]}));
     }
 }

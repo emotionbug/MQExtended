@@ -7,7 +7,7 @@ clients ── L4 address (owned by the network) ──┬── node A ─┐
                                                ├── node B ─┼── replicated log (Raft): every node applies every command
                                                └── node C ─┘
 each node:
-  mqx-server   mosquitto.conf, listeners: TCP / TLS / WebSocket (mqx-ws), PROXY protocol (mqx-proxy)
+  mqx-server   JSON broker config, listeners: TCP / TLS / WebSocket (mqx-ws), PROXY protocol (mqx-proxy)
     └ mqx-broker   sessions, QoS flows, retained, will, keepalive
         ├ mqx-auth    password_file / acl_file decisions; third-party plugin contract
         ├ mqx-extauth mosquitto-auth-plug and mosquitto-go-auth ports, back-end clients (wired in by mqx-server)
@@ -28,7 +28,7 @@ each node:
 | `mqx-ws` | Upgrade HTTP to WebSocket with Mosquitto's built-in handshake rules; expose the MQTT byte stream as `AsyncRead`/`AsyncWrite` |
 | `mqx-broker` | Protocol engine per connection; session lifecycle; delivery; talks to state only through the replicated-log interface |
 | `mqx-cluster` | Generic replicated state machine on openraft (durable log, snapshots, bootstrap); node leases; mesh RPC between nodes. Knows nothing about MQTT |
-| `mqx-server` | The `mqextended` binary: `mosquitto.conf` parsing, listeners, TLS, signals, wiring of the crates above |
+| `mqx-server` | The `mqextended` binary: [JSON broker configuration](configuration.md), listeners, TLS, signals, wiring of the crates above |
 | `mqx-difftest` | Test-only: runs one scenario against Mosquitto and `mqextended` and compares client transcripts |
 
 Lower crates never depend on higher ones. `mqx-codec`, `mqx-topic`, `mqx-auth` and the `mqx-proxy` parser stay sans-IO so their parity tests run without sockets. `mqx-cluster` is generic over the state machine so the broker can be tested without Raft and the cluster without MQTT.
@@ -45,7 +45,7 @@ Lower crates never depend on higher ones. `mqx-codec`, `mqx-topic`, `mqx-auth` a
 - **Node loss.** Node leases are replicated state. When a lease expires, the cluster commits the node's `Down` event; every node applies it at the same index, publishes the wills of the lost node's clients once, removes their transient sessions and keeps their persistent sessions for reconnection elsewhere. Losing a majority stops writes, unless [automatic recovery](cluster.md#automatic-recovery) is on: then a survivor starts a new single-voter branch from its applied state, and returning nodes discard the losing branch and rejoin.
 - **Uncertain writes.** When a commit may or may not have happened (leader lost mid-request), the broker closes that client's connection instead of retrying. MQTT's own resend rules (DUP on reconnect) then decide, so a retry can never deliver a QoS 0 message twice.
 
-Standalone mode (no `cluster_*` directives) applies the same state machine to an in-memory log, matching Mosquitto's default `persistence false`. Persistent sessions are always inbox-backed, so in a cluster which node held a session stops mattering after failover. See the [data model](data-model.md) for the state and [performance](performance.md) for how to measure these paths.
+Standalone mode (no `cluster` object) applies the same state machine to an in-memory log. Standalone persistence is off by default, as in Mosquitto. Persistent sessions are always inbox-backed, so in a cluster which node held a session stops mattering after failover. See the [data model](data-model.md) for the state and [performance](performance.md) for how to measure these paths.
 
 Standalone publish bursts also respect active subscriber pressure. If a clean subscriber already has a second send window queued (watermark capped at 32 queued messages), the broker lets that subscriber drain before acknowledging the burst. It waits for at most one recipient, outside the routing lock, for at most 25 ms. Other publishers remain independent. A disconnected or persistently stalled reader cannot block the publisher indefinitely; the configured queue limits and overflow policy still apply.
 

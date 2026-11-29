@@ -4,6 +4,12 @@
 mod control;
 mod dynamic_security;
 mod external;
+mod iot;
+mod iot_authorizer;
+mod iot_connections;
+mod iot_lifecycle;
+mod iot_logging;
+mod iot_provisioning;
 mod persistence;
 mod telemetry;
 pub(crate) use control::{BrokerControl, ControlResponse};
@@ -17,6 +23,8 @@ pub(crate) use external::{
     CheckStep, ExternalPlugins, ResolvedVerdict, SubscribeCheck, VerdictKey, VerdictRequest,
     VerdictTarget,
 };
+pub use iot_authorizer::IotAuthorization;
+pub(crate) use iot_lifecycle::{LifecycleConnect, LifecycleEnd};
 pub(crate) use telemetry::Store;
 
 use std::{
@@ -40,6 +48,7 @@ use crate::{
         PublishProperty, Publisher, Receive, expire_queued_message, schedule_queue_expiry,
         trim_queue,
     },
+    iot::{self as aws, MqttScope},
     persistence::PendingImport,
     retained::{Retained, RetainedVisit},
     sys::{Metric, Sampler, Tick, Values},
@@ -122,6 +131,37 @@ pub(crate) enum Command {
         previous: Option<Duration>,
         now: Duration,
     },
+    Iot(Box<mqx_iot::Request>, Option<String>),
+    IotComplete {
+        id: u64,
+        region: String,
+        account: String,
+    },
+    IotTransientAck(Lease, [u8; 16]),
+    IotConnectFailed {
+        id: Arc<str>,
+        target: Arc<str>,
+        event: Box<LifecycleConnect>,
+        now: Duration,
+    },
+    IotAuthorizerPublish(Box<mqx_iot::Request>, Box<IotAuthorization>),
+    IotProvisionAdmin(Box<mqx_iot::provisioning::Admin>, Option<String>),
+    IotProvisionDevice(
+        Lease,
+        [u8; 16],
+        Box<mqx_iot::provisioning::Device>,
+        Duration,
+    ),
+    IotLogging(
+        Box<mqx_iot::logging::Control>,
+        Option<Box<mqx_iot::logging::Sink>>,
+        Option<String>,
+    ),
+    IotJitr(
+        Box<mqx_iot::certificates::jitr::Attempt>,
+        Option<Box<mqx_iot::domains::Binding>>,
+        Duration,
+    ),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,8 +204,17 @@ pub(crate) struct Claim {
     pub(crate) internal_bridge: Option<Box<BridgeState>>,
     #[serde(default)]
     pub(crate) dynamic_security_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub(crate) verdicts: Vec<ResolvedVerdict>,
+    // Keep this positional field when a custom policy follows.
+    #[serde(default)]
+    pub(crate) username_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) iot_authorization: Option<Box<IotAuthorization>>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Claim {
@@ -326,6 +375,16 @@ pub(crate) enum Operation {
     // reservations, including those in EagerBatch.
     ReserveOutboundPrefix(OutboundPrefix),
     BridgeReleaseMid(PacketId),
+    IotReceive(Publication, bool, Box<MqttScope>),
+    IotForward(Arc<Message>, Duration, Box<MqttScope>),
+    IotLifecycleConnected(Box<LifecycleConnect>, Duration),
+    IotLifecycleDisconnect {
+        graceful: bool,
+        now: Duration,
+        expiry: Option<u32>,
+        reason: LifecycleEnd,
+    },
+    IotLifecycleUnsubscribe(Vec<String>, Duration),
 }
 
 impl Operation {
@@ -362,8 +421,11 @@ impl Operation {
             Self::Subscribe(..)
                 | Self::SubscribeDollarRoot(..)
                 | Self::Unsubscribe(_)
+                | Self::IotLifecycleUnsubscribe(..)
                 | Self::BridgePrepare { .. }
                 | Self::BridgeRemove
+                | Self::IotReceive(..)
+                | Self::IotForward(..)
         )
     }
 
@@ -372,11 +434,16 @@ impl Operation {
             Self::Receive(publication)
             | Self::ReceiveAdmitted(publication)
             | Self::ReceiveBirth { publication, .. }
+            | Self::IotReceive(publication, ..)
             | Self::BridgeNotify(publication) => Some(publication.now),
             Self::Disconnect { now, .. }
+            | Self::IotLifecycleConnected(_, now)
+            | Self::IotLifecycleDisconnect { now, .. }
+            | Self::IotLifecycleUnsubscribe(_, now)
             | Self::Subscribe(_, now)
             | Self::SubscribeDollarRoot(_, now)
             | Self::Forward(_, now)
+            | Self::IotForward(_, now, _)
             | Self::ForwardBirth { now, .. }
             | Self::Release(_, now)
             | Self::BridgePrepare { now, .. }
@@ -412,6 +479,8 @@ pub(crate) enum Reply {
     ExternalAclError,
     RetainedAclError,
     StoragePressure,
+    Iot(Box<mqx_iot::Response>),
+    Unauthorized,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +512,11 @@ pub(crate) enum Effect {
         target: VerdictTarget,
         keys: Vec<VerdictKey>,
     },
+    IotDirect {
+        owner: Epoch,
+        packet: Delivery,
+    },
+    IotDirectAck([u8; 16]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -512,8 +586,18 @@ pub(crate) struct State {
     // Append to the positional MessagePack snapshot; legacy snapshots end at queue_expiry.
     #[serde(default)]
     pub(crate) clock: Option<Duration>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default)]
     clock_pending_losses: BTreeSet<u64>,
+    #[serde(default)]
+    pub(crate) iot: Option<Box<mqx_iot::Store>>,
+    #[serde(default)]
+    iot_connections: Option<Box<iot_connections::ConnectionHistory>>,
+    #[serde(default)]
+    iot_lifecycle: BTreeMap<Epoch, iot_lifecycle::LifecycleSession>,
+    #[serde(default)]
+    last_iot_epoch: Epoch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iot_authorizers: Option<Box<iot_authorizer::Grants>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -575,10 +659,12 @@ struct Session {
     internal_bridge: Option<Box<BridgeState>>,
     #[serde(skip)]
     clean_start: bool,
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    #[serde(default)]
     pending: VecDeque<PendingDelivery>,
     #[serde(skip)]
     pending_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    username_verified: bool,
 }
 
 impl Session {
@@ -826,6 +912,16 @@ impl State {
             self.pending_will_expiry,
             self.verdicts.next_expiry(),
             self.pending_import.as_ref().map(PendingImport::deadline),
+            self.iot_connections
+                .as_ref()
+                .and_then(|history| history.next_expiry()),
+            self.iot_authorizers
+                .as_deref()
+                .and_then(iot_authorizer::Grants::next_expiry),
+            self.iot
+                .as_ref()
+                .and_then(|store| store.fleet_next_expiry())
+                .map(Duration::from_secs),
         ]
         .into_iter()
         .flatten()
@@ -934,8 +1030,16 @@ impl State {
         if publish.retain || publish.qos == QoS::ExactlyOnce || !self.owns(owner, lease) {
             return None;
         }
+        if self.config.iot.is_some()
+            && (aws::reserved(&publish.topic) || self.iot.as_ref().is_some_and(|s| s.has_rules()))
+        {
+            return None;
+        }
         let acl = self.acl_at(VerdictContext::new(now));
         let source = &self.sessions[&lease.id];
+        if source.publisher.device_target.is_some() {
+            return None;
+        }
         if publish.qos == QoS::AtLeastOnce
             && !admitted_local
             && source
@@ -1107,6 +1211,11 @@ impl State {
             mqx_cluster::ClusterError::Restore(error.to_string())
         }
         let mut restored = crate::snapshot::decode(bytes)?;
+        if !aws::compatible_namespace(restored.iot.as_deref(), self.startup_config.iot.as_ref()) {
+            return Err(invalid(
+                "AWS IoT snapshot belongs to another region or account",
+            ));
+        }
         if restored.clock < self.clock {
             return Err(invalid("broker snapshot rewinds the cluster clock"));
         }
@@ -1227,6 +1336,61 @@ impl State {
             }
             Command::DynamicSecurityControl(control) => self.dynamic_control(control, effects),
             Command::BrokerControl(control) => self.broker_control(control, effects),
+            Command::Iot(request, policy_target) => {
+                if mqx_iot::provisioning::handles(&request) {
+                    return self.reject_reserved_fleet();
+                }
+                Reply::Iot(Box::new(self.apply_iot(
+                    *request,
+                    policy_target.as_deref(),
+                    effects,
+                )))
+            }
+            Command::IotProvisionAdmin(request, policy_target) => {
+                self.apply_fleet_admin(*request, policy_target.as_deref(), effects)
+            }
+            Command::IotLogging(control, sink, policy_target) => Reply::Iot(Box::new(
+                self.apply_iot_logging(*control, sink.as_deref(), policy_target.as_deref()),
+            )),
+            Command::IotProvisionDevice(lease, connection, command, now) => {
+                self.apply_fleet_device(&lease, connection, *command, now, effects)
+            }
+            Command::IotAuthorizerPublish(request, authorization) => Reply::Iot(Box::new(
+                self.apply_authorizer_publish(*request, *authorization, effects),
+            )),
+            Command::IotJitr(attempt, domain, now) => {
+                self.apply_iot_jitr(*attempt, domain.as_deref(), now, effects);
+                Reply::NoChange
+            }
+            Command::IotComplete {
+                id,
+                region,
+                account,
+            } => {
+                if self.iot.as_mut().is_some_and(|store| {
+                    store.accepts_namespace(&region, &account) && store.complete(id)
+                }) {
+                    self.persistence_changes += 1;
+                }
+                Reply::NoChange
+            }
+            Command::IotTransientAck(lease, nonce) => {
+                if self.claimed_session(&lease).is_some_and(|session| {
+                    session.inbox.is_none() && session.publisher.device_target.is_some()
+                }) {
+                    effects.push(Effect::IotDirectAck(nonce));
+                }
+                Reply::NoChange
+            }
+            Command::IotConnectFailed {
+                id,
+                target,
+                event,
+                now,
+            } => {
+                self.lifecycle_failed(&id, &target, *event, now, effects);
+                Reply::NoChange
+            }
             Command::Boot {
                 owner,
                 previous,
@@ -1424,6 +1588,7 @@ impl State {
             }
         }
         for id in lost {
+            self.lifecycle_disconnect(&id, now, LifecycleEnd::Lost, effects);
             self.offline(id, now, false, effects);
         }
     }
@@ -1431,6 +1596,19 @@ impl State {
     fn expire(&mut self, now: Duration, effects: &mut Vec<Effect>) {
         self.expire_import(now);
         self.verdicts.expire(now);
+        if self
+            .iot
+            .as_mut()
+            .is_some_and(|s| s.fleet_expire(now.as_secs()))
+        {
+            self.persistence_changes += 1;
+        }
+        if let Some(history) = &mut self.iot_connections {
+            history.expire(now);
+        }
+        if let Some(grants) = &mut self.iot_authorizers {
+            grants.expire(now);
+        }
         if self.queue_expiry.at.is_some_and(|at| at <= now) {
             self.expire_queues(now, effects);
         }
@@ -1561,6 +1739,8 @@ impl State {
                     self.dynamic_security.as_ref(),
                     &self.external_plugins,
                     &self.verdicts,
+                    self.iot.as_deref().zip(self.config.iot.as_ref()),
+                    self.iot_authorizers.as_deref(),
                     VerdictContext::new(now),
                 );
                 effects.push(Effect::NeedVerdicts {
@@ -1637,6 +1817,10 @@ impl State {
     }
 
     fn offline(&mut self, id: Arc<str>, now: Duration, graceful: bool, effects: &mut Vec<Effect>) {
+        self.lifecycle_disconnect(&id, now, LifecycleEnd::Unknown, effects);
+        if self.iot_connections.is_some() {
+            self.record_iot_disconnect(&id, now, false);
+        }
         let session = self.sessions.get_mut(&id).unwrap();
         let expiry = session.v5.as_ref().map(|v5| v5.session_expiry);
         let persistent = expiry.map_or(session.inbox.is_some(), |interval| interval != 0);
@@ -1686,6 +1870,47 @@ impl State {
         mut claim: Claim,
         effects: &mut Vec<Effect>,
     ) -> Reply {
+        let custom = claim
+            .publisher
+            .device_target
+            .as_deref()
+            .is_some_and(iot_authorizer::is_marker);
+        if custom != claim.iot_authorization.is_some() {
+            return Reply::Unauthorized;
+        }
+        if claim
+            .publisher
+            .device_target
+            .as_deref()
+            .and_then(mqx_iot::provisioning::bootstrap_arn)
+            .is_some()
+            && (!claim.clean_start
+                || claim.will.is_some()
+                || claim.v5.as_ref().is_some_and(|v5| v5.session_expiry != 0))
+        {
+            return Reply::Unauthorized;
+        }
+        if claim.publisher.device_target.is_some() {
+            if claim.bridge || claim.internal_bridge.is_some() {
+                return Reply::Unauthorized;
+            }
+            let allowed = if custom {
+                self.authorizer_claim_allowed(&claim)
+            } else {
+                let acl = self.acl_at(VerdictContext::new(claim.now));
+                acl.device_allows(
+                    &claim.publisher,
+                    "iot:Connect",
+                    "client",
+                    &claim.publisher.id,
+                ) && claim.will.as_ref().is_none_or(|will| {
+                    acl.device_allows(&claim.publisher, "iot:Publish", "topic", &will.topic)
+                })
+            };
+            if !allowed {
+                return Reply::Unauthorized;
+            }
+        }
         if claim.dynamic_security_revision.is_some_and(|revision| {
             self.dynamic_security
                 .as_ref()
@@ -1756,11 +1981,20 @@ impl State {
         let mut present = false;
         if let Some(previous) = self.sessions.get(&id) {
             let expired = previous.expires.is_some_and(|at| at <= claim.now);
+            if !expired
+                && !iot_authorizer::same_principal(
+                    previous.publisher.device_target.as_deref(),
+                    claim.publisher.device_target.as_deref(),
+                )
+            {
+                return Reply::Unauthorized;
+            }
             let due_will = previous.will_at.is_some_and(|at| at <= claim.now);
             let persistent = previous.persistent();
             let active = previous.owner.is_some();
             if active {
                 effects.push(Effect::Takeover(previous.epoch));
+                self.lifecycle_disconnect(&id, claim.now, LifecycleEnd::Duplicate, effects);
             }
             present = !claim.clean_start && persistent && !expired;
             let will = self.take_will(&id);
@@ -1784,6 +2018,7 @@ impl State {
         self.persistence_changes += u64::from(!claim.clean_start);
         self.last_epoch += 1;
         let epoch = self.last_epoch;
+        self.bind_authorizer(&id, epoch, &mut claim);
         let session = self.sessions.entry(id.clone()).or_insert_with(|| Session {
             publisher: claim.publisher.clone(),
             epoch,
@@ -1800,8 +2035,10 @@ impl State {
             clean_start: claim.clean_start,
             pending: VecDeque::new(),
             pending_bytes: 0,
+            username_verified: false,
         });
         session.publisher = claim.publisher;
+        session.username_verified = claim.username_verified;
         session.epoch = epoch;
         session.owner = Some(owner);
         session.will = claim.will.map(Box::new);
@@ -1834,10 +2071,33 @@ impl State {
                 self.dynamic_security.as_ref(),
                 &self.external_plugins,
                 &self.verdicts,
+                self.iot.as_deref().zip(self.config.iot.as_ref()),
+                self.iot_authorizers.as_deref(),
                 VerdictContext::new(claim.now).with_pins(&pinned, true),
             );
+            let iot = self.config.iot.is_some() || self.iot.is_some();
             session.inbox.as_mut().unwrap().resume(
-                |topic, writing| {
+                |message, writing| {
+                    let topic = &message.topic;
+                    if iot && message.source.id.as_ref() == aws::DIRECT_SOURCE {
+                        return false;
+                    }
+                    if iot && aws::reserved(topic) {
+                        return !writing
+                            && message.source.id.as_ref() == aws::SERVICE_SOURCE
+                            && !internal_bridge
+                            && (if aws::event_topic(topic) {
+                                publisher.device_target.as_deref().is_some_and(|target| {
+                                    aws::certificate_principal(target).is_some()
+                                })
+                            } else {
+                                aws::broadcast_thing(topic).is_some_and(|thing| {
+                                    acl.owns_shadow(publisher, claim.username_verified, thing)
+                                })
+                            })
+                            && acl.check(publisher, topic, Access::Read, false, None)
+                                == AclDecision::Allow;
+                    }
                     // A replica may see a queued publication the claiming node
                     // could not precheck. It already passed ACL when queued.
                     internal_bridge
@@ -1857,6 +2117,9 @@ impl State {
             );
             self.queue_expiry.update(session);
         }
+        if session.publisher.device_target.is_some() || self.iot_connections.is_some() {
+            self.record_iot_claim(&id, claim.now);
+        }
         let lease = Lease { id, epoch };
         if owner != Owner::LOCAL {
             effects.push(Effect::Attach {
@@ -1864,6 +2127,18 @@ impl State {
                 token,
                 lease: lease.clone(),
             });
+        }
+        if present && (self.config.iot.is_some() || self.iot.is_some()) {
+            let session = self.sessions.get_mut(&lease.id).unwrap();
+            session
+                .pending
+                .retain(|entry| !aws::reserved(&entry.packet.message.topic));
+            session.pending_bytes = session
+                .pending
+                .iter()
+                .map(|p| p.packet.message.payload.len())
+                .sum();
+            self.pending_sessions.invalidate(&lease.id);
         }
         if present && !self.sessions[&lease.id].pending.is_empty() {
             self.pending_sessions.invalidate(&lease.id);
@@ -1882,7 +2157,8 @@ impl State {
         let inbox_changed = match &operation {
             Operation::Receive(publication)
             | Operation::ReceiveAdmitted(publication)
-            | Operation::ReceiveBirth { publication, .. } => publication.packet.packet_id.is_some(),
+            | Operation::ReceiveBirth { publication, .. }
+            | Operation::IotReceive(publication, ..) => publication.packet.packet_id.is_some(),
             Operation::Ack(..)
             | Operation::Release(..)
             | Operation::NextOutbound(_)
@@ -1918,6 +2194,8 @@ impl State {
             self.dynamic_security.as_ref(),
             &self.external_plugins,
             &self.verdicts,
+            self.iot.as_deref().zip(self.config.iot.as_ref()),
+            self.iot_authorizers.as_deref(),
             context,
         );
         let Some(session) = self
@@ -1930,23 +2208,47 @@ impl State {
         let admitted_local = matches!(
             &operation,
             Operation::ReceiveAdmitted(_)
+                | Operation::IotReceive(_, true, _)
                 | Operation::ReceiveBirth {
                     admitted_local: true,
                     ..
                 }
         );
         let birth = matches!(&operation, Operation::ReceiveBirth { .. });
+        let mut mqtt_scope = None;
+        let operation = match operation {
+            Operation::IotReceive(publication, _, scope) => {
+                mqtt_scope = Some(scope);
+                Operation::Receive(publication)
+            }
+            operation => operation,
+        };
         let check_root_leaf = matches!(&operation, Operation::SubscribeDollarRoot(..));
         match operation {
             Operation::Disconnect {
                 graceful,
                 now,
                 expiry,
+            }
+            | Operation::IotLifecycleDisconnect {
+                graceful,
+                now,
+                expiry,
+                ..
             } => {
+                let reason = match operation {
+                    Operation::IotLifecycleDisconnect { reason, .. } => reason,
+                    _ => LifecycleEnd::Unknown,
+                };
                 if let Some((v5, expiry)) = session.v5.as_mut().zip(expiry) {
                     v5.session_expiry = expiry;
                 }
+                self.lifecycle_disconnect(&lease.id, now, reason, effects);
                 self.offline(lease.id.clone(), now, graceful, effects);
+                Reply::NoChange
+            }
+            Operation::IotLifecycleConnected(event, now) => {
+                self.lifecycle_connect(lease, *event, now, effects);
                 Reply::NoChange
             }
             Operation::BridgePrepare {
@@ -2056,7 +2358,9 @@ impl State {
                 self.persistence_changes += u64::from(matches!(reply, Reply::Subscribed(_)));
                 reply
             }
-            Operation::Unsubscribe(filters) => {
+            Operation::Unsubscribe(filters) | Operation::IotLifecycleUnsubscribe(filters, _) => {
+                let lifecycle = self.iot_lifecycle.contains_key(&lease.epoch);
+                let mut removed = Vec::new();
                 let mut reason = R::SUCCESS;
                 let mut reasons = if session.v5.is_some() {
                     Vec::with_capacity(filters.len())
@@ -2099,6 +2403,9 @@ impl State {
                             &lease.id,
                             &filter,
                         );
+                        if lifecycle {
+                            removed.push(filter);
+                        }
                     }
                     if session.v5.is_some() {
                         reasons.push(reason.0);
@@ -2106,6 +2413,14 @@ impl State {
                 }
                 // handle_unsubscribe.c: handle__unsubscribe counts once per packet.
                 self.persistence_changes += 1;
+                if !removed.is_empty() {
+                    self.log_iot_session(
+                        &lease.id,
+                        mqx_iot::logging::EventKind::Unsubscribe,
+                        context.now,
+                    );
+                }
+                self.lifecycle_subscriptions(&lease.id, context.now, false, removed, effects);
                 Reply::Unsubscribed(reasons)
             }
             Operation::Receive(publication)
@@ -2118,14 +2433,42 @@ impl State {
                 if matches!(rejection, Some(Reply::ExternalAclError)) {
                     return Reply::ExternalAclError;
                 }
+                let rejection = rejection.or_else(|| {
+                    let shadow = aws::shadow_topic(&publish.topic);
+                    let thing = aws::service_thing(&publish.topic)?;
+                    if mqtt_scope.is_some()
+                        && (qos == QoS::ExactlyOnce
+                            || publish.retain
+                            || shadow.is_some_and(|(_, path)| !aws::shadow_request(path))
+                            || !acl.session_owns_shadow(session, thing))
+                    {
+                        Some(Reply::PublishReason(R::NOT_AUTHORIZED.0))
+                    } else {
+                        None
+                    }
+                });
                 if let Some(Reply::PublishReason(reason)) = rejection {
                     if qos == QoS::AtLeastOnce || (qos == QoS::ExactlyOnce && session.v5.is_some())
                     {
                         if let Some(inbox) = &mut session.inbox {
                             inbox.credit_incoming();
                         } else if !admitted_local {
+                            if reason == R::NOT_AUTHORIZED.0 {
+                                self.log_iot_session(
+                                    &lease.id,
+                                    mqx_iot::logging::EventKind::PublishDenied,
+                                    context.now,
+                                );
+                            }
                             return Reply::ReceiveLocal(None, reason);
                         }
+                    }
+                    if reason == R::NOT_AUTHORIZED.0 {
+                        self.log_iot_session(
+                            &lease.id,
+                            mqx_iot::logging::EventKind::PublishDenied,
+                            context.now,
+                        );
                     }
                     return Reply::PublishReason(reason);
                 }
@@ -2159,10 +2502,19 @@ impl State {
                             break 'publish Reply::PublishReason(R::QUOTA_EXCEEDED.0);
                         }
                     }
+                    if let Some(scope) = mqtt_scope {
+                        let reply =
+                            self.apply_mqtt_service(lease, message, *scope, context, effects);
+                        self.log_iot_publish_result(&lease.id, &reply, context.now);
+                        return reply;
+                    }
                     self.forward(message, context, effects)
                 };
                 if let Some(copy) = copy {
                     self.publish_with_verdicts(copy, context, effects);
+                }
+                if !deferred {
+                    self.log_iot_publish_result(&lease.id, &reply, context.now);
                 }
                 reply
             }
@@ -2171,13 +2523,36 @@ impl State {
                     return Reply::LocalInbox;
                 };
                 if let Some(message) = inbox.release(id) {
-                    self.publish_with_verdicts(message, context, effects);
+                    self.publish_application(message, context, effects);
                 }
                 Reply::NoChange
             }
             // handle_publish.c: handle__publish checks WRITE once. A local
             // inbox forwards an admitted PUBLISH, like db__message_release_incoming.
-            Operation::Forward(message, _) => self.forward(message, context, effects),
+            Operation::Forward(message, _) => {
+                let reply = self.forward(message, context, effects);
+                self.log_iot_publish_result(&lease.id, &reply, context.now);
+                reply
+            }
+            Operation::IotForward(message, _, scope) => {
+                let reply = if aws::service_thing(&message.topic).is_some_and(|thing| {
+                    acl.session_owns_shadow(session, thing)
+                        && (session.publisher.device_target.is_none()
+                            || acl.device_allows(
+                                &session.publisher,
+                                "iot:Publish",
+                                "topic",
+                                &message.topic,
+                            ))
+                }) {
+                    self.apply_mqtt_service(lease, message, *scope, context, effects)
+                } else {
+                    Reply::PublishReason(R::NOT_AUTHORIZED.0)
+                };
+                self.log_iot_publish_result(&lease.id, &reply, context.now);
+                reply
+            }
+            Operation::IotReceive(..) => unreachable!("normalized before match"),
             Operation::ForwardBirth {
                 message,
                 now: _,
@@ -2190,11 +2565,20 @@ impl State {
                     Reply::PublishReason(R::QUOTA_EXCEEDED.0)
                 };
                 self.publish_with_verdicts(copy, context, effects);
+                self.log_iot_publish_result(&lease.id, &reply, context.now);
                 reply
             }
             Operation::Ack(..) | Operation::ReceivedInFlight(_) => {
                 let Some(inbox) = &mut session.inbox else {
                     return Reply::LocalInbox;
+                };
+                let nonce = match operation {
+                    Operation::Ack(id, Ack::Acknowledged)
+                        if session.publisher.device_target.is_some() =>
+                    {
+                        inbox.iot_direct_nonce(id)
+                    }
+                    _ => None,
                 };
                 let (ack, acknowledged) = match operation {
                     Operation::Ack(id, ack) => (ack, inbox.replay_ack(id, ack, &self.config)),
@@ -2204,6 +2588,9 @@ impl State {
                     _ => unreachable!(),
                 };
                 if acknowledged {
+                    if let Some(nonce) = nonce {
+                        effects.push(Effect::IotDirectAck(nonce));
+                    }
                     self.persistence_changes += u64::from(ack.counts_for_persistence());
                     if inbox.has_outbound(&self.config) {
                         effects.push(Effect::Ready(lease.clone()));
@@ -2267,15 +2654,20 @@ impl State {
         context: VerdictContext<'_>,
         effects: &mut Vec<Effect>,
     ) -> Reply {
-        Reply::PublishReason(if self.publish_with_verdicts(message, context, effects) {
-            R::SUCCESS.0
-        } else {
-            R::NO_MATCHING_SUBSCRIBERS.0
-        })
+        Reply::PublishReason(self.publish_application(message, context, effects).0)
     }
 
     fn remove_session(&mut self, id: &Arc<str>) {
         let session = self.sessions.remove(id).unwrap();
+        if session
+            .publisher
+            .device_target
+            .as_deref()
+            .is_some_and(iot_authorizer::is_marker)
+            && let Some(grants) = self.iot_authorizers.as_mut()
+        {
+            grants.remove(id);
+        }
         self.queue_expiry.remove(id);
         if !session.pending.is_empty() {
             self.pending_sessions.remove(id);
@@ -2314,6 +2706,8 @@ impl State {
             self.dynamic_security.as_ref(),
             &self.external_plugins,
             &self.verdicts,
+            self.iot.as_deref().zip(self.config.iot.as_ref()),
+            self.iot_authorizers.as_deref(),
             context,
         );
         let mut deliveries = DeliverySink {
@@ -2328,6 +2722,8 @@ impl State {
             storage_pressure: !self.storage_pressure.is_empty(),
         };
         let mut codes = Vec::with_capacity(filters.len());
+        let lifecycle = self.iot_lifecycle.contains_key(&self.sessions[id].epoch);
+        let mut accepted = Vec::new();
         for request in filters {
             let SubscriptionRequest {
                 filter,
@@ -2399,6 +2795,9 @@ impl State {
                                     }
                                     RetainedVisit::Replay(message) => message,
                                 };
+                                if self.config.iot.is_some() && aws::reserved(&message.topic) {
+                                    return true;
+                                }
                                 let session = self.sessions.get_mut(id).unwrap();
                                 let read = acl.session_check(session, &message.topic, Access::Read);
                                 let (decision, check) = if read == AclDecision::Allow {
@@ -2434,6 +2833,9 @@ impl State {
                 }
             }
             let session = self.sessions.get_mut(id).unwrap();
+            if lifecycle {
+                accepted.push(filter.clone());
+            }
             if let Some(entry) = session.filters.get_mut(filter.as_str()) {
                 entry.subscription = subscription;
             } else {
@@ -2453,6 +2855,19 @@ impl State {
             }
             codes.push(SubscribeReturnCode::Success(qos));
         }
+        if codes
+            .iter()
+            .any(|code| matches!(code, SubscribeReturnCode::Success(_)))
+        {
+            self.log_iot_session(id, mqx_iot::logging::EventKind::Subscribe, context.now);
+        } else if !codes.is_empty() {
+            self.log_iot_session(
+                id,
+                mqx_iot::logging::EventKind::SubscribeDenied,
+                context.now,
+            );
+        }
+        self.lifecycle_subscriptions(id, context.now, true, accepted, effects);
         Reply::Subscribed(codes)
     }
 
@@ -2486,9 +2901,22 @@ impl State {
 
     fn publish_with_verdicts(
         &mut self,
+        message: Arc<Message>,
+        context: VerdictContext<'_>,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        if self.config.iot.is_some() && aws::reserved(&message.topic) {
+            return false;
+        }
+        self.publish_routed(message, context, effects, false)
+    }
+
+    fn publish_routed(
+        &mut self,
         mut message: Arc<Message>,
         context: VerdictContext<'_>,
         effects: &mut Vec<Effect>,
+        shadow: bool,
     ) -> bool {
         // Old log entries can forward a Message directly rather than a Publication.
         if message.broker_expires.is_none() {
@@ -2507,9 +2935,12 @@ impl State {
                 self.dynamic_security.as_ref(),
                 &self.external_plugins,
                 &self.verdicts,
+                self.iot.as_deref().zip(self.config.iot.as_ref()),
+                self.iot_authorizers.as_deref(),
                 context,
             ),
             message: &message,
+            shadow_thing: shadow.then(|| aws::broadcast_thing(topic).unwrap()),
             id: self.last_message,
             matched: false,
             deliveries: DeliverySink {
@@ -2624,6 +3055,7 @@ struct Router<'a> {
     sessions: &'a mut BTreeMap<Arc<str>, Session>,
     acl: Acls<'a>,
     message: &'a Arc<Message>,
+    shadow_thing: Option<&'a str>,
     id: u64,
     matched: bool,
     deliveries: DeliverySink<'a>,
@@ -2634,6 +3066,23 @@ impl Router<'_> {
         self.matched = true;
         let session = self.sessions.get_mut(id).unwrap();
         let message = self.message;
+        if self.deliveries.config.iot.is_some()
+            && aws::event_topic(&message.topic)
+            && (message.source.id.as_ref() != aws::SERVICE_SOURCE
+                || !session
+                    .publisher
+                    .device_target
+                    .as_deref()
+                    .is_some_and(|target| aws::certificate_principal(target).is_some()))
+        {
+            return;
+        }
+        if self
+            .shadow_thing
+            .is_some_and(|thing| !self.acl.session_owns_shadow(session, thing))
+        {
+            return;
+        }
         if !matches_delivery(session, sub, &message.source.id, shared) {
             return;
         }
@@ -2839,6 +3288,8 @@ struct Acls<'a> {
     dynamic: Option<&'a DynamicSecurity>,
     plugins: &'a ExternalPlugins,
     cache: &'a VerdictCache,
+    iot: Option<(&'a mqx_iot::Store, &'a (String, String))>,
+    iot_authorizers: Option<&'a iot_authorizer::Grants>,
     context: VerdictContext<'a>,
 }
 
@@ -2848,6 +3299,8 @@ impl<'a> Acls<'a> {
         dynamic: Option<&'a DynamicPolicy>,
         plugins: &'a ExternalPlugins,
         cache: &'a VerdictCache,
+        iot: Option<(&'a mqx_iot::Store, &'a (String, String))>,
+        iot_authorizers: Option<&'a iot_authorizer::Grants>,
         context: VerdictContext<'a>,
     ) -> Self {
         Self {
@@ -2855,6 +3308,8 @@ impl<'a> Acls<'a> {
             dynamic: dynamic.map(|policy| policy.data.as_ref()),
             plugins,
             cache,
+            iot,
+            iot_authorizers,
             context,
         }
     }
@@ -2966,6 +3421,7 @@ mod tests {
                     security: 1,
                     dynamic_security: None,
                     external: None,
+                    device_target: None,
                 },
                 clean_start: transient,
                 bridge: false,
@@ -2976,6 +3432,8 @@ mod tests {
                 internal_bridge: None,
                 dynamic_security_revision: None,
                 verdicts: Vec::new(),
+                username_verified: false,
+                iot_authorization: None,
             },
         }
     }
@@ -3670,7 +4128,7 @@ mod tests {
     }
 
     #[test]
-    fn session_snapshot_keeps_legacy_will_and_bridge_layout() {
+    fn session_snapshot_restores_will_and_bridge_with_or_without_new_fields() {
         let mut state = State::new(Arc::new(BrokerConfig::default()));
         for (id, optional_state) in [("plain", false), ("bridge", true)] {
             let id: Arc<str> = id.into();
@@ -3714,7 +4172,11 @@ mod tests {
                 bridge,
             ))
             .unwrap();
-            assert_eq!(rmp_serde::to_vec(session).unwrap(), legacy);
+            let current = rmp_serde::to_vec(session).unwrap();
+            assert_eq!(
+                &rmp_serde::from_slice::<Session>(&current).unwrap(),
+                session
+            );
             assert_eq!(&rmp_serde::from_slice::<Session>(&legacy).unwrap(), session);
         }
     }
@@ -3878,6 +4340,7 @@ mod tests {
                 security: 1,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             last_mid: 0,
             expiry_interval: None,
@@ -4236,6 +4699,7 @@ mod tests {
                 security: 1,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             topic: topic.into(),
             payload: Bytes::from_static(b"retained"),
@@ -4631,6 +5095,7 @@ mod tests {
                 security: 1,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             topic: "topic".into(),
             payload: Bytes::from_static(b"payload"),

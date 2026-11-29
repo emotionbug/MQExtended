@@ -2315,6 +2315,7 @@ dependencies = [
 name = "mqx-broker"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
@@ -2323,8 +2324,10 @@ dependencies = [
  "mqx-auth",
  "mqx-cluster",
  "mqx-codec",
+ "mqx-iot",
  "mqx-topic",
  "nix",
+ "openssl",
  "proptest",
  "rmp-serde",
  "serde",
@@ -2431,6 +2434,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqx-iot"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "http",
+ "mqx-topic",
+ "openssl",
+ "percent-encoding",
+ "ring",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "uuid",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "mqx-proxy"
 version = "0.1.0"
 dependencies = [
@@ -2460,6 +2483,7 @@ dependencies = [
  "mqx-cluster",
  "mqx-codec",
  "mqx-extauth",
+ "mqx-iot",
  "mqx-proxy",
  "mqx-topic",
  "mqx-ws",
@@ -2468,6 +2492,7 @@ dependencies = [
  "percent-encoding",
  "rcgen",
  "ring",
+ "roxmltree",
  "rustls",
  "serde",
  "serde_json",
@@ -3347,6 +3372,15 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

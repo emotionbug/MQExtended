@@ -70,16 +70,49 @@ pub(crate) fn acceptor_for(
     } else {
         tls
     };
-    mqtt_acceptor(port, tls)
+    mqtt_acceptor(port, tls, None)
 }
 
-fn mqtt_acceptor(port: u16, tls: &TlsConfig) -> Result<Option<ListenerAcceptor>, ServerError> {
+pub(crate) fn domain_acceptor(
+    port: u16,
+    tls: &TlsConfig,
+    binding: &mqx_iot::domains::Binding,
+) -> Result<TlsAcceptor, ServerError> {
+    let incompatible = || ServerError::Tls {
+        port,
+        message: "AWS IoT domains require the configured TLS 1.3 profile".into(),
+    };
+    if !crate::iot_domains::domain_tls(tls) {
+        return Err(incompatible());
+    }
+    match mqtt_acceptor(port, tls, Some(&binding.domain_name))? {
+        Some(ListenerAcceptor::Rustls(acceptor)) => Ok(acceptor),
+        _ => Err(incompatible()),
+    }
+}
+
+fn mqtt_acceptor(
+    port: u16,
+    tls: &TlsConfig,
+    domain: Option<&str>,
+) -> Result<Option<ListenerAcceptor>, ServerError> {
     let error = |message| ServerError::Tls { port, message };
     let (certfile, keyfile) = match (&tls.certfile, &tls.keyfile) {
         (Some(certfile), Some(keyfile)) => (certfile, keyfile),
         (None, None) => return Ok(None),
         _ => return Err(error("both certfile and keyfile are required".into())),
     };
+    let jitr = tls.aws_iot_jitr.as_ref();
+    if jitr.is_some()
+        && (!tls.aws_iot_certificate
+            || !tls.require_certificate
+            || tls.disable_client_cert_date_checks
+            || tls.capath.is_some())
+    {
+        return Err(error(
+            "aws_iot_jitr requires direct mTLS with client date checks".into(),
+        ));
+    }
     if tls.require_certificate && tls.disable_client_cert_date_checks {
         return openssl_acceptor(tls, certfile, keyfile)
             .map(|acceptor| Some(ListenerAcceptor::OpenSsl(acceptor)))
@@ -87,9 +120,32 @@ fn mqtt_acceptor(port: u16, tls: &TlsConfig) -> Result<Option<ListenerAcceptor>,
     }
 
     let chain = pem_contents::<CertificateDer<'static>>(certfile, "certfile").map_err(error)?;
+    if let Some(domain) = domain.or_else(|| jitr.map(|jitr| jitr.sni.as_str())) {
+        let leaf = chain
+            .first()
+            .ok_or_else(|| error("Domain listener requires a leaf certificate".into()))?;
+        crate::iot_domains::validate_certificate(leaf, domain).map_err(error)?;
+    }
     let key = private_key(keyfile).map_err(error)?;
     let mut roots = RootCertStore::empty();
-    client_roots(tls, |cert| roots.add(cert)).map_err(error)?;
+    if let Some(jitr) = jitr {
+        let path = tls
+            .cafile
+            .as_deref()
+            .ok_or_else(|| error("aws_iot_jitr requires cafile".into()))?;
+        let certs = pem_contents::<CertificateDer<'static>>(path, "cafile").map_err(error)?;
+        let [cert]: [_; 1] = certs
+            .try_into()
+            .map_err(|_| error("aws_iot_jitr requires exactly one CA in cafile".into()))?;
+        if !jitr_ca_matches(cert.as_ref(), &jitr.ca_certificate_id) {
+            return Err(error(
+                "aws_iot_jitr fingerprint does not match the CA in cafile".into(),
+            ));
+        }
+        roots.add(cert).map_err(|e| error(format!("cafile: {e}")))?;
+    } else {
+        client_roots(tls, |cert| roots.add(cert)).map_err(error)?;
+    }
     let crls = if let Some(path) = &tls.crlfile {
         let lists = pem_contents::<CertificateRevocationListDer<'static>>(path, "crlfile")
             .map_err(error)?;
@@ -133,8 +189,23 @@ fn mqtt_acceptor(port: u16, tls: &TlsConfig) -> Result<Option<ListenerAcceptor>,
         .with_single_cert(chain, key)
         .map_err(|e| error(format!("certfile/keyfile: {e}")))?;
     config.ignore_client_order = true;
+    if jitr.is_some() {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    }
+    if domain.is_some() || jitr.is_some() {
+        config.send_tls13_tickets = 0;
+    }
     let acceptor = TlsAcceptor::from(Arc::new(config));
     Ok(Some(ListenerAcceptor::Rustls(acceptor)))
+}
+
+pub(crate) fn jitr_ca_matches(der: &[u8], pin: &str) -> bool {
+    let hex = b"0123456789abcdef";
+    pin.len() == 64
+        && openssl::sha::sha256(der)
+            .into_iter()
+            .zip(pin.as_bytes().as_chunks::<2>().0)
+            .all(|(byte, pair)| *pair == [hex[usize::from(byte >> 4)], hex[usize::from(byte & 15)]])
 }
 
 fn openssl_acceptor(
@@ -637,7 +708,16 @@ fn cipher_matches(suite: SupportedCipherSuite, selector: &str, ssl12: bool) -> O
     })
 }
 
-pub(crate) fn identity(tls: &TlsConfig, peer: Option<&[u8]>) -> CertIdentity {
+pub(crate) fn identity(tls: &TlsConfig, peer: Option<&[u8]>, has_sni: bool) -> CertIdentity {
+    if tls.aws_iot_certificate {
+        return peer.filter(|_| tls.require_certificate).map_or(
+            CertIdentity::MissingOrInvalid,
+            |der| CertIdentity::IotCertificate {
+                der: der.into(),
+                has_sni,
+            },
+        );
+    }
     if !tls.use_identity_as_username && !tls.use_subject_as_username {
         // v2-v4 plugins can still see it (mosquitto_client_certificate).
         return if peer.is_some() {

@@ -108,6 +108,7 @@ impl State {
                     security: 0,
                     dynamic_security: None,
                     external: None,
+                    device_target: None,
                 },
                 topic,
                 payload,

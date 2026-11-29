@@ -90,9 +90,16 @@ jobs:
           node-version: '24'
       - name: Install client SDKs for interoperability tests
         run: |
-          python3 -m pip install --require-hashes --only-binary=:all: -r crates/mqx-difftest/tests/clients/requirements.txt
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/test-iot-sdk-requirements.txt
           npm ci --prefix crates/mqx-difftest/tests/clients --ignore-scripts --no-audit --no-fund
       - run: cargo build --locked -p mqx-server --all-features
+      - name: AWS IoT SDK over loopback TLS
+        run: |
+          export AWS_CLI="$(command -v aws)"
+          test -x "$AWS_CLI"
+          python3 scripts/test-iot-sdk.py
+          python3 scripts/test-iot-provisioning-sdk.py
+          python3 scripts/test-iot-jitr-sdk.py
       - name: Differential and failover tests
         env:
           MOSQUITTO_WS_BUILD_DIR: ${{ runner.temp }}/mosquitto/build-ws
@@ -133,8 +140,8 @@ jobs:
           ./scripts/stage-linux.sh "$bundle"
           (cd "$bundle" && sha256sum --check --strict SHA256SUMS)
           "$bundle/bin/mqextended" --version
-          "$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.conf"
-          sed "s|^ExecStart=.*|ExecStart=\"$bundle/bin/mqextended\" -c \"$bundle/etc/mqextended.conf\"|" \
+          "$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
+          sed "s|^ExecStart=.*|ExecStart=\"$bundle/bin/mqextended\" -c \"$bundle/etc/mqextended.json\"|" \
             "$bundle/lib/systemd/system/mqextended.service" > "$RUNNER_TEMP/mqx-check.service"
           systemd-analyze verify "$RUNNER_TEMP/mqx-check.service"
       - name: Retain the verified release for same-host broker comparisons

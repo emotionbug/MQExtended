@@ -1,5 +1,18 @@
 mod config;
 mod http_api;
+mod iot_authorizer;
+mod iot_certificate_provider;
+mod iot_connectors;
+mod iot_credentials;
+pub mod iot_destinations;
+mod iot_dispatch;
+mod iot_domains;
+mod iot_endpoint;
+mod iot_jitr;
+mod iot_lambda;
+mod iot_providers;
+mod iot_provisioning;
+mod iot_websocket;
 mod kubernetes;
 mod listener;
 mod logging;
@@ -9,11 +22,15 @@ mod transport;
 use std::{io, path::PathBuf};
 
 pub use config::{
-    BrokerLimits, DynamicSecurityConfig, ExternalPluginConfig, FilePlugins, ListenerConfig,
-    ListenerProtocol, LogConfig, LogDestination, LogType, PersistenceConfig, ProxyProtocol,
-    SecurityConfig, ServerConfig, SocketDomain, TlsConfig, TlsVersion, parse_command_line_port,
+    BrokerLimits, DynamicSecurityConfig, ExternalPluginConfig, FilePlugins, IotJitr,
+    ListenerConfig, ListenerProtocol, LogConfig, LogDestination, LogType, PersistenceConfig,
+    ProxyProtocol, SecurityConfig, ServerConfig, SocketDomain, TlsConfig, TlsVersion,
+    parse_command_line_port,
 };
 pub use http_api::{HttpApi, broker_is_live};
+pub use iot_dispatch::IotDispatch;
+pub use iot_domains::IotListenerDomain;
+pub use iot_endpoint::{IotEndpoint, IotWebsocketAuth};
 pub use kubernetes::run_kubernetes_rollout;
 pub use listener::{BrokerSignal, CertIdentity, CertificateReloader, Connection, Server};
 pub use logging::{LogTopics, Logging, init_logging, startup_log};

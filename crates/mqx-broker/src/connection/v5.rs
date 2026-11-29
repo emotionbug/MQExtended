@@ -305,7 +305,7 @@ impl Active<'_> {
                 for filter in &packet.filters {
                     tracing::info!(target: "mqx::unsubscribe", "{} {filter}", self.live.lease.id);
                 }
-                match self.act(Operation::Unsubscribe(packet.filters)).await? {
+                match self.act(self.unsubscribe(packet.filters)).await? {
                     Reply::Unsubscribed(reasons) => {
                         Ok(Step::Reply(Frame::V5(UnsubAck(SubscriptionAck {
                             packet_id: packet.packet_id,
@@ -326,6 +326,12 @@ impl Active<'_> {
                 let id = packet.packet_id;
                 let qos = packet.qos;
                 let mut publication = wire.publication(packet, now)?;
+                if self.fleet_intercept(&publication.packet.topic, info) {
+                    let expired = publication.expires.is_some_and(|expires| expires <= now);
+                    return self
+                        .fleet_publish(publication.packet, info, true, expired)
+                        .await;
+                }
                 mount(&mut publication.packet.topic, mount_point);
                 let reply = self.receive(publication).await?;
                 let control = matches!(reply, Reply::ControlAccepted { .. });
@@ -351,6 +357,11 @@ impl Active<'_> {
                     true,
                 ),
             ),
+            PubAck(packet)
+                if packet.reason.0 >= 0x80 && self.broker.0.config.startup().iot.is_some() =>
+            {
+                self.ack(packet.packet_id, Ack::PublishRefused).await
+            }
             PubAck(packet) => self.ack(packet.packet_id, Ack::Acknowledged).await,
             PubRec(packet) if packet.reason.0 >= 0x80 => {
                 self.ack(packet.packet_id, Ack::Rejected).await

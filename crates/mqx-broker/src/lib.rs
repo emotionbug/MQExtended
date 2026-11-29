@@ -4,6 +4,7 @@ mod connection;
 mod control;
 mod fast;
 mod inbox;
+mod iot;
 mod persistence;
 mod retained;
 mod runtime;
@@ -36,6 +37,8 @@ pub use control::{ControlInventory, ControlListener};
 pub use persistence::{PersistenceCounts, PersistentState};
 use runtime::Live;
 pub use runtime::{BridgeAck, BridgeIdentity, BridgeSession, Broker, SocketObservation};
+pub use runtime::{FleetProviderFuture, IotAuthenticator, IotFleetProvider};
+pub use state::IotAuthorization;
 pub use sys::{BrokerMetrics, MOSQUITTO_VERSION, ProposalHistogram, SysTree};
 
 // Some compatible backends only time out dialing, not an established request.
@@ -83,6 +86,12 @@ pub struct BrokerConfig {
     pub cluster_qos1_replay_batch: bool,
     /// Global plugin callbacks also receive publications from outgoing bridges.
     pub sparkplug_aware: bool,
+    /// Local AWS IoT scope (region, account). Keep unset for ordinary MQTT.
+    /// Set the same scope on every replica before enabling the service. This
+    /// startup setting is not reloadable and does not migrate existing state.
+    pub iot: Option<(String, String)>,
+    /// Locally validated CloudWatch binding for the AWS IoT V2 logging control plane.
+    pub iot_logging: Option<mqx_iot::logging::Sink>,
 }
 
 /// Broker options Mosquitto 2.1.4 applies on SIGHUP (conf.c: config__copy),
@@ -139,6 +148,8 @@ impl BrokerConfig {
             connection_messages: self.connection_messages,
             cluster_qos1_replay_batch: self.cluster_qos1_replay_batch,
             sparkplug_aware: self.sparkplug_aware,
+            iot: self.iot.clone(),
+            iot_logging: self.iot_logging.clone(),
         }
     }
 }
@@ -172,6 +183,8 @@ impl Default for BrokerConfig {
             connection_messages: true,
             cluster_qos1_replay_batch: false,
             sparkplug_aware: false,
+            iot: None,
+            iot_logging: None,
         }
     }
 }
@@ -236,7 +249,7 @@ impl Security {
         allow_anonymous: bool,
         dynamic: Option<&(bool, Arc<DynamicSecurity>)>,
         external: Option<&dyn ExternalSecurity>,
-    ) -> (Verdict, bool) {
+    ) -> (Verdict, bool, bool) {
         // plugin_basic_auth.c: the first callback that doesn't defer wins.
         let credentials = if let Some(plugin) = external {
             let username = username.map(Arc::as_ref);
@@ -252,17 +265,21 @@ impl Security {
             .await
             .unwrap_or(Verdict::Error);
             if verdict != Verdict::Defer {
-                return (verdict, credentials);
+                return (
+                    verdict,
+                    credentials,
+                    verdict == Verdict::Allow && credentials,
+                );
             }
             if plugin.connect_only_authentication() {
-                return (Verdict::Deny, credentials);
+                return (Verdict::Deny, credentials, false);
             }
             credentials
         } else {
             false
         };
         let deferred = external.is_some();
-        let allowed = if username.is_some()
+        let (allowed, verified) = if username.is_some()
             && password.is_some()
             && (self.password.is_some() || dynamic.is_some())
         {
@@ -281,7 +298,7 @@ impl Security {
                 )
             })
             .await
-            .unwrap_or(false)
+            .unwrap_or((false, false))
         } else {
             self.basic_auth(
                 client_id,
@@ -297,7 +314,7 @@ impl Security {
         } else {
             Verdict::Deny
         };
-        (verdict, credentials)
+        (verdict, credentials, verified)
     }
 
     fn basic_auth(
@@ -308,7 +325,7 @@ impl Security {
         allow_anonymous: bool,
         dynamic: Option<&(bool, Arc<DynamicSecurity>)>,
         deferred: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let file = || match self.password.as_ref()?.check(username, password) {
             BasicAuth::Allow => Some(true),
             BasicAuth::Deny => Some(false),
@@ -317,8 +334,13 @@ impl Security {
         let policy = || dynamic?.1.authenticate(client_id, username, password);
         // plugin_basic_auth.c: unlike an ignored password-file callback, a
         // deferred callback can fall back to allow_anonymous only for no user.
-        security_callbacks(dynamic.map(|(order, _)| *order), file, policy)
-            .unwrap_or(allow_anonymous && ((!deferred && dynamic.is_none()) || username.is_none()))
+        match security_callbacks(dynamic.map(|(order, _)| *order), file, policy) {
+            Some(allowed) => (allowed, allowed && username.is_some()),
+            None => (
+                allow_anonymous && ((!deferred && dynamic.is_none()) || username.is_none()),
+                false,
+            ),
+        }
     }
 }
 
@@ -502,11 +524,30 @@ pub enum CertIdentity {
     None,
     /// Username from a locally verified TLS client certificate.
     Username(String),
+    /// Registered, verified client certificate from the dedicated IoT listener.
+    IotDevice {
+        target: String,
+    },
+    /// Bootstrap authority granted only to a certificate verified by a fleet mTLS listener.
+    IotBootstrap {
+        target: String,
+        service: Arc<mqx_iot::provisioning::Service>,
+        provider: Option<Arc<dyn IotFleetProvider>>,
+    },
+    /// Dedicated TLS custom-authorizer connection. It has no local auth fallback.
+    IotAuthorizer(Arc<dyn IotAuthenticator>),
     /// A local TLS client certificate with no username mapping.
     Presented,
     /// Username asserted by PROXY v2; it does not satisfy basic authentication.
     ForwardedUsername(String),
     MissingOrInvalid,
+}
+
+/// Addresses observed on an accepted device TCP socket, before TLS or WebSocket negotiation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct IotSocketInfo {
+    pub source_addr: SocketAddr,
+    pub target_addr: Option<SocketAddr>,
 }
 
 /// What the transport knows about a peer beyond [`ConnectionInfo`], as
@@ -521,6 +562,8 @@ pub struct PeerTransport<'a> {
     /// and `TLS_AES_256_GCM_SHA384`, for a TLS connection the listener
     /// terminated itself.
     pub tls: Option<(&'a str, &'a str)>,
+    /// Set only for direct IoT device transports, never from forwarded headers.
+    pub iot_socket: Option<IotSocketInfo>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -554,6 +597,8 @@ pub enum BrokerError {
     ClusterSecurity,
     #[error("replicated ACL bytes were rejected by the ACL parser")]
     InvalidClusterAcl,
+    #[error("persisted AWS IoT state belongs to another region or account")]
+    IotNamespaceMismatch,
     #[error("dynamic security is not initialized")]
     DynamicSecurityUninitialized,
     #[error("could not prepare a dynamic security request: {0}")]

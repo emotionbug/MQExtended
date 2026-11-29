@@ -310,10 +310,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rules.acl");
         fs::write(&path, "topic read before\n").unwrap();
-        let config = ServerConfig::parse(&format!(
-            "listener 1883 127.0.0.1\nacl_file {}\n",
-            path.display()
-        ))
+        let config = ServerConfig::parse(
+            &serde_json::json!({
+                "listeners": [{"port": 1883, "host": "127.0.0.1"}],
+                "acl_file": path,
+            })
+            .to_string(),
+        )
         .unwrap();
         let mut watch = PolicyWatch::new(&config);
 

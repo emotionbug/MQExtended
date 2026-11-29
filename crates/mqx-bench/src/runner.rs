@@ -14,6 +14,7 @@ use rcgen::{
     KeyPair,
 };
 use serde::Serialize;
+use serde_json::{Map, json};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -267,6 +268,10 @@ impl Processes {
             directories: Vec::with_capacity(nodes),
         };
         let workers = options.broker_workers.to_string();
+        let config_filename = match broker {
+            Broker::Mosquitto => "mosquitto.conf",
+            Broker::Standalone | Broker::Cluster => "mqextended.json",
+        };
         for (idx, address) in processes.addresses.iter().enumerate() {
             let node = idx + 1;
             let parent = if nodes == 3 {
@@ -276,24 +281,40 @@ impl Processes {
             };
             processes.directories.push(builder.tempdir_in(parent)?);
             let dir = processes.directories[idx].path();
-            let mut config = format!(
-                "listener {} 127.0.0.1\nallow_anonymous true\npersistence {autosave}\nconnection_messages false\nlog_type warning\nlog_type error\n",
-                address.port()
-            );
-            if let Some((pem, ca)) = &ca {
-                fs::write(dir.join("ca.pem"), pem)?;
-                node_credentials(dir, node, ca)?;
-                writeln!(
-                    config,
-                    "cluster_node_id {node}\ncluster_bind {}\ncluster_data_dir raft\ncluster_cafile ca.pem\ncluster_certfile cert.pem\ncluster_keyfile key.pem",
-                    binds[nodes + idx]
+            let config = if matches!(broker, Broker::Mosquitto) {
+                format!(
+                    "listener {} 127.0.0.1\nallow_anonymous true\npersistence {autosave}\nconnection_messages false\nlog_type warning\nlog_type error\n",
+                    address.port()
                 )
-                .unwrap();
-                for (peer_idx, peer) in binds[nodes..].iter().enumerate() {
-                    writeln!(config, "cluster_peer {} {peer}", peer_idx + 1).unwrap();
+            } else {
+                let mut config = json!({
+                    "listeners": [{"port": address.port(), "host": "127.0.0.1"}],
+                    "allow_anonymous": true,
+                    "persistence": autosave,
+                    "connection_messages": false,
+                    "log_type": ["warning", "error"]
+                });
+                if let Some((pem, ca)) = &ca {
+                    fs::write(dir.join("ca.pem"), pem)?;
+                    node_credentials(dir, node, ca)?;
+                    let peers: Map<_, _> = binds[nodes..]
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, peer)| ((idx + 1).to_string(), json!(peer)))
+                        .collect();
+                    config["cluster"] = json!({
+                        "node_id": node,
+                        "bind": binds[nodes + idx],
+                        "data_dir": "raft",
+                        "cafile": "ca.pem",
+                        "certfile": "cert.pem",
+                        "keyfile": "key.pem",
+                        "peers": peers
+                    });
                 }
-            }
-            fs::write(dir.join("mosquitto.conf"), config)?;
+                config.to_string()
+            };
+            fs::write(dir.join(config_filename), config)?;
         }
         drop(sockets);
         for idx in 0..nodes {
@@ -302,7 +323,7 @@ impl Processes {
             let output = File::create(&log)?;
             let mut command = Command::new(binary);
             command
-                .args(["-c", "mosquitto.conf"])
+                .args(["-c", config_filename])
                 .current_dir(dir)
                 .stdin(Stdio::null())
                 .stdout(output.try_clone()?)

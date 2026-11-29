@@ -1,0 +1,9 @@
+{
+  "per_listener_settings": true,
+  "listeners": [
+    { "port": 1883, "host": "127.0.0.1", "listener_allow_anonymous": true }
+  ],
+  "persistence": true,
+  "persistence_file": "mqextended.db",
+  "log_dest": ["stderr"]
+}

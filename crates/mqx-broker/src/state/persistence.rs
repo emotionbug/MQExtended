@@ -77,7 +77,7 @@ pub(super) mod shared_members {
 
 impl State {
     pub(crate) fn can_import_persistence(&self) -> bool {
-        self.last_epoch == 0
+        self.last_epoch == 0 && self.iot.is_none()
     }
 
     pub(super) fn apply_import_part(
@@ -117,7 +117,11 @@ impl State {
     }
 
     pub(crate) fn persistent_snapshot(&self, now: Duration) -> PersistentState {
-        let mut output = PersistentState::default();
+        let mut output = PersistentState {
+            iot: self.iot.clone(),
+            last_iot_epoch: self.last_iot_epoch,
+            ..PersistentState::default()
+        };
         let mut indexes = HashMap::new();
         let mut intern = |message: &Arc<Message>| {
             *indexes.entry(Arc::as_ptr(message)).or_insert_with(|| {
@@ -210,7 +214,7 @@ impl State {
         mut input: PersistentState,
         now: Duration,
     ) -> bool {
-        if self.last_epoch != 0 {
+        if !self.can_import_persistence() {
             return false;
         }
         input.cap_message_ages(now);
@@ -222,7 +226,12 @@ impl State {
             sessions,
             from_mosquitto,
             retained_store_times,
+            iot,
+            last_iot_epoch,
         } = input;
+        self.iot = iot;
+        self.last_iot_epoch = last_iot_epoch;
+        self.last_epoch = self.last_epoch.max(last_iot_epoch);
         let mut store_times = retained_store_times.into_iter().peekable();
         for (position, index) in retained.into_iter().enumerate() {
             let stored_at = store_times
@@ -295,6 +304,7 @@ impl State {
                     clean_start: false,
                     pending: VecDeque::new(),
                     pending_bytes: 0,
+                    username_verified: false,
                 },
             );
         }

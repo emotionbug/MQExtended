@@ -1,6 +1,45 @@
-{{- $listeners := include "mqextended.listeners" . | fromJsonArray -}}
+{{- $clientListeners := list -}}
 {{- $auth := .Values.auth -}}
 {{- $voterIds := untilStep 1 (int (add1 (include "mqextended.voterCount" . | int))) 1 -}}
+{{- $voterNames := list -}}
+{{- range $id := $voterIds -}}
+  {{- $voterNames = append $voterNames (include "mqextended.voterName" (list $.Release.Name $id)) -}}
+{{- end -}}
+{{- range $listener := include "mqextended.listeners" . | fromJsonArray -}}
+  {{- $spec := dict "port" (int $listener.port) "protocol" $listener.protocol "listener_allow_anonymous" $auth.allowAnonymous -}}
+  {{- if $auth.passwordFile -}}
+    {{- $_ := set $spec "password_file" "/etc/mqextended/auth/..data/password_file" -}}
+  {{- end -}}
+  {{- if $auth.aclFile -}}
+    {{- $_ := set $spec "acl_file" "/etc/mqextended/auth/..data/acl_file" -}}
+  {{- end -}}
+  {{- if $listener.tls -}}
+    {{- $_ := set $spec "certfile" "/etc/mqextended/mqtt/tls.crt" -}}
+    {{- $_ := set $spec "keyfile" "/etc/mqextended/mqtt/tls.key" -}}
+  {{- end -}}
+  {{- $clientListeners = append $clientListeners $spec -}}
+{{- end -}}
+{{- $readiness := dict "port" 9883 "host" "127.0.0.1" "protocol" "http_api" "listener_allow_anonymous" true "acl_file" "/etc/mqextended/bootstrap/readiness.acl" -}}
+{{- $broker := dict "per_listener_settings" true "log_dest" (list "stdout") "auto_recover" (eq (include "mqextended.autoRecoverEnabled" .) "true") -}}
+{{- $cluster := dict "bind" "0.0.0.0:7000" "data_dir" "/var/lib/mqextended/raft" "cafile" "/etc/mqextended/peer/ca.crt" "certfile" "/etc/mqextended/peer/tls.crt" "keyfile" "/etc/mqextended/peer/tls.key" -}}
+{{- if .Values.setTcpNoDelay -}}
+  {{- $_ := set $broker "set_tcp_nodelay" true -}}
+{{- end -}}
+{{- if .Values.rollout.automatic -}}
+  {{- $_ := set $cluster "kubernetes_rollout" $voterNames -}}
+{{- end -}}
+{{- with .Values.qos1ReplayBatch -}}
+  {{- if hasKey . "enabled" -}}
+    {{- $_ := set $cluster "qos1_replay_batch" .enabled -}}
+  {{- end -}}
+{{- end -}}
+{{- range $name, $value := .Values.brokerOptions -}}
+  {{- if hasPrefix "cluster_" $name -}}
+    {{- $_ := set $cluster (trimPrefix "cluster_" $name) $value -}}
+  {{- else -}}
+    {{- $_ := set $broker $name $value -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -24,69 +63,60 @@ data:
       echo "Resolving Raft voter $id at $host" >&2
       while :; do
         addr=$(getent ahostsv4 "$host" | awk '$2 == "STREAM" { print $1; exit }')
-        if [ -n "$addr" ]; then
-          printf 'cluster_peer %s %s:7000\n' "$id" "$addr"
-          return
-        fi
-        sleep 2
+        case "$addr" in
+          '') sleep 2 ;;
+          *[!0123456789.]*)
+            echo "Unexpected IPv4 resolver output for $host" >&2
+            return 1
+            ;;
+          *) printf '%s:7000' "$addr"; return ;;
+        esac
       done
     }
 
-    config=/run/mqextended/mosquitto.conf
+    case "$MQX_NODE_ID" in
+      {{ join "|" $voterIds }}) ;;
+      *) echo "Invalid MQX_NODE_ID" >&2; exit 1 ;;
+    esac
+
+    config=/run/mqextended/mqextended.json
+    # Render all static values as JSON in quoted heredocs. Runtime values can
+    # only select a listener list, supply a known voter ID, or resolve IPv4.
     {
-      cat <<EOF
-    per_listener_settings true
-    log_dest stdout
-    {{- if .Values.setTcpNoDelay }}
-    set_tcp_nodelay true
+      cat <<'JSON'
+    {
+    {{- range $name, $value := $broker }}
+      {{ mustToJson $name }}: {{ mustToJson $value }},
     {{- end }}
-    {{- range $name, $value := .Values.brokerOptions }}
-    {{ $name }} {{ ternary (int64 $value) $value (kindIs "float64" $value) }}
+      "listeners":
+    JSON
+      case "$MQX_MQTT_BIND" in
+        {{- range $host := list "0.0.0.0" "127.0.0.1" }}
+        {{ $host }})
+          cat <<'JSON'
+    {{- $boundListeners := list }}
+    {{- range $listener := $clientListeners }}
+      {{- $boundListeners = append $boundListeners (merge (dict "host" $host) $listener) }}
     {{- end }}
-    EOF
-      {{- range $listeners }}
-      cat <<EOF
-
-    listener {{ int .port }} $MQX_MQTT_BIND
-    protocol {{ .protocol }}
-    listener_allow_anonymous {{ $auth.allowAnonymous }}
-    {{- if $auth.passwordFile }}
-    password_file /etc/mqextended/auth/..data/password_file
+    {{ mustToJson (append $boundListeners $readiness) }}
+    JSON
+          ;;
+        {{- end }}
+        *) echo "Invalid MQX_MQTT_BIND" >&2; exit 1 ;;
+      esac
+      cat <<'JSON'
+    ,
+      "cluster": {
+    {{- range $name, $value := $cluster }}
+        {{ mustToJson $name }}: {{ mustToJson $value }},
     {{- end }}
-    {{- if $auth.aclFile }}
-    acl_file /etc/mqextended/auth/..data/acl_file
-    {{- end }}
-    {{- if .tls }}
-    certfile /etc/mqextended/mqtt/tls.crt
-    keyfile /etc/mqextended/mqtt/tls.key
-    {{- end }}
-    EOF
+    JSON
+      printf '    "node_id": %s,\n    "peers": {' "$MQX_NODE_ID"
+      {{- range $i, $name := $voterNames }}
+      {{- $id := index $voterIds $i }}
+      addr=$(peer {{ $id }} {{ $name | squote }})
+      printf '%s\n      "%s": "%s"' {{ ternary "" "," (eq $i 0) | quote }} {{ $id | quote }} "$addr"
       {{- end }}
-      cat <<EOF
-
-    listener 9883 127.0.0.1
-    protocol http_api
-    listener_allow_anonymous true
-    acl_file /etc/mqextended/bootstrap/readiness.acl
-
-    cluster_node_id $MQX_NODE_ID
-    cluster_bind 0.0.0.0:7000
-    cluster_data_dir /var/lib/mqextended/raft
-    cluster_cafile /etc/mqextended/peer/ca.crt
-    cluster_certfile /etc/mqextended/peer/tls.crt
-    cluster_keyfile /etc/mqextended/peer/tls.key
-    auto_recover {{ ternary "true" "false" (eq (include "mqextended.autoRecoverEnabled" .) "true") }}
-    {{- with .Values.qos1ReplayBatch }}
-    {{- if hasKey . "enabled" }}
-    cluster_qos1_replay_batch {{ .enabled }}
-    {{- end }}
-    {{- end }}
-    {{- if .Values.rollout.automatic }}
-    cluster_kubernetes_rollout{{ range $id := $voterIds }} {{ include "mqextended.voterName" (list $.Release.Name $id) }}{{ end }}
-    {{- end }}
-    EOF
-      {{- range $id := $voterIds }}
-      peer {{ $id }} {{ include "mqextended.voterName" (list $.Release.Name $id) | quote }}
-      {{- end }}
+      printf '\n    }\n  }\n}\n'
     } > "$config"
     exec mqextended -c "$config"

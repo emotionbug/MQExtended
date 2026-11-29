@@ -1,6 +1,7 @@
 use super::{
-    DynamicSecurityConfig, ExternalPluginConfig, ListenerConfig, ListenerProtocol, ParseResult,
-    Parser, Path, PathBuf, ServerConfig, ServerError, Value, empty, require_listener, unsupported,
+    DynamicSecurityConfig, ExternalPluginConfig, ListenerConfig, ListenerProtocol, ParseError,
+    ParseResult, Parser, Path, PathBuf, ServerConfig, ServerError, Value, empty, member, required,
+    unsupported,
 };
 
 /// Startup-only file callbacks declared through the plugin directives.
@@ -158,6 +159,13 @@ pub(super) struct Plugin {
     listeners: Vec<usize>,
 }
 
+pub(super) struct Reference {
+    name: String,
+    listener: usize,
+    path: PathBuf,
+    scope: String,
+}
+
 enum Kind {
     DynamicSecurity {
         config_file: Option<PathBuf>,
@@ -186,16 +194,26 @@ impl Kind {
                 config_file,
                 password_init_file,
             } => {
-                if key.eq_ignore_ascii_case("config_file") {
-                    *config_file = Some(value.into());
+                let slot = if key.eq_ignore_ascii_case("config_file") {
+                    Some(config_file)
                 } else if key.eq_ignore_ascii_case("password_init_file") {
-                    *password_init_file = Some(value.into());
+                    Some(password_init_file)
+                } else {
+                    None
+                };
+                if let Some(slot) = slot {
+                    if slot.is_some() {
+                        return Err(format!("Duplicate Dynamic Security option '{key}'.").into());
+                    }
+                    *slot = Some(option_path(key, value)?);
                 }
             }
             // plugins/{password-file,acl-file}/plugin.c: handle_options compares
             // keys case-sensitively and keeps the last value for its one option.
-            Self::PasswordFile(file) if key == "password_file" => *file = Some(value.into()),
-            Self::AclFile(file) if key == "acl_file" => *file = Some(value.into()),
+            Self::PasswordFile(file) if key == "password_file" => {
+                *file = Some(option_path(key, value)?)
+            }
+            Self::AclFile(file) if key == "acl_file" => *file = Some(option_path(key, value)?),
             Self::SparkplugAware => {}
             // plugin_v4.c: plugin__load_v4 hands every option to the library.
             Self::External(plugin) => plugin.options.push((key.into(), value.into())),
@@ -205,113 +223,130 @@ impl Kind {
     }
 }
 
-fn option_key(name: &str) -> Option<&str> {
-    name.strip_prefix("plugin_opt_")
-        .or_else(|| name.strip_prefix("auth_opt_"))
-}
-
-pub(super) fn is_directive(name: &str) -> bool {
-    matches!(
-        name,
-        "auth_plugin"
-            | "plugin"
-            | "global_plugin"
-            | "plugin_load"
-            | "plugin_use"
-            | "auth_plugin_deny_special_chars"
-    ) || option_key(name).is_some()
+fn option_path(key: &str, value: &str) -> ParseResult<PathBuf> {
+    if value.is_empty() {
+        return Err(empty(key));
+    }
+    if value.contains('\0') {
+        return Err(format!("Plugin option '{key}' path contains a NUL byte.").into());
+    }
+    Ok(value.into())
 }
 
 impl Parser {
-    // src/conf.c: config__read_file_core: plugin declarations, attachments, and
-    // options are ignored on reload; the initialized plugin retains its options.
-    pub(super) fn plugin_directive(
+    pub(super) fn root_plugins(
         &mut self,
-        v: Value<'_>,
-        listener: Option<usize>,
-        current: &mut Option<usize>,
-    ) -> ParseResult<()> {
+        value: Value<'_>,
+        path: &Path,
+    ) -> Result<(), ServerError> {
+        for (index, json) in value
+            .array()
+            .map_err(|error| error.at_scope(path, "$"))?
+            .iter()
+            .enumerate()
+        {
+            self.declare_plugin(Value::new("plugin", json), None)
+                .map_err(|error| error.at_scope(path, &format!("$.plugins[{index}]")))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn listener_plugins(
+        &mut self,
+        value: Value<'_>,
+        listener: usize,
+        path: &Path,
+        scope: &str,
+    ) -> Result<(), ServerError> {
+        for (index, json) in value
+            .array()
+            .map_err(|error| error.at_scope(path, scope))?
+            .iter()
+            .enumerate()
+        {
+            let scope = format!("{scope}.plugins[{index}]");
+            let value = Value::new("plugin", json);
+            if json.is_string() {
+                let name = value.text().map_err(|error| error.at_scope(path, &scope))?;
+                if !self.reloading {
+                    self.plugin_references.push(Reference {
+                        name: name.into(),
+                        listener,
+                        path: path.into(),
+                        scope,
+                    });
+                }
+            } else {
+                self.declare_plugin(value, Some(listener))
+                    .map_err(|error| error.at_scope(path, &scope))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn declare_plugin(&mut self, value: Value<'_>, listener: Option<usize>) -> ParseResult<()> {
+        let object = value.object()?;
+        for name in object.keys() {
+            if !matches!(
+                name.as_str(),
+                "name" | "path" | "options" | "deny_special_chars"
+            ) {
+                return Err(format!("Unknown configuration variable '{name}'.").into());
+            }
+        }
+        let path = required(object, "path")?.text()?;
+        let name = member(object, "name").map(Value::text).transpose()?;
+        let deny = member(object, "deny_special_chars")
+            .map(Value::boolean)
+            .transpose()?;
+        let options = member(object, "options").map(Value::object).transpose()?;
+        let options = options.into_iter().flatten().map(|(key, json)| {
+            if key.is_empty() {
+                return Err(ParseError("A plugin option name must not be empty.".into()));
+            }
+            Ok((key.as_str(), Value::new(key, json).raw_text()?))
+        });
+        // On SIGHUP the schema is still checked, but the initialized plugins
+        // and their locations/attachments/options remain the startup ones.
         if self.reloading {
+            for option in options {
+                option?;
+            }
             return Ok(());
         }
-        let name = v.name;
-        match name {
-            "auth_plugin" | "plugin" | "global_plugin" => {
-                let listener = if name == "global_plugin" || !self.config.per_listener_settings {
-                    None
-                } else {
-                    Some(require_listener(listener, name)?)
-                };
-                let index = self.load_plugin(name, None, v.value)?;
-                let loaded = &mut self.plugins[index];
-                if let Some(listener) = listener {
-                    loaded.listeners.push(listener);
-                } else {
-                    loaded.global = true;
-                }
-                self.security_seen = true;
-                *current = Some(index);
-            }
-            "plugin_load" => {
-                let declaration = v.value.trim_start_matches(' ');
-                let (plugin_name, path) = declaration.split_once(' ').unwrap_or((declaration, ""));
-                if plugin_name.is_empty() {
-                    return Err(empty(name));
-                }
-                *current = Some(self.load_plugin(name, Some(plugin_name), path)?);
-            }
-            "plugin_use" => {
-                let explicit = listener.filter(|index| Some(*index) != self.default_listener);
-                let listener = require_listener(explicit, name)?;
-                let plugin_name = v.string()?;
-                let index = self
-                    .find_plugin(&plugin_name)
-                    .ok_or_else(|| format!("Plugin '{plugin_name}' not previously loaded."))?;
-                let loaded = &mut self.plugins[index];
-                if loaded.listeners.contains(&listener) {
-                    // plugin_callbacks.c: a callback cannot register twice in one scope.
-                    if matches!(&loaded.kind, Kind::DynamicSecurity { .. }) {
-                        return Err(
-                            "Dynamic security plugin can currently only be loaded once.".into()
-                        );
-                    }
-                    return Err(format!(
-                        "Plugin '{plugin_name}' is already attached to this listener."
-                    )
-                    .into());
-                }
-                loaded.listeners.push(listener);
-                *current = Some(index);
-            }
-            "auth_plugin_deny_special_chars" => {
-                let Some(index) = *current else {
-                    return Err("An auth_plugin_deny_special_chars option exists in the config file without a plugin.".into());
-                };
-                let deny = v.boolean()?;
-                // plugin_acl_check.c: acl__pre_check applies it to v2-v4 plugins
-                // only; v5 callbacks ignore it.
-                if let Kind::External(plugin) = &mut self.plugins[index].kind {
-                    if plugin.library == mqx_extauth::Library::Kms {
-                        return Err("mqext-kms does not accept auth_plugin_deny_special_chars; use acl_file for topic authorization.".into());
-                    }
-                    plugin.deny_special_chars = deny;
-                }
-            }
-            _ => {
-                let index = current.ok_or_else(|| {
-                    format!("The '{name}' option requires plugin/global_plugin/plugin_load to be defined first.")
-                })?;
-                let key = option_key(name).expect("plugin option prefix");
-                if key.len() < 3 {
-                    return Err("Invalid 'plugin_opt_' config option.".into());
-                }
-                let value = v.value.trim_start_matches([' ', '\t']);
-                if value.is_empty() {
-                    return Err(empty(key));
-                }
-                self.plugins[index].kind.set_option(key, value)?;
-            }
+        let index = self.load_plugin(value.name, name, path)?;
+        let loaded = &mut self.plugins[index];
+        if let Some(listener) = listener {
+            loaded.listeners.push(listener);
+        } else {
+            loaded.global = name.is_none();
         }
+        if let (Some(deny), Kind::External(plugin)) = (deny, &mut loaded.kind) {
+            // V5 callbacks ignore deny_special_chars; the v2-v4 implementations honor it.
+            if plugin.library == mqx_extauth::Library::Kms {
+                return Err("mqext-kms does not accept deny_special_chars; use acl_file for topic authorization.".into());
+            }
+            plugin.deny_special_chars = deny;
+        }
+        for option in options {
+            let (key, text) = option?;
+            loaded.kind.set_option(key, text)?;
+        }
+        Ok(())
+    }
+
+    fn attach_plugin(&mut self, name: &str, listener: usize) -> ParseResult<()> {
+        let index = self
+            .find_plugin(name)
+            .ok_or_else(|| format!("Plugin '{name}' is not declared."))?;
+        let loaded = &mut self.plugins[index];
+        if loaded.listeners.contains(&listener) {
+            if matches!(&loaded.kind, Kind::DynamicSecurity { .. }) {
+                return Err("Dynamic security plugin can currently only be loaded once.".into());
+            }
+            return Err(format!("Plugin '{name}' is already attached to this listener.").into());
+        }
+        loaded.listeners.push(listener);
         Ok(())
     }
 
@@ -374,6 +409,16 @@ impl Parser {
     }
 
     pub(super) fn finish_plugins(&mut self) -> Result<(), ServerError> {
+        for Reference {
+            name,
+            listener,
+            path,
+            scope,
+        } in std::mem::take(&mut self.plugin_references)
+        {
+            self.attach_plugin(&name, listener)
+                .map_err(|error: ParseError| error.at_scope(&path, &scope))?;
+        }
         let config = &mut self.config;
         for plugin in self.plugins.drain(..) {
             let label = plugin.kind.label();
@@ -382,7 +427,7 @@ impl Parser {
             if !plugin.global && plugin.listeners.is_empty() {
                 let name = plugin.name.as_deref().unwrap_or(label);
                 return Err(ServerError::Arguments(format!(
-                    "Plugin '{name}' must be attached to a listener with plugin_use."
+                    "Plugin '{name}' must be attached to a listener via its 'plugins' array."
                 )));
             }
             if config.local_only
@@ -406,7 +451,7 @@ impl Parser {
                     password_init_file,
                 } => {
                     let Some(config_file) = config_file else {
-                        config.notices.push("Warning: Dynamic security plugin has no plugin_opt_config_file defined. The plugin will not be activated.".into());
+                        config.notices.push("Warning: Dynamic security plugin has no 'config_file' option. The plugin will not be activated.".into());
                         continue;
                     };
                     if config.dynamic_security.is_some() {
@@ -467,7 +512,8 @@ impl Parser {
                             Kind::PasswordFile(path) => {
                                 let Some(path) = path else {
                                     return Err(ServerError::Arguments(
-                                        "password-file requires 'plugin_opt_password_file'.".into(),
+                                        "password-file requires a 'password_file' plugin option."
+                                            .into(),
                                     ));
                                 };
                                 check_paths(

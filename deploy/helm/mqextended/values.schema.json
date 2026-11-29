@@ -31,21 +31,28 @@
     "setTcpNoDelay": { "type": "boolean" },
     "brokerOptions": {
       "type": "object",
-      "propertyNames": {
-        "enum": [
-          "allow_duplicate_messages", "check_retain_source", "cluster_max_snapshot_size",
-          "cluster_storage_reserve", "global_max_clients", "global_max_connections", "max_inflight_bytes",
-          "max_inflight_messages", "max_keepalive", "max_packet_size", "max_queued_bytes", "max_queued_messages",
-          "message_size_limit", "persistent_client_expiration", "queue_qos0_messages", "retain_available",
-          "retain_expiry_interval", "retain_max_age", "sys_interval", "upgrade_outgoing_qos"
-        ]
-      },
-      "additionalProperties": {
-        "oneOf": [
-          { "type": "boolean" },
-          { "type": "integer", "minimum": 0 },
-          { "type": "string", "pattern": "^[A-Za-z0-9.]+$" }
-        ]
+      "additionalProperties": false,
+      "properties": {
+        "allow_duplicate_messages": { "type": "boolean" },
+        "check_retain_source": { "type": "boolean" },
+        "cluster_max_snapshot_size": { "type": "integer", "minimum": 1 },
+        "cluster_storage_reserve": { "type": "integer", "minimum": 0 },
+        "global_max_clients": { "type": "integer", "minimum": 0 },
+        "global_max_connections": { "type": "integer", "minimum": 0 },
+        "max_inflight_bytes": { "type": "integer", "minimum": 0 },
+        "max_inflight_messages": { "type": "integer", "minimum": 0 },
+        "max_keepalive": { "type": "integer", "minimum": 0 },
+        "max_packet_size": { "type": "integer", "minimum": 0 },
+        "max_queued_bytes": { "type": "integer", "minimum": 0 },
+        "max_queued_messages": { "type": "integer", "minimum": 0 },
+        "message_size_limit": { "type": "integer", "minimum": 0 },
+        "persistent_client_expiration": { "type": "string", "pattern": "^(never|[0-9]+[shdwmy])$" },
+        "queue_qos0_messages": { "type": "boolean" },
+        "retain_available": { "type": "boolean" },
+        "retain_expiry_interval": { "type": "integer", "minimum": 0 },
+        "retain_max_age": { "type": "string", "pattern": "^(never|0|[0-9]+[shdwmy])$" },
+        "sys_interval": { "type": "integer", "minimum": 0 },
+        "upgrade_outgoing_qos": { "type": "boolean" }
       }
     },
     "image": {

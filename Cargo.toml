@@ -5,6 +5,7 @@ members = [
     "crates/mqx-codec",
     "crates/mqx-auth",
     "crates/mqx-extauth",
+    "crates/mqx-iot",
     "crates/mqx-broker",
     "crates/mqx-bridge",
     "crates/mqx-server",
@@ -26,6 +27,7 @@ mqx-topic = { path = "crates/mqx-topic" }
 mqx-codec = { path = "crates/mqx-codec" }
 mqx-auth = { path = "crates/mqx-auth" }
 mqx-extauth = { path = "crates/mqx-extauth" }
+mqx-iot = { path = "crates/mqx-iot" }
 mqx-broker = { path = "crates/mqx-broker" }
 
 bytes = "1.12"

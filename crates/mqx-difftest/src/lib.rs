@@ -1,5 +1,6 @@
 //! Script MQTT 3.1/3.1.1 and MQTT 5 clients against isolated broker processes.
 
+mod config;
 mod process;
 
 use std::io::{self, Read, Write};
@@ -9,6 +10,7 @@ use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
+pub use config::{JsonConfigError, json_config};
 use mqx_codec::{
     DecodeContext, DecodeError, EncodeError, Packet, ProtocolVersion, decode, encode, v5,
 };
@@ -47,6 +49,8 @@ pub enum Error {
     },
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    JsonConfig(#[from] JsonConfigError),
     #[error(transparent)]
     Encode(#[from] EncodeError),
     #[error(transparent)]

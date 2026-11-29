@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Helm, kind, and MQTT clients
+      - name: Install Helm, kind, jq, and MQTT clients
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSLO https://get.helm.sh/helm-v3.22.1-linux-amd64.tar.gz
@@ -27,7 +27,7 @@ jobs:
           install -m755 linux-amd64/helm kind "$RUNNER_TEMP/tools/"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
           sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y mosquitto-clients mosquitto
+          sudo apt-get install --no-install-recommends -y jq mosquitto-clients mosquitto
       - name: Build non-root broker image
         run: |
           docker build -t mqextended:chart-test .
@@ -55,7 +55,7 @@ jobs:
             sleep 2
           done
           exit 1
-      - name: Check singleton restart, two-broker quorum and automatic recovery, and three-voter failover
+      - name: Check generated broker JSON, restart, quorum, automatic recovery, and failover
         run: bash scripts/test-kubernetes.sh
       - name: Diagnose a failed deployment
         if: failure()

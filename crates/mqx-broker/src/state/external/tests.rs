@@ -67,6 +67,7 @@ fn claim(id: &str, clean_start: bool, external: bool) -> Claim {
             security: 0,
             dynamic_security: None,
             external: external.then_some((PLUGIN, Binding::default())),
+            device_target: None,
         },
         clean_start,
         bridge: false,
@@ -77,6 +78,8 @@ fn claim(id: &str, clean_start: bool, external: bool) -> Claim {
         internal_bridge: None,
         dynamic_security_revision: None,
         verdicts: Vec::new(),
+        username_verified: false,
+        iot_authorization: None,
     }
 }
 

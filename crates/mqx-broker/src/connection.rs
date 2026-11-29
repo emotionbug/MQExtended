@@ -1,3 +1,4 @@
+mod iot_provisioning;
 mod pipeline;
 mod v5;
 
@@ -28,11 +29,13 @@ use tokio::{
 };
 
 use crate::{
-    Broker, BrokerConfig, BrokerError, CertIdentity, ConnectionInfo, Live, Security,
+    Broker, BrokerConfig, BrokerError, CertIdentity, ConnectionInfo, Live, PeerTransport, Security,
     SecurityHandle,
     inbox::{Ack, Delivery, Outbound, Publisher, Receive},
     runtime::ClaimResult,
-    state::{Claim, Operation, Publication, Reply, SubscriptionRequest},
+    state::{
+        Claim, LifecycleConnect, LifecycleEnd, Operation, Publication, Reply, SubscriptionRequest,
+    },
     sys::Metric,
 };
 
@@ -43,10 +46,10 @@ const REFUSAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     broker: &Broker,
     stream: S,
-    info: ConnectionInfo,
+    mut info: ConnectionInfo,
     accepted_at: Instant,
     peer: Address,
-    tls: Option<(&str, &str)>,
+    transport: PeerTransport<'_>,
 ) -> Result<(), BrokerError> {
     let config = broker.0.config.startup();
     let mut wire = Wire::new(stream, broker.clone());
@@ -118,6 +121,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let listener = &info.listener;
+    let explicit_client_id = !connect.client_id.is_empty();
     let mut security = listener.security.0.snapshots.subscribe();
     let preparation = prepare(
         &broker.0.config.load(),
@@ -152,20 +156,50 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         .await;
     }
     let client_id = Arc::<str>::from(std::mem::take(&mut connect.client_id));
-    let dynamic = broker.dynamic_policy_snapshot(&listener.security);
+    let custom = matches!(info.cert_identity, CertIdentity::IotAuthorizer(_));
+    let dynamic = (!custom)
+        .then(|| broker.dynamic_policy_snapshot(&listener.security))
+        .flatten();
     let dynamic_security_revision = dynamic.as_ref().map(|(revision, _)| *revision);
     let dynamic = listener.security.1.zip(dynamic.map(|(_, policy)| policy));
     let security_snapshot = security.borrow_and_update().clone();
-    let (verdict, credentials) = tokio::select! {
-        biased;
-        _ = shutdown.changed() => return Ok(()),
-        result = identity.authenticate(
-            &listener.security,
-            &client_id,
-            security_snapshot,
-            dynamic.as_ref(),
-        ) => result,
-    };
+    let mut iot_authorization = None;
+    let (verdict, credentials, verified) =
+        if let CertIdentity::IotAuthorizer(auth) = &info.cert_identity {
+            let username = connect.username.take();
+            let password = connect.password.take();
+            if !connect.is_bridge {
+                iot_authorization = tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return Ok(()),
+                    _ = sleep_until(initial_deadline) => return Ok(()),
+                    result = auth.authenticate(
+                        broker, username.as_deref(), password.as_deref(),
+                        explicit_client_id.then_some(client_id.as_ref()),
+                    ) => result,
+                };
+            }
+            // Drop the WSS Upgrade credentials held by the transport callback.
+            info.cert_identity = CertIdentity::None;
+            if let Some(grant) = &mut iot_authorization {
+                grant.bind_client(client_id.clone());
+                identity.device_target = Some(grant.target());
+                (Verdict::Allow, false, false)
+            } else {
+                (Verdict::Deny, false, false)
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Ok(()),
+                result = identity.authenticate(
+                    &listener.security,
+                    &client_id,
+                    security_snapshot,
+                    dynamic.as_ref(),
+                ) => result,
+            }
+        };
     // handle_connect.c: handle__connect sends CONNACK Not Authorized only
     // for an auth refusal, not a backend error.
     if verdict == Verdict::Error {
@@ -183,6 +217,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
         return refuse(&mut wire, &mut shutdown, Code::NotAuthorized).await;
     }
+    identity.username_verified = verified && config.iot.is_some();
     if listener.security.connect_only_authentication() {
         identity.password = None;
     }
@@ -200,18 +235,41 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         id: client_id,
         username: identity.username.clone(),
         security: 0, // Filled by the log backend before claiming the session.
-        dynamic_security: listener.security.1,
-        external: listener.security.3.as_ref().map(|(id, _)| {
-            (
-                *id,
-                Binding {
-                    credentials,
-                    certificate: identity.certificate,
-                    synthetic: false,
-                },
-            )
-        }),
+        dynamic_security: if custom { None } else { listener.security.1 },
+        device_target: identity.device_target.clone(),
+        external: listener
+            .security
+            .3
+            .as_ref()
+            .filter(|_| !custom)
+            .map(|(id, _)| {
+                (
+                    *id,
+                    Binding {
+                        credentials,
+                        certificate: identity.certificate,
+                        synthetic: false,
+                    },
+                )
+            }),
     };
+    let mut lifecycle = if identity
+        .device_target
+        .as_deref()
+        .is_some_and(|target| crate::iot::certificate_principal(target).is_some())
+    {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(BrokerError::ClientId)?;
+        Some(LifecycleConnect {
+            id,
+            ip: info.peer_addr.map(|addr| addr.ip()),
+            keep_alive: 0,
+            socket: None,
+        })
+    } else {
+        None
+    };
+    let authorizer_expires = iot_authorization.as_ref().map(|grant| grant.expires());
     let (live, present) = match broker
         .claim(
             &listener.security,
@@ -226,6 +284,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 internal_bridge: None,
                 dynamic_security_revision,
                 verdicts: Vec::new(),
+                username_verified: identity.username_verified,
+                iot_authorization: iot_authorization.map(Box::new),
             },
             peer.host.clone(),
         )
@@ -242,6 +302,14 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             return refuse(&mut wire, &mut shutdown, Code::ServerUnavailable).await;
         }
         ClaimResult::Unauthorized => {
+            if let Some(event) = lifecycle.take()
+                && let Some(target) = &identity.device_target
+                && let Err(error) = broker
+                    .iot_connect_failed(publisher_id.clone(), target.clone(), event)
+                    .await
+            {
+                tracing::debug!(%error, "could not commit IoT connect authorization failure event");
+            }
             log_refusal(
                 broker,
                 &peer,
@@ -256,6 +324,13 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         ClaimResult::Full | ClaimResult::Stale => return Ok(()),
     };
     let present = present && connect.protocol == ProtocolVersion::V311;
+    let fleet_nonce = if matches!(info.cert_identity, CertIdentity::IotBootstrap { .. }) {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(BrokerError::ClientId)?;
+        Some(nonce)
+    } else {
+        None
+    };
     let mut session = Active {
         broker,
         live,
@@ -264,6 +339,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         graceful: false,
         expiry_override: None,
         detached: false,
+        fleet_nonce,
     };
     if broker.connection_messages() {
         log_connected(
@@ -284,7 +360,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // handle_connect.c: connect__on_authorised logs the TLS session even
     // without connection_messages.
-    if let Some((version, cipher)) = tls {
+    if let Some((version, cipher)) = transport.tls {
         tracing::info!(
             target: "mqx::notice",
             "Client {} negotiated {version} cipher {cipher}",
@@ -320,6 +396,25 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             },
         }))?;
     }
+    if !too_long && let Some(mut event) = lifecycle {
+        flush(&mut wire, &mut shutdown).await?;
+        if !wire.idle() || *shutdown.borrow() {
+            return Ok(());
+        }
+        event.keep_alive = connect.keep_alive;
+        event.socket = transport.iot_socket;
+        if matches!(
+            session
+                .act(Operation::IotLifecycleConnected(
+                    Box::new(event),
+                    broker.now()
+                ))
+                .await?,
+            Reply::Stale
+        ) {
+            return Ok(());
+        }
+    }
 
     let mut deadline = if too_long {
         Some(Instant::now() + REFUSAL_TIMEOUT)
@@ -332,7 +427,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut deferred = None;
     let clustered = broker.is_clustered();
     // External WRITE errors must stop the stream at the rejected packet.
-    let pipeline_enabled = listener.security.3.is_none();
+    // Raw provisioning payloads must never enter a multiplexed Raft command.
+    let pipeline_enabled = listener.security.3.is_none() && session.fleet_nonce.is_none();
+    let mut authorizer_check = custom.then(Instant::now);
     let result = 'active: loop {
         if session.live.taken.load(Ordering::Acquire) {
             break Ok(if session.live.kicked.load(Ordering::Relaxed) {
@@ -344,6 +441,13 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         if *shutdown.borrow() {
             break Ok(End::Shutdown);
         }
+        if authorizer_check.is_some_and(|check| Instant::now() >= check) {
+            let remaining = authorizer_expires.unwrap().saturating_sub(broker.now());
+            if remaining.is_zero() || !broker.iot_authorizer_lease_current(&session.live.lease) {
+                break Ok(End::Security);
+            }
+            authorizer_check = Some(Instant::now() + remaining.min(Duration::from_secs(1)));
+        }
         if session.security.has_changed().unwrap_or(false) {
             let snapshot = session.security.borrow_and_update().clone();
             if !identity
@@ -354,6 +458,12 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         if wire.idle() {
+            if let Some(id) = wire.iot_dropped.take() {
+                if let Err(error) = session.ack(id, Ack::Expired).await {
+                    break Err(error);
+                }
+                delivering = true;
+            }
             if too_long {
                 break Ok(End::KeepaliveRefused);
             }
@@ -366,7 +476,43 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 };
                 match next {
                     Ok(Some(outbound)) => {
-                        let coalesce = deferred.is_none()
+                        let direct = match &outbound {
+                            Outbound::Publish { delivery, id, .. }
+                                if config.iot.is_some()
+                                    && delivery.message.source.id.as_ref()
+                                        == crate::iot::DIRECT_SOURCE =>
+                            {
+                                Some((delivery.message.clone(), *id))
+                            }
+                            _ => None,
+                        };
+                        if let Outbound::Publish { delivery, id, .. } = &outbound
+                            && (identity.device_target.is_some()
+                                || direct.is_some()
+                                || (config.iot.is_some()
+                                    && crate::iot::reserved(&delivery.message.topic)))
+                            && ((direct.is_some() && listener.mount_point.is_some())
+                                || !broker
+                                    .iot_delivery_allowed(&session.live.lease, &delivery.message))
+                        {
+                            if let Some(id) = *id
+                                && let Err(error) = session
+                                    .ack(
+                                        id,
+                                        if direct.is_some() {
+                                            Ack::Expired
+                                        } else {
+                                            Ack::Dropped
+                                        },
+                                    )
+                                    .await
+                            {
+                                break Err(error);
+                            }
+                            continue;
+                        }
+                        let coalesce = identity.device_target.is_none()
+                            && deferred.is_none()
                             && (session.live.inbox.is_some()
                                 || matches!(&outbound, Outbound::Publish { delivery, .. }
                                     if delivery.qos == QoS::AtLeastOnce));
@@ -378,6 +524,15 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 }
                             }
                             Ok(None) => {
+                                if let Some((message, id)) = direct
+                                    && !wire.idle()
+                                {
+                                    wire.iot_write = Some(IotWrite {
+                                        lease: session.live.lease.clone(),
+                                        message,
+                                        id,
+                                    });
+                                }
                                 if coalesce
                                     && let Err(error) = wire.coalesce_ready(
                                         &session.live,
@@ -430,6 +585,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         )
                         .await
                     } else if clustered
+                        // Enrolled devices recheck policy for every outbound frame.
+                        && identity.device_target.is_none()
                         && session.live.inbox.is_none()
                         && let Some(id) = pipeline::simple_ack(&packet)
                     {
@@ -477,6 +634,21 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                             if let Err(error) = wire.output_frame(&packet) {
                                 break Err(error);
                             }
+                            delivering = true;
+                        }
+                        Ok(Step::Fleet { topic, payload, id }) => {
+                            if let Err(error) =
+                                wire.fleet_response(session.live.lease.clone(), topic, payload)
+                            {
+                                break Err(error);
+                            }
+                            deferred = id.map(|id| {
+                                if wire.v5.is_some() {
+                                    Frame::V5(Packet5::PubAck(v5::publish_ack(id, R::SUCCESS)))
+                                } else {
+                                    Frame::Legacy(Packet::PubAck(id))
+                                }
+                            });
                             delivering = true;
                         }
                         Ok(Step::ReplyAfterDelivery(packet)) => {
@@ -557,6 +729,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             biased;
             _ = shutdown.changed() => break Ok(End::Shutdown),
+            _ = timeout(authorizer_check) => continue,
             // Mark and use the exact security snapshot observed by this wakeup.
             snapshot = wait_security(&mut session.security) => {
                 if !identity.reauthenticate(broker, &listener.security, &session.live.lease.id, snapshot).await {
@@ -583,25 +756,63 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             result
         };
     session.graceful = matches!(result, Ok(End::Disconnect | End::Security | End::Kicked));
-    if options.is_some()
-        && let Some(reason) = disconnect_reason(&result)
-    {
-        wire.terminate_v5(reason).await;
-    } else if matches!(result, Ok(End::Kicked)) {
-        wire.flush_ready().await;
+    if wire.fleet_write.is_none() {
+        if options.is_some()
+            && let Some(reason) = disconnect_reason(&result)
+        {
+            wire.terminate_v5(reason).await;
+        } else if matches!(result, Ok(End::Kicked)) {
+            wire.flush_ready().await;
+        }
     }
     if broker.connection_messages() {
         log_disconnected(&peer, &session.live.lease.id, &result);
     }
     let detached = broker
-        .detach(
+        .detach_with_lifecycle(
             session.live.lease.clone(),
             session.graceful,
             session.expiry_override,
+            identity
+                .device_target
+                .as_deref()
+                .filter(|target| crate::iot::certificate_principal(target).is_some())
+                .map(|_| lifecycle_end(&result)),
         )
         .await;
     session.detached = true;
     result.map(|_| ()).and(detached)
+}
+
+fn lifecycle_end(result: &Result<End, BrokerError>) -> LifecycleEnd {
+    match result {
+        Ok(End::Disconnect | End::DisconnectWithWill) => LifecycleEnd::Client,
+        Ok(End::Eof) => LifecycleEnd::Lost,
+        Ok(End::Timeout) => LifecycleEnd::Keepalive,
+        Ok(End::Security) => LifecycleEnd::Authorization,
+        Ok(End::Shutdown | End::Kicked) => LifecycleEnd::Server,
+        Ok(End::Unsupported)
+        | Err(
+            BrokerError::Protocol
+            | BrokerError::ProtocolV5(_)
+            | BrokerError::Decode(_)
+            | BrokerError::DecodeV5(_),
+        ) => LifecycleEnd::ClientError,
+        Err(BrokerError::Io(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            LifecycleEnd::Lost
+        }
+        // Takeover is recorded at the replicated claim, not by the old socket.
+        // Unexpected failures carry no invented cause.
+        _ => LifecycleEnd::Unknown,
+    }
 }
 
 fn disconnect_reason(result: &Result<End, BrokerError>) -> Option<R> {
@@ -624,8 +835,10 @@ fn disconnect_reason(result: &Result<End, BrokerError>) -> Option<R> {
 struct Identity {
     username: Option<Arc<str>>,
     password: Option<Bytes>,
+    device_target: Option<Arc<str>>,
     certificate: bool,
     certificate_username: bool,
+    username_verified: bool,
     allow_anonymous: bool,
 }
 
@@ -636,7 +849,10 @@ impl Identity {
         client_id: &Arc<str>,
         snapshot: Arc<Security>,
         dynamic: Option<&(bool, Arc<DynamicSecurity>)>,
-    ) -> (Verdict, bool) {
+    ) -> (Verdict, bool, bool) {
+        if self.device_target.is_some() {
+            return (Verdict::Allow, false, false);
+        }
         if self.certificate_username {
             return (
                 if security.connect_only_authentication() {
@@ -645,6 +861,7 @@ impl Identity {
                     Verdict::Allow
                 },
                 false,
+                true,
             );
         }
         let anonymous = security.anonymous(&snapshot, self.allow_anonymous);
@@ -680,10 +897,10 @@ impl Identity {
                 .dynamic_policy_snapshot(security)
                 .map(|(_, policy)| policy),
         );
-        let (verdict, _) = self
+        let (verdict, _, verified) = self
             .authenticate(security, client_id, snapshot, dynamic.as_ref())
             .await;
-        verdict == Verdict::Allow
+        verdict == Verdict::Allow && (!self.username_verified || verified)
     }
 }
 
@@ -777,6 +994,7 @@ fn prepare(
         // will__read then applies mosquitto_pub_topic_check to the mounted
         // topic, e.g. its hierarchy limit; that error also sends no CONNACK.
         if will.topic.starts_with(crate::control::PREFIX)
+            || (config.iot.is_some() && crate::iot::reserved(&will.topic))
             || mqx_topic::validate_topic_name(&will.topic).is_err()
         {
             return Ok(Preparation::Close);
@@ -801,8 +1019,18 @@ fn prepare(
         {
             (Some(username.clone()), None, false)
         }
+        CertIdentity::IotDevice { .. }
+        | CertIdentity::IotBootstrap { .. }
+        | CertIdentity::IotAuthorizer(_)
+            if config.iot.is_some() =>
+        {
+            (None, None, false)
+        }
         CertIdentity::Username(_)
         | CertIdentity::ForwardedUsername(_)
+        | CertIdentity::IotDevice { .. }
+        | CertIdentity::IotBootstrap { .. }
+        | CertIdentity::IotAuthorizer(_)
         | CertIdentity::MissingOrInvalid => {
             return Ok(Preparation::Refused(
                 Code::BadUserNameOrPassword,
@@ -816,7 +1044,14 @@ fn prepare(
             false,
         ),
     };
-    if listener.use_username_as_clientid {
+    if listener.use_username_as_clientid
+        && !matches!(
+            info.cert_identity,
+            CertIdentity::IotDevice { .. }
+                | CertIdentity::IotBootstrap { .. }
+                | CertIdentity::IotAuthorizer(_)
+        )
+    {
         // handle_connect.c: handle_username_as_clientid_option.
         let Some(username) = &username else {
             return Ok(Preparation::Refused(
@@ -830,8 +1065,15 @@ fn prepare(
     Ok(Preparation::Accepted(Identity {
         username: username.map(Arc::from),
         password,
+        device_target: match &info.cert_identity {
+            CertIdentity::IotDevice { target } | CertIdentity::IotBootstrap { target, .. } => {
+                Some(Arc::from(target.as_str()))
+            }
+            _ => None,
+        },
         certificate: certificate_username || matches!(info.cert_identity, CertIdentity::Presented),
         certificate_username,
+        username_verified: false,
         allow_anonymous: listener.allow_anonymous.unwrap_or(config.allow_anonymous),
     }))
 }
@@ -939,6 +1181,7 @@ struct Active<'a> {
     graceful: bool,
     expiry_override: Option<u32>,
     detached: bool,
+    fleet_nonce: Option<[u8; 16]>,
 }
 
 impl Drop for Active<'_> {
@@ -956,6 +1199,14 @@ impl Drop for Active<'_> {
 impl Active<'_> {
     async fn act(&self, operation: Operation) -> Result<Reply, BrokerError> {
         self.broker.act(&self.live, operation).await
+    }
+
+    fn unsubscribe(&self, filters: Vec<String>) -> Operation {
+        if self.broker.0.config.startup().iot.is_some() {
+            Operation::IotLifecycleUnsubscribe(filters, self.broker.now())
+        } else {
+            Operation::Unsubscribe(filters)
+        }
     }
 
     async fn process(
@@ -1031,10 +1282,13 @@ impl Active<'_> {
                 for filter in &unsub.filters {
                     tracing::info!(target: "mqx::unsubscribe", "{} {filter}", self.live.lease.id);
                 }
-                let step = action_result(self.act(Operation::Unsubscribe(unsub.filters)).await?)?;
+                let step = action_result(self.act(self.unsubscribe(unsub.filters)).await?)?;
                 Ok(step.or_reply(Frame::Legacy(Packet::UnsubAck(unsub.packet_id)), false))
             }
             Packet::Publish(mut publish) => {
+                if self.fleet_intercept(&publish.topic, info) {
+                    return self.fleet_publish(publish, info, false, false).await;
+                }
                 // handle_publish.c: handle__publish disconnects for unsupported
                 // retain/QoS, instead of the acknowledged ACL/size rejection.
                 if publish.qos as u8 > max_qos as u8 || (publish.retain && !config.retain_available)
@@ -1121,7 +1375,9 @@ impl Active<'_> {
                     })
                     .await?
                 } else if allowed {
-                    self.act(Operation::Forward(message, now)).await?
+                    self.broker
+                        .forward_admitted(&self.live, message, now)
+                        .await?
                 } else {
                     Reply::PublishReason(R::QUOTA_EXCEEDED.0)
                 }
@@ -1145,17 +1401,28 @@ impl Active<'_> {
 
     async fn ack(&self, id: mqx_codec::PacketId, ack: Ack) -> Result<Step, BrokerError> {
         if let Some(inbox) = &self.live.inbox {
-            let acknowledged = {
+            let (acknowledged, nonce) = {
                 let mut inbox = inbox.lock().unwrap();
                 let backlogged = inbox.backlogged();
+                let nonce =
+                    if ack == Ack::Acknowledged && self.broker.0.config.startup().iot.is_some() {
+                        inbox.iot_direct_nonce(id)
+                    } else {
+                        None
+                    };
                 let ok = inbox.ack(id, ack, &self.broker.0.config.load());
                 if backlogged && !inbox.backlogged() {
                     self.live.drained.notify_waiters();
                 }
-                ok
+                (ok, nonce)
             };
             if acknowledged {
                 self.broker.count_transient_ack(ack);
+                if let Some(nonce) = nonce {
+                    self.broker
+                        .iot_transient_ack(&self.live.lease, nonce)
+                        .await?;
+                }
                 Ok(Step::Continue)
             } else {
                 Err(BrokerError::Protocol)
@@ -1192,6 +1459,11 @@ fn action_result(reply: Reply) -> Result<Step, BrokerError> {
 enum Step {
     Continue,
     Reply(Frame),
+    Fleet {
+        topic: String,
+        payload: Bytes,
+        id: Option<mqx_codec::PacketId>,
+    },
     ReplyAfterDelivery(Frame),
     EmptySubAck(mqx_codec::PacketId),
     End(End),
@@ -1226,6 +1498,17 @@ enum Frame {
     V5(Packet5),
 }
 
+struct IotWrite {
+    lease: crate::state::Lease,
+    message: Arc<crate::inbox::Message>,
+    id: Option<mqx_codec::PacketId>,
+}
+
+struct FleetWrite {
+    lease: crate::state::Lease,
+    topic: String,
+}
+
 struct Wire<S> {
     stream: S,
     broker: Broker,
@@ -1244,6 +1527,9 @@ struct Wire<S> {
     // The valid filters of a refused SUBSCRIBE or UNSUBSCRIBE, applied
     // without an acknowledgement before the connection ends.
     filter_prefix: Option<Frame>,
+    iot_write: Option<IotWrite>,
+    fleet_write: Option<FleetWrite>,
+    iot_dropped: Option<mqx_codec::PacketId>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
@@ -1264,6 +1550,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             v5: None,
             pending_error: None,
             filter_prefix: None,
+            iot_write: None,
+            fleet_write: None,
+            iot_dropped: None,
         }
     }
 
@@ -1493,6 +1782,77 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         }
     }
 
+    fn fleet_response(
+        &mut self,
+        lease: crate::state::Lease,
+        topic: String,
+        payload: Bytes,
+    ) -> Result<(), BrokerError> {
+        debug_assert!(self.idle());
+        if self
+            .broker
+            .with_fleet_write(&lease, Some(&topic), || ())
+            .is_none()
+        {
+            return Ok(());
+        }
+        let payload_len = payload.len();
+        let topic = if self.v5.is_some() {
+            let packet = Packet5::Publish(codec5::Publish {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic,
+                packet_id: None,
+                properties: Vec::new(),
+                payload,
+            });
+            if let Err(error) = codec5::encode(&packet, &mut self.output) {
+                self.output[..].fill(0);
+                self.output.clear();
+                return Err(error.into());
+            }
+            if self
+                .v5
+                .as_ref()
+                .is_some_and(|v5| !v5.fits(self.output.len()))
+            {
+                self.output[..].fill(0);
+                self.output.clear();
+                return Ok(());
+            }
+            self.enqueue(self.output.len());
+            let Packet5::Publish(packet) = packet else {
+                unreachable!()
+            };
+            packet.topic
+        } else {
+            let packet = Packet::Publish(mqx_codec::Publish {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic,
+                packet_id: None,
+                payload,
+            });
+            if let Err(error) = self.output(&packet) {
+                self.output[..].fill(0);
+                self.output.clear();
+                return Err(error);
+            }
+            let Packet::Publish(packet) = packet else {
+                unreachable!()
+            };
+            packet.topic
+        };
+        self.broker
+            .0
+            .traffic
+            .add(Metric::PayloadSent, payload_len as i64);
+        self.fleet_write = Some(FleetWrite { lease, topic });
+        Ok(())
+    }
+
     fn connack_v5(&mut self, packet: &Packet5) -> Result<bool, BrokerError> {
         codec5::encode(packet, &mut self.output)?;
         let fits = self.v5.as_ref().is_none_or(|v5| v5.fits(self.output.len()));
@@ -1544,7 +1904,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             .traffic
             .add(Metric::PayloadSent, delivery.message.payload.len() as i64);
         if let Some(v5) = &mut self.v5 {
-            let (topic, alias) = v5.outgoing_topic(topic);
+            // A direct frame can be rejected at its final write fence. Do
+            // not reserve an alias whose registration may never reach the peer.
+            let (topic, alias) = if delivery.message.source.id.as_ref() == crate::iot::DIRECT_SOURCE
+            {
+                (topic.to_owned(), None)
+            } else {
+                v5.outgoing_topic(topic)
+            };
             // Reject payloads that cannot fit even before accounting for
             // properties and additional Remaining Length bytes.
             let minimum =
@@ -1808,11 +2175,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 if self.selected_end == self.written {
                     self.select_packet(self.written);
                 }
-                match Pin::new(&mut self.stream).poll_write(cx, &self.output[self.written..]) {
+                let mut write =
+                    || Pin::new(&mut self.stream).poll_write(cx, &self.output[self.written..]);
+                let result = if let Some(guard) = &self.fleet_write {
+                    self.broker
+                        .with_fleet_write(&guard.lease, Some(&guard.topic), write)
+                        .unwrap_or_else(|| {
+                            Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()))
+                        })
+                } else if let Some(guard) = &self.iot_write {
+                    let Some(result) =
+                        self.broker
+                            .with_iot_delivery(&guard.lease, &guard.message, write)
+                    else {
+                        self.iot_dropped = self.iot_write.take().unwrap().id;
+                        self.selected_end = 0;
+                        self.clear_written_output();
+                        return Poll::Ready(Ok(()));
+                    };
+                    result
+                } else {
+                    write()
+                };
+                match result {
                     Poll::Ready(Ok(0)) => {
                         return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
                     }
                     Poll::Ready(Ok(written)) => {
+                        self.iot_write = None;
                         self.broker.0.traffic.add(Metric::BytesSent, written as i64);
                         self.written += written;
                         let mut sent = 0;
@@ -1829,6 +2219,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                         if self.written == self.output.len() {
                             self.written = 0;
                             self.selected_end = 0;
+                            if self.fleet_write.is_some() {
+                                self.output[..].fill(0);
+                            }
                             self.clear_written_output();
                             self.flush = true;
                         }
@@ -1839,10 +2232,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 }
             }
             if self.flush {
-                match Pin::new(&mut self.stream).poll_flush(cx) {
+                let mut flush = || Pin::new(&mut self.stream).poll_flush(cx);
+                let result = if let Some(guard) = &self.fleet_write {
+                    self.broker
+                        .with_fleet_write(&guard.lease, Some(&guard.topic), flush)
+                        .unwrap_or_else(|| {
+                            Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()))
+                        })
+                } else {
+                    flush()
+                };
+                match result {
                     Poll::Ready(result) => {
                         result?;
                         self.flush = false;
+                        self.fleet_write = None;
                         progress = true;
                     }
                     Poll::Pending => {}
@@ -2179,6 +2583,7 @@ mod tests {
             security: 0,
             dynamic_security: None,
             external: None,
+            device_target: None,
         });
         wire.delivery(
             Outbound::Publish {
@@ -2275,6 +2680,7 @@ mod tests {
                 security: 0,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             clean_start,
             bridge: false,
@@ -2285,6 +2691,8 @@ mod tests {
             internal_bridge: None,
             dynamic_security_revision: None,
             verdicts: Vec::new(),
+            username_verified: false,
+            iot_authorization: None,
         };
         let ClaimResult::Accepted(live, false) = broker
             .claim(&security, claim("sink", false), None)
@@ -2308,6 +2716,7 @@ mod tests {
             graceful: false,
             expiry_override: None,
             detached: false,
+            fleet_nonce: None,
         };
         let subscription = SubscriptionRequest::legacy(("mount/queue".into(), QoS::AtLeastOnce));
         session

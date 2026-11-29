@@ -26,6 +26,7 @@ use tokio::{
 
 mod cluster;
 mod external;
+mod iot_lifecycle;
 
 const Q0: QoS = QoS::AtMostOnce;
 const Q1: QoS = QoS::AtLeastOnce;
@@ -1488,4 +1489,369 @@ async fn transport_handshake_consumes_the_initial_connect_budget() {
         std::io::ErrorKind::UnexpectedEof
     );
     task.await.unwrap().unwrap();
+}
+
+fn iot_config() -> BrokerConfig {
+    BrokerConfig {
+        iot: Some(("us-east-1".into(), "123456789012".into())),
+        ..BrokerConfig::default()
+    }
+}
+
+fn iot_request(action: &str, path: &[&str], body: &[u8]) -> mqx_iot::Request {
+    mqx_iot::Request {
+        action: action.into(),
+        path: path.iter().map(|part| (*part).into()).collect(),
+        query: Default::default(),
+        body: body.into(),
+        region: "us-east-1".into(),
+        account: "123456789012".into(),
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        nonce: [0x21; 16],
+        mqtt: false,
+    }
+}
+
+#[tokio::test]
+async fn iot_shadow_mqtt_checks_identity_write_read_and_response_origin() {
+    let broker = broker(iot_config());
+    let update = "$aws/things/sensor/shadow/name/room/update";
+    let accepted = "$aws/things/sensor/shadow/name/room/update/accepted";
+    let body = br#"{"state":{"reported":{"temperature":18}},"clientToken":"device-1"}"#;
+    let owner = ConnectionInfo {
+        cert_identity: CertIdentity::Username("sensor".into()),
+        ..ConnectionInfo::default()
+    };
+    let (mut device, _) = Client::spawn(&broker, owner.clone());
+    device
+        .connect(request("device", true), Code::Accepted, false)
+        .await;
+    device.subscribe(&[(accepted, Q0)], &[Q0]).await;
+    let (mut observer, _) = Client::spawn(
+        &broker,
+        ConnectionInfo {
+            cert_identity: CertIdentity::Username("another-thing".into()),
+            ..ConnectionInfo::default()
+        },
+    );
+    observer
+        .connect(request("observer", true), Code::Accepted, false)
+        .await;
+    observer.subscribe(&[(accepted, Q0)], &[Q0]).await;
+    let no_read = SecurityHandle::new(
+        None,
+        Some(AclFile::parse(b"user sensor\ntopic deny $aws/#\n").unwrap()),
+    );
+    let (mut denied, _) = Client::spawn(
+        &broker,
+        ConnectionInfo {
+            listener: Arc::new(ListenerPolicy {
+                security: no_read,
+                ..ListenerPolicy::default()
+            }),
+            ..owner
+        },
+    );
+    denied
+        .connect(request("acl-denied", true), Code::Accepted, false)
+        .await;
+    denied.subscribe(&[(accepted, Q0)], &[Q0]).await;
+
+    let (mut spoof, _) = Client::spawn(&broker, ConnectionInfo::default());
+    spoof
+        .connect(
+            Connect {
+                username: Some("sensor".into()),
+                ..request("spoof", true)
+            },
+            Code::Accepted,
+            false,
+        )
+        .await;
+    for (id, topic) in [(1, update), (2, accepted)] {
+        spoof
+            .send(Packet::Publish(publish(topic, body, Q1, id)))
+            .await;
+        spoof.expect(Packet::PubAck(mid(id))).await;
+    }
+    denied
+        .send(Packet::Publish(publish(update, body, Q1, 3)))
+        .await;
+    denied.expect(Packet::PubAck(mid(3))).await;
+    let mut get = iot_request("GetThingShadow", &["things", "sensor", "shadow"], b"");
+    get.query.insert("name".into(), "room".into());
+    assert_eq!(broker.iot_request(get.clone()).await.unwrap().status, 404);
+    device.ping().await;
+
+    device
+        .send(Packet::Publish(publish(update, body, Q0, 0)))
+        .await;
+    let Some(Packet::Publish(reply)) = device.recv().await else {
+        panic!("device did not receive its shadow response");
+    };
+    assert_eq!(reply.topic, accepted);
+    assert!(!reply.retain);
+    let value: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(value["state"]["reported"]["temperature"], 18);
+    assert_eq!(value["clientToken"], "device-1");
+    assert_eq!(value["version"], 1);
+    assert_eq!(broker.iot_request(get).await.unwrap().status, 200);
+    observer.ping().await;
+    denied.ping().await;
+}
+
+#[tokio::test]
+async fn disabled_iot_topics_remain_ordinary_mqtt_topics() {
+    let broker = broker(BrokerConfig::default());
+    let topic = "$aws/things/sensor/shadow/update/accepted";
+    let mut sink = connected(&broker, "sink", true, false).await;
+    let mut source = connected(&broker, "source", true, false).await;
+    sink.subscribe(&[(topic, Q0)], &[Q0]).await;
+    let packet = publish(topic, b"ordinary", Q0, 0);
+    source.send(Packet::Publish(packet.clone())).await;
+    sink.expect(Packet::Publish(packet)).await;
+    let get = iot_request("GetThingShadow", &["things", "sensor", "shadow"], b"");
+    assert_eq!(broker.iot_request(get).await.unwrap().status, 401);
+}
+
+#[tokio::test]
+async fn standalone_iot_snapshot_keeps_shadow_and_retained_state() {
+    let first = Broker::new(iot_config());
+    let update = iot_request(
+        "UpdateThingShadow",
+        &["things", "sensor", "shadow"],
+        br#"{"state":{"desired":{"enabled":true}}}"#,
+    );
+    assert_eq!(first.iot_request(update).await.unwrap().status, 200);
+    for topic in ["telemetry/a", "telemetry/b"] {
+        let mut request = iot_request("Publish", &["topics", topic], b"data");
+        request.query.insert("retain".into(), "true".into());
+        assert_eq!(first.iot_request(request).await.unwrap().status, 200);
+    }
+    let (changes, image) = first.persistence_snapshot(false).unwrap();
+    assert!(changes >= 3);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.mqx");
+    image.write_snapshot(&path).unwrap();
+    let restored = Broker::new(iot_config());
+    let image = mqx_broker::PersistentState::read_snapshot(&path)
+        .unwrap()
+        .unwrap();
+    assert!(restored.restore_persistence(image).await.unwrap());
+    let get = iot_request("GetThingShadow", &["things", "sensor", "shadow"], b"");
+    let reply = restored.iot_request(get).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(value["state"]["desired"]["enabled"], true);
+
+    let mut list = iot_request("ListRetainedMessages", &["retainedMessage"], b"");
+    list.query.insert("maxResults".into(), "1".into());
+    let reply = restored.iot_request(list.clone()).await.unwrap();
+    let first_page: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(first_page["retainedTopics"][0]["topic"], "telemetry/a");
+    list.query.insert(
+        "nextToken".into(),
+        first_page["nextToken"].as_str().unwrap().into(),
+    );
+    let reply = restored.iot_request(list).await.unwrap();
+    let second_page: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(second_page["retainedTopics"][0]["topic"], "telemetry/b");
+    assert!(second_page["nextToken"].is_null());
+    let get = iot_request(
+        "GetRetainedMessage",
+        &["retainedMessage", "telemetry/a"],
+        b"",
+    );
+    let reply = restored.iot_request(get).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(value["payload"], "ZGF0YQ==");
+    assert!(value["lastModifiedTime"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn iot_commands_survive_raft_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let cluster = || {
+        let mut config = mqx_cluster::ClusterConfig::new(
+            1,
+            address,
+            [(1, address)].into_iter().collect(),
+            dir.path().to_path_buf(),
+            mqx_cluster::ClusterSecurity::InsecurePlaintext,
+        );
+        config.storage_reserve = Some(0);
+        config
+    };
+    let original = Broker::clustered(iot_config(), cluster()).await.unwrap();
+    original
+        .cluster_membership()
+        .unwrap()
+        .wait_serving()
+        .await
+        .unwrap();
+    let request = iot_request("CreateThing", &["things", "persisted"], b"{}");
+    assert_eq!(original.iot_request(request).await.unwrap().status, 200);
+    original.shutdown();
+    original.shutdown_cluster().await.unwrap();
+    drop(original);
+
+    let restarted = Broker::clustered(iot_config(), cluster()).await.unwrap();
+    restarted
+        .cluster_membership()
+        .unwrap()
+        .wait_serving()
+        .await
+        .unwrap();
+    let request = iot_request("DescribeThing", &["things", "persisted"], b"");
+    let result = restarted.iot_request(request).await.unwrap();
+    assert_eq!(result.status, 200);
+    let value: serde_json::Value = serde_json::from_slice(&result.body).unwrap();
+    assert_eq!(value["thingName"], "persisted");
+    restarted.shutdown();
+    restarted.shutdown_cluster().await.unwrap();
+}
+
+#[tokio::test]
+async fn jobs_response_is_unicast_and_notifications_are_thing_scoped() {
+    let broker = broker(iot_config());
+    let create = iot_request("CreateThing", &["things", "sensor"], b"{}");
+    assert_eq!(broker.iot_request(create).await.unwrap().status, 200);
+    let jobs_get = "$aws/things/sensor/jobs/get";
+    let accepted = "$aws/things/sensor/jobs/get/accepted";
+    let notify = "$aws/things/sensor/jobs/notify";
+    let tls = |name: &str| ConnectionInfo {
+        cert_identity: CertIdentity::Username(name.into()),
+        ..ConnectionInfo::default()
+    };
+    let (mut owner, _) = Client::spawn(&broker, tls("sensor"));
+    owner
+        .connect(request("owner", true), Code::Accepted, false)
+        .await;
+    let (mut second_owner, _) = Client::spawn(&broker, tls("sensor"));
+    second_owner
+        .connect(request("second-owner", true), Code::Accepted, false)
+        .await;
+    second_owner.subscribe(&[(accepted, Q0)], &[Q0]).await;
+    let (mut outsider, _) = Client::spawn(&broker, tls("other"));
+    outsider
+        .connect(request("outsider", true), Code::Accepted, false)
+        .await;
+    outsider
+        .subscribe(&[(accepted, Q0), (notify, Q0)], &[Q0, Q0])
+        .await;
+
+    owner
+        .send(Packet::Publish(publish(
+            jobs_get,
+            br#"{"clientToken":"unicast"}"#,
+            Q0,
+            0,
+        )))
+        .await;
+    let Some(Packet::Publish(reply)) = owner.recv().await else {
+        panic!("Jobs response requires no subscription");
+    };
+    assert_eq!(reply.topic, accepted);
+    assert!(!reply.retain);
+    let value: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(value["clientToken"], "unicast");
+    second_owner.ping().await;
+    outsider.ping().await;
+
+    owner.subscribe(&[(notify, Q0)], &[Q0]).await;
+    let forged = publish(notify, b"not a broker notification", Q1, 5);
+    outsider
+        .send(Packet::Publish(Publish {
+            retain: true,
+            ..forged
+        }))
+        .await;
+    outsider.expect(Packet::PubAck(mid(5))).await;
+    owner.ping().await;
+    outsider
+        .send(Packet::Publish(publish(jobs_get, b"{}", Q1, 6)))
+        .await;
+    outsider.expect(Packet::PubAck(mid(6))).await;
+    outsider.ping().await;
+
+    let request = iot_request(
+        "CreateJob",
+        &["jobs", "firmware-rollout"],
+        br#"{"targets":["arn:aws:iot:us-east-1:123456789012:thing/sensor"],"document":"{\"firmware\":\"v2\"}"}"#,
+    );
+    assert_eq!(broker.iot_request(request).await.unwrap().status, 200);
+    let Some(Packet::Publish(notification)) = owner.recv().await else {
+        panic!("thing owner did not receive a Jobs notification");
+    };
+    assert_eq!(notification.topic, notify);
+    outsider.ping().await;
+}
+
+#[tokio::test]
+async fn first_retained_api_operation_pins_the_native_namespace() {
+    let original = Broker::new(iot_config());
+    let request = iot_request("ListRetainedMessages", &["retainedMessage"], b"");
+    assert_eq!(original.iot_request(request).await.unwrap().status, 200);
+    let (changes, image) = original.persistence_snapshot(false).unwrap();
+    assert_eq!(changes, 1);
+    let mut wrong = iot_config();
+    wrong.iot.as_mut().unwrap().1 = "012345678901".into();
+    let broker = Broker::new(wrong);
+    assert!(matches!(
+        broker.restore_persistence(image).await,
+        Err(BrokerError::IotNamespaceMismatch)
+    ));
+}
+
+#[tokio::test]
+async fn rules_ingest_mqtt_and_basic_once_and_restore_pending_work() {
+    let broker = broker(iot_config());
+    let first = iot_request(
+        "CreateTopicRule",
+        &["rules", "forward"],
+        br#"{"sql":"SELECT * FROM 'raw/#'","actions":[{"republish":{"topic":"output","qos":0,"roleArn":"arn:aws:iam::123456789012:role/iot"}},{"http":{"url":"https://example.com/ingest"}}]}"#,
+    );
+    let second = iot_request(
+        "CreateTopicRule",
+        &["rules", "second"],
+        br#"{"sql":"SELECT * FROM 'output'","actions":[{"republish":{"topic":"should-not-recurse","qos":0,"roleArn":"arn:aws:iam::123456789012:role/iot"}}]}"#,
+    );
+    for request in [first, second] {
+        assert_eq!(broker.iot_request(request).await.unwrap().status, 200);
+    }
+    let basic = "$aws/rules/forward/raw/sensor";
+    let mut source = connected(&broker, "source", true, false).await;
+    let mut sink = connected(&broker, "sink", true, false).await;
+    sink.subscribe(
+        &[("output", Q0), (basic, Q0), ("should-not-recurse", Q0)],
+        &[Q0, Q0, Q0],
+    )
+    .await;
+    let payload = br#"{"value":7}"#;
+    for topic in ["raw/sensor", basic] {
+        source
+            .send(Packet::Publish(publish(topic, payload, Q0, 0)))
+            .await;
+        sink.expect(Packet::Publish(publish("output", payload, Q0, 0)))
+            .await;
+        sink.ping().await;
+    }
+    let (first_id, item) = broker.iot_pending().unwrap();
+    assert_eq!(item.rule, "forward");
+    assert_eq!(item.payload, payload);
+    let (_, snapshot) = broker.persistence_snapshot(false).unwrap();
+    let restored = Broker::new(iot_config());
+    assert!(restored.restore_persistence(snapshot).await.unwrap());
+    assert_eq!(restored.iot_pending(), Some((first_id, item)));
+    restored.iot_complete(first_id).await.unwrap();
+    let (second_id, _) = restored.iot_pending().unwrap();
+    restored.iot_complete(first_id).await.unwrap();
+    assert_eq!(restored.iot_pending().unwrap().0, second_id);
+    restored.iot_complete(second_id).await.unwrap();
+    assert!(restored.iot_pending().is_none());
 }

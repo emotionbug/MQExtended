@@ -2,13 +2,14 @@
 
 import runpy
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 
 def main():
-    broker_kind, binary, plugin, path, port_arg = sys.argv[1:]
+    broker_kind, binary, plugin, path, port_arg, converter = sys.argv[1:]
     script = Path(path)
     sys.path[:0] = [str(script.parent), str(script.parent.parent)]
     import mosq_paths
@@ -29,10 +30,18 @@ def main():
         if listener not in text.splitlines(keepends=True):
             original = f"listener {port}\n"
             assert original in text.splitlines(keepends=True), f"{conf}: missing {original!r}"
-            conf.write_text(text.replace(original, listener))
-        command = [binary, "-c", str(conf)]
+            text = text.replace(original, listener, 1)
         if broker_kind == "Mosquitto":
-            command.append("-v")
+            conf.write_text(text)
+            command = [binary, "-c", str(conf), "-v"]
+        else:
+            # Upstream can change the source file before calling start_broker again.
+            json_conf = conf.with_suffix(".mqextended.json")
+            json_conf.write_text(
+                subprocess.check_output([converter], input=text, encoding="utf-8"),
+                encoding="utf-8",
+            )
+            command = [binary, "-c", str(json_conf)]
         broker = upstream_start(filename, cmd=command, port=port, check_port=False, **kwargs)
         children.append(broker)
         deadline = time.monotonic() + 10

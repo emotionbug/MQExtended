@@ -1,5 +1,7 @@
 use std::process::Command;
 
+use serde_json::json;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mqextended");
 #[cfg(unix)]
 const PERSISTENT_CONNECT: &[u8] = b"\x10\x0f\x00\x04MQTT\x04\x00\x00\x3c\x00\x03dev";
@@ -21,7 +23,7 @@ mod raft_clients {
     pub(super) const WAIT: Duration = Duration::from_secs(15);
     const STATE_TOPIC: &str = "a/state";
 
-    pub(super) fn tls_configs<const N: usize>(directory: &Path) -> [String; N] {
+    pub(super) fn tls_configs<const N: usize>(directory: &Path) -> [serde_json::Value; N] {
         use rcgen::{
             BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
             IsCa, KeyPair,
@@ -49,12 +51,7 @@ mod raft_clients {
             let key_path = directory.join(format!("cluster-{id}.key"));
             fs::write(&cert_path, cert.pem()).unwrap();
             fs::write(&key_path, key.serialize_pem()).unwrap();
-            format!(
-                "cluster_cafile {}\ncluster_certfile {}\ncluster_keyfile {}\n",
-                ca_path.display(),
-                cert_path.display(),
-                key_path.display(),
-            )
+            serde_json::json!({"cafile":ca_path,"certfile":cert_path,"keyfile":key_path})
         })
     }
 
@@ -231,11 +228,19 @@ async fn connect_and_read_ack(addr: std::net::SocketAddr) -> [u8; 4] {
 #[test]
 fn test_config_checks_the_file_without_starting() {
     let dir = tempfile::tempdir().unwrap();
-    let good = dir.path().join("good.conf");
+    // If invalid input is accidentally accepted, startup still cannot bind.
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let good = dir.path().join("good.json");
     // The credential file does not exist: --test-config must not load it.
     std::fs::write(
         &good,
-        "listener 18990 127.0.0.1\npassword_file /nonexistent/passwd\nlog_dest stderr\n",
+        json!({
+            "listeners": [{"port": port, "host": "127.0.0.1"}],
+            "password_file": "/nonexistent/passwd",
+            "log_dest": ["stderr"],
+        })
+        .to_string(),
     )
     .unwrap();
     let output = Command::new(BIN)
@@ -248,23 +253,24 @@ fn test_config_checks_the_file_without_starting() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Configuration file is OK."));
-
-    let bad = dir.path().join("bad.conf");
-    std::fs::write(&bad, "listener 1883\nbridge_bogus 1\n").unwrap();
-    let output = Command::new(BIN)
-        .args(["--test-config", "-c"])
-        .arg(&bad)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(3));
+    let bad = dir.path().join("bad.json");
+    for input in [
+        json!({"listeners":[{"port":port,"host":"127.0.0.1"}],"bridge_bogus":1}).to_string(),
+        format!("listener {port} 127.0.0.1\n"),
+    ] {
+        std::fs::write(&bad, &input).unwrap();
+        let output = Command::new(BIN)
+            .args(["--test-config", "-c"])
+            .arg(&bad)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{input}");
+        let output = Command::new(BIN).arg("-c").arg(&bad).output().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{input}");
+    }
 
     let output = Command::new(BIN).arg("--test-config").output().unwrap();
     assert_eq!(output.status.code(), Some(3));
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("Please provide a configuration file to test.")
-    );
 }
 
 #[test]
@@ -309,13 +315,19 @@ async fn invalid_credentials_on_sighup_stop_the_broker() {
         let pin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = pin.local_addr().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("broker.conf");
+        let config = dir.path().join("broker.json");
         let rules = dir.path().join("rules");
         let log = dir.path().join("broker.log");
         let notify_path = dir.path().join("notify");
         let notify = UnixDatagram::bind(&notify_path).unwrap();
         fs::write(&rules, good).unwrap();
-        fs::write(&config, format!("user root\nlistener {} 127.0.0.1\nallow_anonymous true\n{option} {}\nlog_type information\nlog_type error\nlog_dest file {}\nlog_timestamp_format %Y\nconnection_messages false\n", addr.port(), rules.display(), log.display())).unwrap();
+        let mut options = json!({
+            "user":"root", "listeners":[{"port":addr.port(),"host":"127.0.0.1"}],
+            "allow_anonymous":true,"log_type":["information","error"],"log_dest":[{"file":log}],
+            "log_timestamp_format":"%Y","connection_messages":false,
+        });
+        options[option] = json!(rules);
+        fs::write(&config, options.to_string()).unwrap();
         drop(pin);
         let child = tokio::process::Command::new(BIN)
             .arg("-c")
@@ -363,7 +375,7 @@ async fn password_file_reloads_without_sighup_and_keeps_last_valid_policy() {
     let pin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = pin.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("broker.conf");
+    let config = dir.path().join("broker.json");
     let rules = dir.path().join("passwd");
     let replacement = dir.path().join("replacement");
     let log = dir.path().join("broker.log");
@@ -372,12 +384,12 @@ async fn password_file_reloads_without_sighup_and_keeps_last_valid_policy() {
     fs::write(&rules, format!("test:{HASH}\n")).unwrap();
     fs::write(
         &config,
-        format!(
-            "user root\nlistener {} 127.0.0.1\nallow_anonymous false\npassword_file {}\nlog_type information\nlog_type error\nlog_dest file {}\nconnection_messages false\n",
-            addr.port(),
-            rules.display(),
-            log.display()
-        ),
+        json!({
+            "user":"root","listeners":[{"port":addr.port(),"host":"127.0.0.1"}],
+            "allow_anonymous":false,"password_file":rules,"log_type":["information","error"],
+            "log_dest":[{"file":log}],"connection_messages":false,
+        })
+        .to_string(),
     )
     .unwrap();
     drop(pin);
@@ -447,20 +459,21 @@ async fn configured_single_voter_creates_raft_storage_and_restores_an_mqtt_sessi
     let directory = tempfile::tempdir().unwrap();
     let notify_path = directory.path().join("notify");
     let notify = tokio::net::UnixDatagram::bind(&notify_path).unwrap();
-    let path = directory.path().join("broker.conf");
+    let path = directory.path().join("broker.json");
     let storage = directory.path().join("raft state");
     let acl = directory.path().join("acl");
     fs::write(&acl, "topic readwrite a/#\n").unwrap();
-    let [tls] = tls_configs::<1>(directory.path());
+    let [mut cluster] = tls_configs::<1>(directory.path());
+    cluster.as_object_mut().unwrap().extend(json!({
+        "node_id":1,"bind":raft_addr,"peers":{"1":raft_addr},"data_dir":storage,"storage_reserve":0,
+    }).as_object().unwrap().clone());
     fs::write(
         &path,
-        format!(
-            "user root\nlistener {} 127.0.0.1\nallow_anonymous true\nacl_file {}\ncluster_node_id 1\n\
-        cluster_bind {raft_addr}\ncluster_peer 1 {raft_addr}\ncluster_data_dir {}\ncluster_storage_reserve 0\n{tls}",
-            mqtt_addr.port(),
-            acl.display(),
-            storage.display(),
-        ),
+        json!({
+            "user":"root","listeners":[{"port":mqtt_addr.port(),"host":"127.0.0.1"}],
+            "allow_anonymous":true,"acl_file":acl,"cluster":cluster,
+        })
+        .to_string(),
     )
     .unwrap();
     assert!(!storage.exists());
@@ -511,21 +524,15 @@ async fn fatal_raft_wal_error_exits_nonzero_without_auto_recover() {
     let mqtt_addr = mqtt.local_addr().unwrap();
     let raft_addr = raft.local_addr().unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("broker.conf");
+    let path = directory.path().join("broker.json");
     let notify_path = directory.path().join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
-    fs::write(
-        &path,
-        format!(
-            "user root\nlistener {} 127.0.0.1\nallow_anonymous true\n\
-             log_dest stdout\nlog_type error\ncluster_node_id 1\n\
-             cluster_bind {raft_addr}\ncluster_peer 1 {raft_addr}\n\
-             cluster_data_dir {}\ncluster_storage_reserve 0\ncluster_insecure_plaintext true\nauto_recover false\n",
-            mqtt_addr.port(),
-            directory.path().join("raft").display(),
-        ),
-    )
-    .unwrap();
+    fs::write(&path, json!({
+        "user":"root","listeners":[{"port":mqtt_addr.port(),"host":"127.0.0.1"}],
+        "allow_anonymous":true,"log_dest":["stdout"],"log_type":["error"],"auto_recover":false,
+        "cluster":{"node_id":1,"bind":raft_addr,"peers":{"1":raft_addr},
+                   "data_dir":directory.path().join("raft"),"storage_reserve":0,"insecure_plaintext":true},
+    }).to_string()).unwrap();
     drop((mqtt, raft));
 
     // Ignore SIGXFSZ so the WAL writer gets EFBIG rather than the kernel killing
@@ -661,24 +668,23 @@ async fn two_voters_lose_quorum_and_recover_retained_state_after_restart() {
     // expired while the leader's appends to the just-restarted node timed out.
     let configs = [0, 1].map(|index| {
         let id = index + 1;
-        let path = directory.path().join(format!("node-{id}.conf"));
-        fs::write(
-            &path,
-            format!(
-                "user root\nallow_anonymous true\nlistener {} 127.0.0.1\n\
-                 listener {} 127.0.0.1\nprotocol http_api\n\
-                 cluster_node_id {id}\ncluster_bind {}\ncluster_peer 1 {}\ncluster_peer 2 {}\n\
-                 cluster_data_dir {}\ncluster_storage_reserve 0\ncluster_request_timeout 5000\ncluster_lease_interval 100\ncluster_lease_timeout 3000\nauto_recover false\n{}",
-                mqtt[index].port(),
-                http_addr[index].port(),
-                raft[index],
-                raft[0],
-                raft[1],
-                directory.path().join(format!("raft-{id}")).display(),
-                tls[index],
-            ),
-        )
-        .unwrap();
+        let path = directory.path().join(format!("node-{id}.json"));
+        let mut cluster = tls[index].clone();
+        cluster.as_object_mut().unwrap().extend(
+            json!({
+                "node_id":id,"bind":raft[index],"peers":{"1":raft[0],"2":raft[1]},
+                "data_dir":directory.path().join(format!("raft-{id}")),"storage_reserve":0,
+                "request_timeout":5000,"lease_interval":100,"lease_timeout":3000,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        fs::write(&path, json!({
+            "user":"root","allow_anonymous":true,"auto_recover":false,"cluster":cluster,
+            "listeners":[{"port":mqtt[index].port(),"host":"127.0.0.1"},
+                         {"port":http_addr[index].port(),"host":"127.0.0.1","protocol":"http_api"}],
+        }).to_string()).unwrap();
         path
     });
     let notify_paths = configs.each_ref().map(|path| path.with_extension("notify"));
@@ -795,27 +801,24 @@ async fn sighup_promotes_a_joiner_and_then_disconnects_it_on_removal() {
     let sockets: [_; 4] = std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
     let [mqtt1, raft1, mqtt2, raft2] = sockets.each_ref().map(|s| s.local_addr().unwrap());
     let directory = tempfile::tempdir().unwrap();
-    let first_config = directory.path().join("one.conf");
-    let second_config = directory.path().join("two.conf");
+    let first_config = directory.path().join("one.json");
+    let second_config = directory.path().join("two.json");
     let config = |id: u64, mqtt: std::net::SocketAddr, raft| {
-        format!(
-            "user root\nlistener {} 127.0.0.1\nallow_anonymous true\ncluster_node_id {id}\n\
-             cluster_bind {raft}\ncluster_peer 1 {raft1}\ncluster_insecure_plaintext true\n\
-             cluster_data_dir {}\ncluster_storage_reserve 0\ncluster_lease_interval 100\ncluster_lease_timeout 1000\nauto_recover false\n",
-            mqtt.port(),
-            directory.path().join(id.to_string()).display(),
-        )
+        json!({
+            "user":"root","listeners":[{"port":mqtt.port(),"host":"127.0.0.1"}],
+            "allow_anonymous":true,"auto_recover":false,"cluster":{
+                "node_id":id,"bind":raft,"peers":{"1":raft1},"insecure_plaintext":true,
+                "data_dir":directory.path().join(id.to_string()),"storage_reserve":0,
+                "lease_interval":100,"lease_timeout":1000,
+            },
+        })
     };
     let initial = config(1, mqtt1, raft1);
-    fs::write(&first_config, &initial).unwrap();
-    fs::write(
-        &second_config,
-        format!(
-            "{}cluster_peer 2 {raft2}\ncluster_join true\n",
-            config(2, mqtt2, raft2)
-        ),
-    )
-    .unwrap();
+    fs::write(&first_config, initial.to_string()).unwrap();
+    let mut joiner = config(2, mqtt2, raft2);
+    joiner["cluster"]["peers"]["2"] = json!(raft2);
+    joiner["cluster"]["join"] = json!(true);
+    fs::write(&second_config, joiner.to_string()).unwrap();
     drop(sockets);
     let start = |path: &std::path::Path| {
         let notify_path = path.with_extension("notify");
@@ -843,20 +846,17 @@ async fn sighup_promotes_a_joiner_and_then_disconnects_it_on_removal() {
         .expect_err("unpromoted learner served MQTT");
     assert!(closed(&unpromoted), "{unpromoted}");
 
-    fs::write(
-        &first_config,
-        format!("{initial}cluster_peer 2 {raft2}\ncluster_membership_generation 1\n"),
-    )
-    .unwrap();
+    let mut promoted = initial.clone();
+    promoted["cluster"]["peers"]["2"] = json!(raft2);
+    promoted["cluster"]["membership_generation"] = json!(1);
+    fs::write(&first_config, promoted.to_string()).unwrap();
     kill(pid, Signal::SIGHUP).unwrap();
     let (mut connected, ack) = wait_serving(mqtt2, wait).await;
     assert_eq!(ack, [0x20, 2, 1, 0]);
 
-    fs::write(
-        &first_config,
-        format!("{initial}cluster_membership_generation 2\n"),
-    )
-    .unwrap();
+    let mut retired = initial;
+    retired["cluster"]["membership_generation"] = json!(2);
+    fs::write(&first_config, retired.to_string()).unwrap();
     kill(pid, Signal::SIGHUP).unwrap();
     let rejected = timeout(wait, connected.read_u8())
         .await
@@ -916,19 +916,27 @@ async fn unix_listener_replaces_stale_socket_and_unlinks_on_shutdown() {
     .canonicalize()
     .unwrap();
     let wait = Duration::from_secs(5);
-    for binary in [reference, PathBuf::from(BIN)] {
+    for (binary, is_reference) in [(reference, true), (PathBuf::from(BIN), false)] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mqtt.sock");
         let log_path = dir.path().join("broker.log");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
-        fs::write(
-            dir.path().join("broker.conf"),
-            "user root\nlistener 0 mqtt.sock\nlistener_allow_anonymous true\n\
-             set_tcp_nodelay true\nlog_dest stderr\nlog_type all\n",
-        )
-        .unwrap();
+        let (name, config) = if is_reference {
+            (
+                "broker.conf",
+                "user root\nlistener 0 mqtt.sock\nlistener_allow_anonymous true\n\
+             set_tcp_nodelay true\nlog_dest stderr\nlog_type all\n"
+                    .to_owned(),
+            )
+        } else {
+            ("broker.json", json!({
+                "user":"root","listeners":[{"port":0,"unix_socket_path":"mqtt.sock","listener_allow_anonymous":true}],
+                "set_tcp_nodelay":true,"log_dest":["stderr"],"log_type":["all"],
+            }).to_string())
+        };
+        fs::write(dir.path().join(name), config).unwrap();
         let mut child = tokio::process::Command::new(&binary)
-            .args(["-c", "broker.conf"])
+            .args(["-c", name])
             .current_dir(dir.path())
             .env_remove("PUID")
             .env_remove("PGID")

@@ -114,10 +114,10 @@ fn executable(kind: BrokerKind) -> PathBuf {
 }
 
 fn start(kind: BrokerKind, directory: &Path, config: String) -> Process {
-    fs::write(directory.join("mosquitto.conf"), config).unwrap();
+    let filename = kind.write_config(directory, &config).unwrap();
     let out = fs::File::create(directory.join("broker.log")).unwrap();
     let child = Command::new(executable(kind))
-        .args(["-c", "mosquitto.conf"])
+        .args(["-c", filename])
         .current_dir(directory)
         .env("TOKIO_WORKER_THREADS", "2")
         .stdout(Stdio::null())
@@ -486,8 +486,8 @@ fn sighup_rotates_credentials_and_revokes_anonymous_sessions() {
         assert_eq!(ack, [0x20, 2, 0, 0]);
         // Keep the HTTP listener open to anonymous monitoring while revoking
         // it on MQTT. File order is deliberately different from bound order.
-        let reload = |conf| {
-            fs::write(dir.join("mosquitto.conf"), conf).unwrap();
+        let reload = |conf: String| {
+            kind.write_config(dir, &conf).unwrap();
             assert!(
                 Command::new("kill")
                     .args(["-HUP", &process.0.id().to_string()])

@@ -38,7 +38,7 @@ MOSQUITTO_BUILD_DIR=$HOME/mqx-reference/mosquitto/build cargo test -p <crate> --
 
 A differential test fails when a binary it needs is missing; it must never silently pass. Build the references as described in [development](development.md#mosquitto-reference-build).
 
-Broker behaviour is compared with `mqx-difftest`: each scenario is a script for a raw MQTT client (built on `mqx-codec`, v3 and v5). Parity scenarios run three comparisons:
+Broker behaviour is compared with `mqx-difftest`: each scenario is a script for a raw MQTT client (built on `mqx-codec`, v3 and v5). Test fixtures supply Mosquitto's line-based configuration to the reference binary and equivalent [JSON configuration](configuration.md) to MQExtended. Parity scenarios run three comparisons:
 
 | Test suffix | Runs the scenario against | Must hold |
 | --- | --- | --- |
@@ -80,6 +80,21 @@ MOSQUITTO_BUILD_DIR=$HOME/mqx-reference/mosquitto/build MOSQUITTO_WS_BUILD_DIR=$
 ```
 
 These tests cover the listed client paths, not full protocol conformance. The [standards and release scope](mosquitto-compatibility.md#standards-and-release-scope) distinguishes published MQTT specifications from drafts and application profiles.
+
+For the [AWS IoT endpoint](aws-iot-endpoint.md), run the following in a Python virtual environment after building `mqextended`:
+
+```sh
+python3 -m pip install --require-hashes --only-binary=:all: -r scripts/test-iot-sdk-requirements.txt
+python3 scripts/test-iot-sdk.py
+python3 scripts/test-iot-provisioning-sdk.py
+python3 scripts/test-iot-jitr-sdk.py
+```
+
+The scripts start real brokers with temporary JSON, a local TLS CA and made-up credentials. Boto3 signs `iot`, `iot-data` and `iot-jobs-data` requests. Paho uses issued certificates and acknowledges actual MQTT deliveries. The SDK test reads back writes after a standalone restart and through two surviving members of a three-node cluster. The provisioning test exercises trusted-user and static claims, JSON and CBOR, CSR issuance, token replay rejection and restart. Neither script needs an AWS account.
+
+To also read back state with the AWS CLI, set `AWS_CLI` to its absolute executable path before running `test-iot-sdk.py`. CI exercises this path. The child CLI receives temporary credentials and an explicit loopback endpoint, not your shell's AWS profile.
+
+The JITR test connects a previously unknown device to an explicitly approved CA listener and checks registration separately from authorization to use MQTT.
 
 ## Root process smoke
 

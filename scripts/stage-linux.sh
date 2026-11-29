@@ -29,8 +29,8 @@ cargo build --locked --release --target "$host" --target-dir "$target_dir" -p mq
 umask 022
 mkdir -- "$bundle"
 install -Dm 0755 -- "$target_dir/$host/release/mqextended" "$bundle/bin/mqextended"
-install -Dm 0644 -- packaging/linux/mqextended.conf "$bundle/etc/mqextended.conf"
+install -Dm 0644 -- packaging/linux/mqextended.json "$bundle/etc/mqextended.json"
 install -Dm 0644 -- packaging/linux/mqextended.service "$bundle/lib/systemd/system/mqextended.service"
 cd "$bundle"
-sha256sum bin/mqextended etc/mqextended.conf lib/systemd/system/mqextended.service > SHA256SUMS
+sha256sum bin/mqextended etc/mqextended.json lib/systemd/system/mqextended.service > SHA256SUMS
 printf 'Staged %s in %s\n' "$host" "$bundle"

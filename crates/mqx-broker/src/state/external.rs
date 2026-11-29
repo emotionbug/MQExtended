@@ -306,6 +306,21 @@ impl Acls<'_> {
         {
             return AclDecision::Deny;
         }
+        if publisher.device_target.is_some() {
+            let (action, kind) = match access {
+                Access::Read => ("iot:Receive", "topic"),
+                Access::Write => ("iot:Publish", "topic"),
+                Access::Subscribe => ("iot:Subscribe", "topicfilter"),
+                Access::Unsubscribe => return AclDecision::Allow,
+            };
+            return if !topic.starts_with(crate::control::PREFIX)
+                && self.device_allows(publisher, action, kind, topic)
+            {
+                AclDecision::Allow
+            } else {
+                AclDecision::Deny
+            };
+        }
         if let Some((id, binding)) = publisher.external {
             let plugins = self.plugins.0.read().unwrap();
             let Some(plugin) = plugins.get(&id) else {
@@ -667,6 +682,8 @@ impl State {
             self.dynamic_security.as_ref(),
             &self.external_plugins,
             &self.verdicts,
+            self.iot.as_deref().zip(self.config.iot.as_ref()),
+            self.iot_authorizers.as_deref(),
             context,
         )
     }
@@ -988,6 +1005,8 @@ impl State {
                 self.dynamic_security.as_ref(),
                 &self.external_plugins,
                 &self.verdicts,
+                self.iot.as_deref().zip(self.config.iot.as_ref()),
+                self.iot_authorizers.as_deref(),
                 context.with_pins(&pinned, target == destination),
             );
             let mut advanced = false;

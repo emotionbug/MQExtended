@@ -36,6 +36,11 @@ printf 'user device\ntopic readwrite charts/#\n' > "$work/acl_file"
 "${k[@]}" create secret generic policies --from-file="$work/password_file" --from-file="$work/acl_file"
 values=(--set-string image.repository=mqextended --set-string image.tag=chart-test \
     --set-string auth.existingSecret=policies --set-string mqttTLS.existingSecret=client-listener --set storage.size=128Mi)
+if "${h[@]}" template invalid "$chart" "${values[@]}" --set-string brokerOptions.sys_interval=11 >"$work/invalid-config" 2>&1; then
+    echo 'Helm accepted a string for numeric brokerOptions.sys_interval' >&2
+    exit 1
+fi
+grep -F 'sys_interval' "$work/invalid-config"
 ready() {
     local pod="$1-node-$2-0"
     "${k[@]}" wait --for=create "pod/$pod" --timeout=90s
@@ -143,17 +148,57 @@ stop_first() {
     "${k[@]}" wait --for=delete "pod/$1-node-1-0" --timeout=90s
 }
 restore_first() { "${k[@]}" scale "statefulset/$1-node-1" --replicas=1; ready "$1" 1; }
+check_config() {
+    local release=$1 clients=$2 count=$3 i host ip peers rollout
+    local -a sets=() addresses=()
+    for ((i=1; i<=count; i++)); do
+        sets+=("$release-node-$i")
+        ip=$("${k[@]}" get service "$release-node-$i" -o jsonpath='{.spec.clusterIP}')
+        addresses+=("$ip:7000")
+    done
+    rollout=$(jq -cn --args '$ARGS.positional' "${sets[@]}")
+    peers=$(jq -cn --args '
+        $ARGS.positional | to_entries | map({key: (.key + 1 | tostring), value}) | from_entries
+    ' "${addresses[@]}")
+    for ((i=1; i<=count; i++)); do
+        host=0.0.0.0
+        if ((i > clients)); then host=127.0.0.1; fi
+        if ! "${k[@]}" exec "$release-node-$i-0" -- cat /run/mqextended/mqextended.json |
+            jq -e --argjson node "$i" --argjson peers "$peers" --argjson rollout "$rollout" \
+                --arg release "$release" --arg host "$host" --argjson port "$port" '
+                .per_listener_settings == true and .log_dest == ["stdout"]
+                and .auto_recover == ($release != "pair")
+                and .cluster.node_id == $node and .cluster.peers == $peers
+                and .cluster.kubernetes_rollout == $rollout
+                and any(.listeners[]; .port == $port and .host == $host
+                    and .protocol == "mqtt" and .listener_allow_anonymous == false)
+                and any(.listeners[]; .port == 9883 and .host == "127.0.0.1"
+                    and .protocol == "http_api" and .listener_allow_anonymous == true)
+                and (if $release == "single" then
+                    .sys_interval == 10 and .retain_available == true and .retain_max_age == "30d"
+                    and .set_tcp_nodelay == true and .cluster.qos1_replay_batch == false
+                    and .cluster.storage_reserve == 1048576
+                else true end)
+            ' >/dev/null; then
+            printf 'Unexpected broker JSON in %s-node-%s-0\n' "$release" "$i" >&2
+            return 1
+        fi
+    done
+}
 install() {
-    local release=$1 replicas=$2 extra=$3 count=$2
+    local release=$1 replicas=$2 extra=$3 count=$2 i
     shift 3
     [[ $extra == false ]] || count=$((count+1))
     "${h[@]}" install "$release" "$chart" "${values[@]}" --set "replicaCount=$replicas,additionalVoter.enabled=$extra" "$@" --wait --timeout 5m
     for ((i=1; i<=count; i++)); do ready "$release" "$i"; done
+    check_config "$release" "$replicas" "$count"
     connect_to "service/$release"
     publish "$release"; read_retained "$release"
     if timeout 10 mosquitto_pub "${transport[@]}" -t charts/retained -m anonymous; then echo 'anonymous MQTT accepted' >&2; return 1; fi
 }
-install single 1 false
+install single 1 false \
+    --set brokerOptions.sys_interval=10,brokerOptions.retain_available=true,brokerOptions.cluster_storage_reserve=1048576 \
+    --set setTcpNoDelay=true,qos1ReplayBatch.enabled=false --set-string brokerOptions.retain_max_age=30d
 # A renewed listener certificate is served without restarting the broker.
 pod_uid=$("${k[@]}" get pod single-node-1-0 -o jsonpath='{.metadata.uid}')
 before=$(served_certificate)

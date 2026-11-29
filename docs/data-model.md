@@ -21,7 +21,7 @@ A message to a persistent session is reserved for sending in the same commit tha
 - **Bridge ownership is a claim.** A bridge runs on the node holding the claim on its local client id. A node stops its bridges as soon as it can no longer prove a fresh lease renewal, so it always steps down before a peer can take the bridge over.
 - **Security and `$SYS` state are replicated.** Dynamic-security changes and each `$SYS` sample are log commands, so every node enforces the same rules and serves the same retained `$SYS` tree.
 - **Third-party plugin verdicts are replicated, never computed in apply.** Reusable ACL verdicts from [auth plugins](auth-plugins.md), and the deliveries and wills waiting for a verdict, are state that commands write and Raft snapshots include ([architecture](architecture.md#request-flows)). A standalone `.mqx` file leaves both out: a restart drops the waiting deliveries and asks the plugin again.
-- **Limits bound state by default.** Queue length 1000 (`max_queued_messages`) and 16 MiB (`max_queued_bytes`), in-flight window 20 (`max_inflight_messages`), 30-day offline session expiry, and QoS 0 not queued for offline sessions (`queue_qos0_messages false`). The [message lifetime](mosquitto-compatibility.md#defaults) bounds individual deliveries independently of the session. Reloadable limits are replicated state in a cluster: SIGHUP commits them as one log command, so no node routes, queues or expires with a different value ([cluster](cluster.md#configuration)).
+- **Limits bound state by default.** Queue length 1000 (`max_queued_messages`) and 16 MiB (`max_queued_bytes`), in-flight window 20 (`max_inflight_messages`), 30-day offline session expiry, and QoS 0 not queued for offline sessions (`queue_qos0_messages` off). The [message lifetime](mosquitto-compatibility.md#defaults) bounds individual deliveries independently of the session. Reloadable limits are replicated state in a cluster: SIGHUP commits them as one log command, so no node routes, queues or expires with a different value ([cluster](cluster.md#configuration)).
 
 Deliveries held for an external ACL verdict use a separate waiting queue per session. The broker stops adding to it when its message count reaches `max_queued_messages` or its payload bytes reach `max_queued_bytes`. Later deliveries waiting behind the verdict count towards those limits too.
 
@@ -35,7 +35,7 @@ Deliveries held for an external ACL verdict use a separate waiting queue per ses
 
 ## On-disk layout
 
-A Raft cluster, including one configured with a single voter, uses the layout below. A standalone broker has no Raft directory; with `persistence true` it stores a native `<persistence_file>.mqx` instead.
+A Raft cluster, including one configured with a single voter, uses the layout below. A standalone broker has no Raft directory; with `persistence` enabled it stores a native `<persistence_file>.mqx` instead.
 
 ```text
 <data_dir>/

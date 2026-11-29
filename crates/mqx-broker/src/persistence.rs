@@ -13,7 +13,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use mqx_codec::{PacketId, QoS};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 
 use crate::{
     inbox::{Message, Publisher},
@@ -23,7 +23,7 @@ use crate::{
 const HEADER: &[u8] = b"MQXPERSIST\0\x01";
 
 /// MQTT data that survives a broker process restart, without process or Raft ownership.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct PersistentState {
     pub(crate) messages: Vec<Arc<Message>>,
     pub(crate) retained: Vec<usize>,
@@ -32,8 +32,38 @@ pub struct PersistentState {
     #[serde(skip)]
     pub(crate) from_mosquitto: bool,
     // Sparse entries keyed by position in `retained`, in position order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // These appended fields are optional in the on-disk array.
+    #[serde(default)]
     pub(crate) retained_store_times: Vec<(usize, Duration)>,
+    #[serde(default)]
+    pub(crate) iot: Option<Box<mqx_iot::Store>>,
+    #[serde(default)]
+    pub(crate) last_iot_epoch: u64,
+}
+
+impl Serialize for PersistentState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let epoch = self.last_iot_epoch != 0;
+        let iot = epoch || self.iot.is_some();
+        let retained_times = iot || !self.retained_store_times.is_empty();
+        let mut image = serializer.serialize_struct(
+            "PersistentState",
+            3 + usize::from(retained_times) + usize::from(iot) + usize::from(epoch),
+        )?;
+        image.serialize_field("messages", &self.messages)?;
+        image.serialize_field("retained", &self.retained)?;
+        image.serialize_field("sessions", &self.sessions)?;
+        if retained_times {
+            image.serialize_field("retained_store_times", &self.retained_store_times)?;
+        }
+        if iot {
+            image.serialize_field("iot", &self.iot)?;
+        }
+        if epoch {
+            image.serialize_field("last_iot_epoch", &self.last_iot_epoch)?;
+        }
+        image.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +371,7 @@ mod tests {
             security: 1,
             dynamic_security: None,
             external: None,
+            device_target: None,
         };
         let message = |topic: &str, expires, broker_expires| {
             Arc::new(Message {

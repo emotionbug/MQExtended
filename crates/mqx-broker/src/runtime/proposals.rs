@@ -121,6 +121,7 @@ impl Proposal {
                 let (body, result) = match operation {
                     Operation::Receive(publish)
                     | Operation::ReceiveAdmitted(publish)
+                    | Operation::IotReceive(publish, ..)
                     | Operation::ReceiveBirth {
                         publication: publish,
                         ..
@@ -138,6 +139,7 @@ impl Proposal {
                             && matches!(
                                 operation,
                                 Operation::Receive(_)
+                                    | Operation::IotReceive(_, false, _)
                                     | Operation::ReceiveBirth {
                                         admitted_local: false,
                                         ..
@@ -146,7 +148,9 @@ impl Proposal {
                         let reply = if local_message { body + 128 * 1024 } else { 0 };
                         (body, reply)
                     }
-                    Operation::Forward(message, _) | Operation::ForwardBirth { message, .. } => (
+                    Operation::Forward(message, _)
+                    | Operation::IotForward(message, ..)
+                    | Operation::ForwardBirth { message, .. } => (
                         publication_cost(
                             message.payload.len(),
                             message.topic.len(),

@@ -5,6 +5,7 @@ use mqx_cluster::ClusterConfig;
 use super::*;
 
 mod external_security;
+mod iot_logging;
 
 // Every voter fsyncs to the same test disk. With several clusters live in one
 // parallel test run, voters miss heartbeats and lease renewals: leadership

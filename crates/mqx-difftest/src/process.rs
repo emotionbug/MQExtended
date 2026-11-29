@@ -15,7 +15,7 @@ use mqx_codec::{Connect, ConnectReturnCode, Packet, ProtocolVersion, encode};
 use socket2::{Domain, Socket, Type};
 use tempfile::TempDir;
 
-use crate::{BrokerConfig, BrokerKind, Client, Connection, Error, Reading};
+use crate::{BrokerConfig, BrokerKind, Client, Connection, Error, Reading, json_config};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,6 +96,25 @@ impl BrokerKind {
             }
         }
     }
+
+    fn config_filename(self) -> &'static str {
+        match self {
+            Self::Mosquitto => "mosquitto.conf",
+            Self::MqExtended => "mqextended.json",
+        }
+    }
+
+    /// Write common parity directives in the selected broker's native format.
+    /// Returns the basename to pass to `-c`, relative to `directory`.
+    pub fn write_config(self, directory: &Path, text: &str) -> Result<&'static str, Error> {
+        let filename = self.config_filename();
+        let path = directory.join(filename);
+        match self {
+            Self::Mosquitto => fs::write(path, text)?,
+            Self::MqExtended => fs::write(path, json_config(text)?)?,
+        }
+        Ok(filename)
+    }
 }
 
 fn required_binary(variable: &'static str, path: PathBuf) -> Result<PathBuf, Error> {
@@ -169,16 +188,16 @@ struct BrokerProcess {
     addr: SocketAddr,
     readiness: Option<Readiness>,
     /// 1-based node index, its cluster mesh and the password/ACL directives, kept
-    /// so that `write_config` can regenerate `mosquitto.conf` for a reload.
+    /// so that `write_config` can regenerate the native configuration for a reload.
     index: usize,
     mesh: Vec<SocketAddr>,
     prefix: String,
 }
 
 impl BrokerProcess {
-    fn write_config(&self, conf: &str) -> io::Result<()> {
-        fs::write(
-            self.dir.path().join("mosquitto.conf"),
+    fn write_config(&self, kind: BrokerKind, conf: &str) -> Result<(), Error> {
+        kind.write_config(
+            self.dir.path(),
             node_config(
                 self.addr,
                 &format!("{}{conf}", self.prefix),
@@ -188,8 +207,10 @@ impl BrokerProcess {
                     Readiness::Mqtt(addr, _) => (*addr, ClusterReadiness::Mqtt),
                     Readiness::HttpStatus(addr) => (*addr, ClusterReadiness::HttpStatus),
                 }),
-            ),
-        )
+            )
+            .as_str(),
+        )?;
+        Ok(())
     }
 
     /// Sends `signal` (a `kill(1)` signal name) to the running child.
@@ -215,7 +236,7 @@ impl BrokerProcess {
         let log = File::create(self.dir.path().join("broker.log"))?;
         let mut command = Command::new(bin);
         command
-            .args(["-c", "mosquitto.conf"])
+            .args(["-c", kind.config_filename()])
             .current_dir(self.dir.path())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -470,7 +491,7 @@ impl Brokers {
                 mesh: mesh_addrs.clone(),
                 prefix,
             };
-            node.write_config(config.conf)?;
+            node.write_config(kind, config.conf)?;
             nodes.push((node, listener, readiness_listener));
         }
         let mut brokers = Self {
@@ -583,7 +604,7 @@ impl Brokers {
     pub(super) fn reload(&mut self, index: usize, conf: &str) -> Result<(), Error> {
         let offset = check_index(index, self.nodes.len())?;
         let node = &mut self.nodes[offset];
-        node.write_config(conf)?;
+        node.write_config(self.kind, conf)?;
         if node.child.is_some() {
             node.check_child(self.kind, index)?;
             node.signal("HUP")?;

@@ -76,6 +76,7 @@ impl Broker {
                         security: 0,
                         dynamic_security: None,
                         external: None,
+                        device_target: None,
                     },
                     clean_start: false,
                     bridge: true,
@@ -100,6 +101,8 @@ impl Broker {
                     })),
                     dynamic_security_revision: None,
                     verdicts: Vec::new(),
+                    username_verified: false,
+                    iot_authorization: None,
                 },
                 None,
             )
@@ -382,6 +385,9 @@ impl BridgeSession {
     pub async fn receive(&self, packet: Publish5) -> Result<R, BrokerError> {
         if packet.retain && !self.broker.0.config.startup().retain_available {
             return Err(BrokerError::ProtocolV5(R::RETAIN_NOT_SUPPORTED));
+        }
+        if self.broker.0.config.startup().iot.is_some() && crate::iot::reserved(&packet.topic) {
+            return Ok(R::NOT_AUTHORIZED);
         }
         let now = self.broker.now();
         let mut expires = None;

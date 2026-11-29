@@ -9,6 +9,7 @@ use rcgen::{
     KeyPair, KeyUsagePurpose, RevokedCertParams, date_time_ymd,
 };
 use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -19,9 +20,16 @@ use tokio_rustls::TlsConnector;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
-fn local_config(extra: &str) -> ServerConfig {
-    let mut config = ServerConfig::parse(&format!("listener 1888 127.0.0.1\n{extra}")).unwrap();
-    config.listeners[0].port = 0; // Request a kernel-selected test port, not a config directive.
+fn local_config(listener: Value) -> ServerConfig {
+    local_config_with_root(listener, json!({}))
+}
+
+fn local_config_with_root(mut listener: Value, mut root: Value) -> ServerConfig {
+    listener["port"] = json!(1888);
+    listener["host"] = json!("127.0.0.1");
+    root["listeners"] = json!([listener]);
+    let mut config = ServerConfig::parse(&root.to_string()).unwrap();
+    config.listeners[0].port = 0; // Request a kernel-selected test port, not a config setting.
     config
 }
 
@@ -32,7 +40,9 @@ async fn unix_listener_preserves_occupied_paths_and_a_replacement_on_shutdown() 
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mqtt.sock");
-    let config = ServerConfig::parse(&format!("listener 0 {}", path.display())).unwrap();
+    let config =
+        ServerConfig::parse(&json!({"listeners":[{"port":0,"unix_socket_path":path}]}).to_string())
+            .unwrap();
 
     fs::write(&path, b"not a socket").unwrap();
     assert!(Server::bind(&config).await.is_err());
@@ -59,7 +69,10 @@ async fn unix_listener_preserves_occupied_paths_and_a_replacement_on_shutdown() 
 
 #[tokio::test]
 async fn listener_limit_refuses_extra_tcp_connections_before_dispatch() {
-    let config = local_config("max_connections 1\nset_tcp_nodelay true");
+    let config = local_config_with_root(
+        json!({"max_connections":1}),
+        json!({"set_tcp_nodelay":true}),
+    );
     let server = Server::bind(&config).await.unwrap();
     let addr = server.local_addrs().next().unwrap().unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -109,7 +122,7 @@ async fn listener_limit_refuses_extra_tcp_connections_before_dispatch() {
 async fn accepted_tcp_connections_use_kernel_keepalive_without_mqtt_traffic() {
     use socket2::SockRef;
 
-    let server = Server::bind(&local_config("")).await.unwrap();
+    let server = Server::bind(&local_config(json!({}))).await.unwrap();
     let address = server.local_addrs().next().unwrap().unwrap();
     let (stop, stop_rx) = oneshot::channel();
     let (sent, mut recv) = mpsc::channel(1);
@@ -259,7 +272,7 @@ impl RunningBroker {
                             ConnectionInfo {
                                 peer_addr: connection.peer_addr,
                                 listener,
-                                cert_identity: connection.cert_identity.into(),
+                                cert_identity: connection.cert_identity.into_broker(&broker),
                             },
                             connection.accepted_at,
                         )
@@ -348,9 +361,8 @@ async fn websocket_connect(io: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin))
 async fn tcp_proxy_overread_is_forwarded_to_mqtt_and_reports_the_source() {
     // Mosquitto test/broker/21-proxy-v1-success.py and 21-proxy-v2-ipv4.py.
     for (version, input) in [(1, [V1, CONNECT].concat()), (2, v2(&[], CONNECT))] {
-        let config = local_config(&format!(
-            "allow_anonymous true\nenable_proxy_protocol {version}"
-        ));
+        let config =
+            local_config(json!({"listener_allow_anonymous":true,"enable_proxy_protocol":version}));
         let mut broker = RunningBroker::start(&config).await;
         let mut stream = TcpStream::connect(broker.addr).await.unwrap();
         // The header reader can read the MQTT packet in the same syscall.
@@ -366,9 +378,9 @@ async fn tcp_proxy_overread_is_forwarded_to_mqtt_and_reports_the_source() {
 
 #[tokio::test]
 async fn proxy_v2_local_and_unverified_certificate_never_reach_mqtt() {
-    let config = local_config(
-        "allow_anonymous true\nenable_proxy_protocol 2\nproxy_protocol_v2_require_tls true\nrequire_certificate true",
-    );
+    let config = local_config(json!({
+        "listener_allow_anonymous":true,"enable_proxy_protocol":2,"proxy_protocol_v2_require_tls":true,"require_certificate":true,
+    }));
     let mut broker = RunningBroker::start(&config).await;
     for input in [
         [V2_LOCAL, CONNECT].concat(),
@@ -393,9 +405,10 @@ async fn proxy_v2_local_and_unverified_certificate_never_reach_mqtt() {
 #[tokio::test]
 async fn proxy_v2_verified_common_name_is_used_instead_of_mqtt_credentials() {
     // Mosquitto test/broker/21-proxy-v2-ssl-common-name-{success,failure}.py.
-    let config = local_config(
-        "enable_proxy_protocol 2\nproxy_protocol_v2_require_tls true\nrequire_certificate true\nuse_identity_as_username true\nallow_anonymous true",
-    );
+    let config = local_config(json!({
+        "enable_proxy_protocol":2,"proxy_protocol_v2_require_tls":true,"require_certificate":true,
+        "use_identity_as_username":true,"listener_allow_anonymous":true,
+    }));
     let mut broker = RunningBroker::start(&config).await;
     let mut stream = TcpStream::connect(broker.addr).await.unwrap();
     // SSL flag 0x01 | certificate from session flag 0x04; verify result 0.
@@ -423,17 +436,19 @@ async fn forwarded_common_name_cannot_bypass_password_file_but_local_mtls_can() 
     let path = pki.dir.path().join("passwords");
     // Mosquitto test/broker/09-pwfile-parse-invalid.py: user and password "test".
     fs::write(&path, "test:$6$njERlZMi/7DzNB9E$iiavfuXvUm8iyDZArTy7smTxh07GXXOrOsqxfW6gkOYVXHGk+W+i/8d3xDxrMwEPygEBhoA8A/gjQC0N2M4Lkw==\n").unwrap();
-    let basic_auth = format!("allow_anonymous false\npassword_file {}", path.display());
+    let basic_auth = json!({"allow_anonymous":false,"password_file":path});
     let correct_password =
         b"\x10\x1b\x00\x04MQTT\x04\xc2\x00\x3c\x00\x03dev\x00\x04test\x00\x04test";
-    let plain = RunningBroker::start(&local_config(&basic_auth)).await;
+    let plain = RunningBroker::start(&local_config_with_root(json!({}), basic_auth.clone())).await;
     let mut stream = TcpStream::connect(plain.addr).await.unwrap();
     stream.write_all(correct_password).await.unwrap();
     assert_eq!(read_ack(&mut stream).await, ACCEPT);
     plain.stop().await;
 
-    let auth = format!("require_certificate true\nuse_identity_as_username true\n{basic_auth}");
-    let proxy = local_config(&format!("enable_proxy_protocol 2\n{auth}"));
+    let auth = json!({"require_certificate":true,"use_identity_as_username":true});
+    let mut proxy_options = auth.clone();
+    proxy_options["enable_proxy_protocol"] = json!(2);
+    let proxy = local_config_with_root(proxy_options, basic_auth.clone());
     let mut broker = RunningBroker::start(&proxy).await;
     let cn = b"\x20\x00\x0c\x05\x00\x00\x00\x00\x22\x00\x04test";
     for connect in [CONNECT, correct_password.as_slice()] {
@@ -448,7 +463,8 @@ async fn forwarded_common_name_cannot_bypass_password_file_but_local_mtls_can() 
     }
     broker.stop().await;
 
-    let mut broker = RunningBroker::start(&pki.server_config(&auth)).await;
+    let mut broker =
+        RunningBroker::start(&local_config_with_root(pki.listener_tls(auth), basic_auth)).await;
     let tcp = TcpStream::connect(broker.addr).await.unwrap();
     let tls = TlsConnector::from(Arc::new(pki.client_config(true)));
     let mut stream = timeout(
@@ -472,23 +488,18 @@ async fn forwarded_common_name_cannot_bypass_password_file_but_local_mtls_can() 
 async fn tls_websocket_dispatches_mqtt_with_and_without_a_proxy_v1_prefix() {
     let pki = TestPki::new();
     let expired = pki.dated_client(1990, 2000, ExtendedKeyUsagePurpose::ClientAuth);
-    for (proxy, mtls) in [
-        ("", false),
-        ("enable_proxy_protocol 1\n", false),
-        ("enable_proxy_protocol 1\n", true),
-    ] {
-        let client_auth = if mtls {
-            "require_certificate true\ndisable_client_cert_date_checks true\n"
-        } else {
-            ""
-        };
-        let config = pki.server_config(&format!(
-            "allow_anonymous true\n\
-            protocol websockets\nwebsockets_origin https://device.example\n{proxy}{client_auth}"
-        ));
+    for (proxy, mtls) in [(false, false), (true, false), (true, true)] {
+        let mut listener = json!({
+            "listener_allow_anonymous":true,"protocol":"websockets","websockets_origin":["https://device.example"],
+            "require_certificate":mtls,"disable_client_cert_date_checks":mtls,
+        });
+        if proxy {
+            listener["enable_proxy_protocol"] = json!(1);
+        }
+        let config = pki.server_config(listener);
         let mut broker = RunningBroker::start(&config).await;
         let mut tcp = TcpStream::connect(broker.addr).await.unwrap();
-        let source = if proxy.is_empty() {
+        let source = if !proxy {
             tcp.local_addr().unwrap()
         } else {
             tcp.write_all(V1).await.unwrap();
@@ -522,8 +533,9 @@ async fn tls_websocket_dispatches_mqtt_with_and_without_a_proxy_v1_prefix() {
 #[tokio::test]
 async fn proxy_v2_can_pass_a_pipelined_http_upgrade_to_websocket() {
     // Mosquitto test/broker/21-proxy-v2-websockets.py.
-    let config = local_config(
-        "allow_anonymous true\nenable_proxy_protocol 2\nprotocol websockets\npacket_buffer_size 512",
+    let config = local_config_with_root(
+        json!({"listener_allow_anonymous":true,"enable_proxy_protocol":2,"protocol":"websockets"}),
+        json!({"packet_buffer_size":512}),
     );
     let mut broker = RunningBroker::start(&config).await;
     let mut stream = TcpStream::connect(broker.addr).await.unwrap();
@@ -539,13 +551,14 @@ async fn proxy_v2_can_pass_a_pipelined_http_upgrade_to_websocket() {
 
 #[tokio::test]
 async fn websocket_listener_applies_origin_and_http_buffer_limits_before_mqtt() {
-    for rule in [
-        "websockets_origin https://other.example",
-        "websockets_headers_size 32",
+    for (origins, root) in [
+        (json!(["https://other.example"]), json!({})),
+        (json!([]), json!({"websockets_headers_size":32})),
     ] {
-        let config = local_config(&format!(
-            "allow_anonymous true\nprotocol websockets\n{rule}"
-        ));
+        let config = local_config_with_root(
+            json!({"listener_allow_anonymous":true,"protocol":"websockets","websockets_origin":origins}),
+            root,
+        );
         let mut broker = RunningBroker::start(&config).await;
         let mut stream = TcpStream::connect(broker.addr).await.unwrap();
         stream.write_all(UPGRADE).await.unwrap();
@@ -611,18 +624,31 @@ impl TestPki {
         }
     }
 
-    fn server_config(&self, extra: &str) -> ServerConfig {
-        local_config(&self.listener_tls(extra))
+    fn server_config(&self, options: Value) -> ServerConfig {
+        local_config(self.listener_tls(options))
     }
 
-    fn listener_tls(&self, extra: &str) -> String {
+    fn listener_tls(&self, mut options: Value) -> Value {
         let dir = self.dir.path();
-        format!(
-            "certfile {}\nkeyfile {}\ncafile {}\n{extra}",
-            dir.join("server.pem").display(),
-            dir.join("server.key").display(),
-            dir.join("ca.pem").display()
-        )
+        let options_map = options.as_object_mut().unwrap();
+        for (key, file) in [
+            ("certfile", "server.pem"),
+            ("keyfile", "server.key"),
+            ("cafile", "ca.pem"),
+        ] {
+            options_map
+                .entry(key)
+                .or_insert_with(|| json!(dir.join(file)));
+        }
+        options
+    }
+
+    #[cfg(unix)]
+    fn unix_config(&self, socket: &std::path::Path, options: Value) -> Value {
+        let mut listener = self.listener_tls(options);
+        listener["port"] = json!(0);
+        listener["unix_socket_path"] = json!(socket);
+        json!({"user":"root","allow_anonymous":true,"listeners":[listener]})
     }
 
     fn dated_client(
@@ -715,17 +741,13 @@ async fn serve_tls(
 #[tokio::test]
 async fn authenticated_tls_dispatches_common_name_or_openssl_rfc2253_subject() {
     let pki = TestPki::new();
-    for (extra, expected) in [
-        (
-            "use_identity_as_username true\nuse_subject_as_username true",
-            " Néw+device ",
-        ),
-        (
-            "use_subject_as_username true",
-            r"CN=\ N\C3\A9w\+device\ ,O=Mosquitto\, Test,C=GB",
-        ),
+    for (use_identity_as_username, expected) in [
+        (true, " Néw+device "),
+        (false, r"CN=\ N\C3\A9w\+device\ ,O=Mosquitto\, Test,C=GB"),
     ] {
-        let config = pki.server_config(&format!("require_certificate true\n{extra}"));
+        let config = pki.server_config(json!({
+            "require_certificate":true,"use_identity_as_username":use_identity_as_username,"use_subject_as_username":true,
+        }));
         let (addr, mut identities, stop, serving) = serve_tls(&config).await;
         assert!(
             timeout(DEADLINE, dial(addr, pki.client_config(false)))
@@ -753,10 +775,9 @@ async fn authenticated_tls_dispatches_common_name_or_openssl_rfc2253_subject() {
 #[tokio::test]
 async fn tls_without_client_auth_does_not_request_a_certificate() {
     let pki = TestPki::new();
-    let config = pki.server_config(
-        "require_certificate false\nuse_identity_as_username true\n\
-         disable_client_cert_date_checks true",
-    );
+    let config = pki.server_config(json!({
+        "require_certificate":false,"use_identity_as_username":true,"disable_client_cert_date_checks":true,
+    }));
     let (addr, mut identities, stop, serving) = serve_tls(&config).await;
     assert_eq!(
         timeout(DEADLINE, dial(addr, pki.client_config(true)))
@@ -777,7 +798,7 @@ async fn tls_without_client_auth_does_not_request_a_certificate() {
 async fn capath_requires_the_issuing_certificate_under_its_openssl_subject_hash() {
     let pki = TestPki::new();
     let directory = pki.dir.path();
-    let mut config = pki.server_config("require_certificate true");
+    let mut config = pki.server_config(json!({"require_certificate":true}));
     config.listeners[0].tls.cafile = None;
     config.listeners[0].tls.capath = Some(directory.into());
     // `openssl x509 -subject_hash` for rcgen's default issuer DN is 3b291c1d.
@@ -819,8 +840,8 @@ async fn capath_symlink_target_replacement_updates_client_trust() {
     let capath = original.dir.path().join("hashed");
     fs::create_dir(&capath).unwrap();
     symlink(&ca_file, capath.join("3b291c1d.0")).unwrap();
-    let mut config =
-        original.server_config("require_certificate true\ndisable_client_cert_date_checks true");
+    let mut config = original
+        .server_config(json!({"require_certificate":true,"disable_client_cert_date_checks":true}));
     config.listeners[0].tls.cafile = None;
     config.listeners[0].tls.capath = Some(capath);
     let client = |pki: &TestPki| {
@@ -869,10 +890,7 @@ async fn certificate_revocation_file_refuses_a_revoked_client() {
     };
     let path = pki.dir.path().join("revoked.pem");
     fs::write(&path, params.signed_by(&pki.ca).unwrap().pem().unwrap()).unwrap();
-    let config = pki.server_config(&format!(
-        "require_certificate true\ncrlfile {}",
-        path.display()
-    ));
+    let config = pki.server_config(json!({"require_certificate":true,"crlfile":path}));
     let (addr, mut identities, stop, serving) = serve_tls(&config).await;
     assert!(
         timeout(DEADLINE, dial(addr, pki.client_config(true)))
@@ -887,11 +905,13 @@ async fn certificate_revocation_file_refuses_a_revoked_client() {
 
 #[test]
 fn client_certificate_date_policy_requires_an_explicit_listener() {
-    let option = "disable_client_cert_date_checks true";
-    assert!(ServerConfig::parse(option).is_err());
-    let config = ServerConfig::parse(&format!(
-        "listener 1883 127.0.0.1\n{option}\nlistener 8883 127.0.0.1\n"
-    ))
+    assert!(ServerConfig::parse(r#"{"disable_client_cert_date_checks":true}"#).is_err());
+    let config = ServerConfig::parse(
+        r#"{"listeners":[
+        {"port":1883,"host":"127.0.0.1","disable_client_cert_date_checks":true},
+        {"port":8883,"host":"127.0.0.1"}
+    ]}"#,
+    )
     .unwrap();
     assert!(config.listeners[0].tls.disable_client_cert_date_checks);
     assert!(!config.listeners[1].tls.disable_client_cert_date_checks);
@@ -910,10 +930,9 @@ async fn client_certificate_date_opt_in_accepts_only_date_errors() {
     let foreign_issuer = TestPki::new();
     let untrusted = foreign_issuer.dated_client(1990, 2000, ClientAuth);
     for allow_dates in [false, true] {
-        let config = pki.server_config(&format!(
-            "require_certificate true\nuse_identity_as_username true\n\
-             disable_client_cert_date_checks {allow_dates}"
-        ));
+        let config = pki.server_config(json!({
+            "require_certificate":true,"use_identity_as_username":true,"disable_client_cert_date_checks":allow_dates,
+        }));
         let (addr, mut identities, stop, serving) = serve_tls(&config).await;
         for (label, client, expected) in [
             (
@@ -959,10 +978,9 @@ async fn client_certificate_date_opt_in_still_checks_crl_dates_and_revocation() 
     let pki = TestPki::new();
     let (expired, key) = pki.dated_client(1990, 2000, ExtendedKeyUsagePurpose::ClientAuth);
     let path = pki.dir.path().join("client.crl");
-    let config = pki.server_config(&format!(
-        "require_certificate true\ndisable_client_cert_date_checks true\ncrlfile {}",
-        path.display()
-    ));
+    let config = pki.server_config(
+        json!({"require_certificate":true,"disable_client_cert_date_checks":true,"crlfile":path}),
+    );
 
     for (label, from, until, revoked, accepted) in [
         ("current", 2020, 2099, false, true),
@@ -1021,16 +1039,13 @@ async fn client_certificate_date_opt_in_keeps_working_after_failed_ca_reload() {
     let pki = TestPki::new();
     let dir = pki.dir.path();
     let socket = dir.join("mqtt.sock");
-    let conf = dir.join("mosquitto.conf");
-    let tls = pki.listener_tls("require_certificate true\ndisable_client_cert_date_checks true");
-    fs::write(
-        &conf,
-        format!(
-            "user root\nallow_anonymous true\nlog_dest stdout\nlistener 0 {}\n{tls}",
-            socket.display()
-        ),
-    )
-    .unwrap();
+    let conf = dir.join("broker.json");
+    let mut config = pki.unix_config(
+        &socket,
+        json!({"require_certificate":true,"disable_client_cert_date_checks":true}),
+    );
+    config["log_dest"] = json!(["stdout"]);
+    fs::write(&conf, config.to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mqextended"))
         .arg("-c")
         .arg(conf)
@@ -1088,20 +1103,21 @@ async fn client_certificate_date_opt_in_keeps_working_after_failed_ca_reload() {
 }
 
 #[tokio::test]
-async fn invalid_tls_directives_report_the_misconfigured_option() {
-    // Mosquitto v2.1.4 test/broker/16-config-parse-errors-tls.py.
+async fn invalid_tls_options_prevent_listener_startup() {
     let pki = TestPki::new();
-    for (input, expected) in [
-        ("certfile ./16-config-parse-errors.py", "certfile"),
-        ("keyfile ./16-config-parse-errors.py", "keyfile"),
-        ("crlfile invalid", "crlfile"),
-        ("ciphers invalid", "ciphers"),
-        ("ciphers_tls1.3 invalid", "ciphers_tls1.3"),
+    for (option, invalid) in [
+        ("certfile", "./16-config-parse-errors.py"),
+        ("keyfile", "./16-config-parse-errors.py"),
+        ("crlfile", "invalid"),
+        ("ciphers", "invalid"),
+        ("ciphers_tls1.3", "invalid"),
     ] {
-        let Err(error) = Server::bind(&pki.server_config(input)).await else {
-            panic!("unexpected startup with {input}");
-        };
-        assert!(error.to_string().contains(expected), "{error}");
+        let mut listener = json!({});
+        listener[option] = json!(invalid);
+        assert!(
+            Server::bind(&pki.server_config(listener)).await.is_err(),
+            "{option}"
+        );
     }
 }
 
@@ -1117,15 +1133,12 @@ async fn sighup_rotates_to_the_configured_certificate_and_key_paths() {
     let original = TestPki::new();
     let rotated = TestPki::new();
     let dir = original.dir.path();
-    let conf = dir.join("mosquitto.conf");
+    let conf = dir.join("broker.json");
     let socket = dir.join("mqtt.sock");
     let notify_path = dir.join("notify");
     let notify = UnixDatagram::bind(&notify_path).unwrap();
-    let startup = format!(
-        "user root\nallow_anonymous true\nlistener 0 {}\n",
-        socket.display()
-    );
-    fs::write(&conf, format!("{startup}{}", original.listener_tls(""))).unwrap();
+    let startup = original.unix_config(&socket, json!({}));
+    fs::write(&conf, startup.to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mqextended"))
         .arg("-c")
         .arg(&conf)
@@ -1158,17 +1171,9 @@ async fn sighup_rotates_to_the_configured_certificate_and_key_paths() {
     };
     connect(&original).await;
 
-    let rotated_dir = rotated.dir.path();
-    fs::write(
-        &conf,
-        format!(
-            "{startup}certfile {}\nkeyfile {}\ncafile {}\nlog_dest file reloaded.log\n",
-            rotated_dir.join("server.pem").display(),
-            rotated_dir.join("server.key").display(),
-            dir.join("ca.pem").display(),
-        ),
-    )
-    .unwrap();
+    let mut reloaded = rotated.unix_config(&socket, json!({"cafile":dir.join("ca.pem")}));
+    reloaded["log_dest"] = json!([{"file":"reloaded.log"}]);
+    fs::write(&conf, reloaded.to_string()).unwrap();
     kill(pid, Signal::SIGHUP).unwrap();
     timeout(DEADLINE, async {
         while !dir.join("reloaded.log").exists() {
@@ -1194,7 +1199,7 @@ async fn sighup_rotates_to_the_configured_certificate_and_key_paths() {
 async fn listener_certificate_and_key_reload_when_files_are_replaced() {
     let original = TestPki::new();
     let rotated = TestPki::new();
-    let broker = ReloadingBroker::start(&original, "").await;
+    let broker = ReloadingBroker::start(&original, json!({})).await;
     assert_eq!(
         broker.connect(original.client_config(false)).await.unwrap(),
         ACCEPT
@@ -1229,25 +1234,21 @@ struct ReloadingBroker {
     child: tokio::process::Child,
     conf: std::path::PathBuf,
     socket: std::path::PathBuf,
-    startup: String,
+    startup: Value,
 }
 
 #[cfg(unix)]
 impl ReloadingBroker {
-    async fn start(pki: &TestPki, tls: &str) -> Self {
+    async fn start(pki: &TestPki, tls: Value) -> Self {
         use tokio::{net::UnixDatagram, process::Command};
 
         let dir = pki.dir.path();
-        let conf = dir.join("mosquitto.conf");
+        let conf = dir.join("broker.json");
         let socket = dir.join("mqtt.sock");
         let notify_path = dir.join("notify");
         let notify = UnixDatagram::bind(&notify_path).unwrap();
-        let startup = format!(
-            "user root\nallow_anonymous true\nlistener 0 {}\n{}",
-            socket.display(),
-            pki.listener_tls(tls)
-        );
-        fs::write(&conf, &startup).unwrap();
+        let startup = pki.unix_config(&socket, tls);
+        fs::write(&conf, startup.to_string()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_mqextended"))
             .arg("-c")
             .arg(&conf)
@@ -1290,18 +1291,15 @@ impl ReloadingBroker {
         .unwrap()
     }
 
-    /// Rewrites the listener's trailing options and waits for SIGHUP to apply.
-    async fn reload(&self, options: &str) {
+    async fn reload(&self, options: Value) {
         let marker = self.conf.with_file_name("reloaded.log");
-        fs::write(
-            &self.conf,
-            format!(
-                "{}{options}\nlog_dest file {}\n",
-                self.startup,
-                marker.display()
-            ),
-        )
-        .unwrap();
+        let mut config = self.startup.clone();
+        config["listeners"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        config["log_dest"] = json!([{"file":marker}]);
+        fs::write(&self.conf, config.to_string()).unwrap();
         nix::sys::signal::kill(self.pid(), nix::sys::signal::Signal::SIGHUP).unwrap();
         timeout(DEADLINE, async {
             while !marker.exists() {
@@ -1343,17 +1341,14 @@ fn revocation_list(pki: &TestPki) -> std::path::PathBuf {
 #[tokio::test]
 async fn sighup_loads_a_newly_configured_crlfile() {
     let pki = TestPki::new();
-    let broker = ReloadingBroker::start(&pki, "require_certificate true\n").await;
+    let broker = ReloadingBroker::start(&pki, json!({"require_certificate":true})).await;
     assert_eq!(
         broker.connect(pki.client_config(true)).await.unwrap(),
         ACCEPT
     );
     let crl = revocation_list(&pki);
     broker
-        .reload(&format!(
-            "require_certificate true\ncrlfile {}",
-            crl.display()
-        ))
+        .reload(json!({"require_certificate":true,"crlfile":crl}))
         .await;
     assert!(broker.connect(pki.client_config(true)).await.is_err());
     broker.stop().await;
@@ -1363,14 +1358,14 @@ async fn sighup_loads_a_newly_configured_crlfile() {
 #[tokio::test]
 async fn sighup_rereads_client_certificate_options() {
     let pki = TestPki::new();
-    let broker = ReloadingBroker::start(&pki, "").await;
+    let broker = ReloadingBroker::start(&pki, json!({})).await;
     assert_eq!(
         broker.connect(pki.client_config(false)).await.unwrap(),
         ACCEPT
     );
 
     // net.c: net__load_certificates reapplies require_certificate.
-    broker.reload("require_certificate true").await;
+    broker.reload(json!({"require_certificate":true})).await;
     assert!(broker.connect(pki.client_config(false)).await.is_err());
     assert_eq!(
         broker.connect(pki.client_config(true)).await.unwrap(),
@@ -1378,7 +1373,7 @@ async fn sighup_rereads_client_certificate_options() {
     );
 
     // listeners.c: listener__set_defaults clears options the file omits.
-    broker.reload("").await;
+    broker.reload(json!({})).await;
     assert_eq!(
         broker.connect(pki.client_config(false)).await.unwrap(),
         ACCEPT

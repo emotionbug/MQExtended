@@ -161,7 +161,7 @@ impl Broker {
                 .map(|(_, policy)| policy),
         );
         let plugin = security.3.as_ref().map(|(_, plugin)| plugin.as_ref());
-        let (verdict, credentials) = file
+        let (verdict, credentials, _) = file
             .clone()
             .authenticate(
                 &client_id,
@@ -448,6 +448,7 @@ mod tests {
                         security: 0,
                         dynamic_security: None,
                         external: None,
+                        device_target: None,
                     },
                     clean_start: true,
                     bridge: false,
@@ -458,6 +459,8 @@ mod tests {
                     internal_bridge: None,
                     dynamic_security_revision: None,
                     verdicts: Vec::new(),
+                    username_verified: false,
+                    iot_authorization: None,
                 },
                 None,
             )

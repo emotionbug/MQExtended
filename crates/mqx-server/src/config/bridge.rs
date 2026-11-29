@@ -1,165 +1,83 @@
 use mqx_bridge::{BridgeConfig, Direction, Protocol, Psk, Restart, Start, Topic};
 use mqx_codec::QoS;
 
-use super::{ParseResult, Value, atoi, c_space, empty, invalid};
+use super::{ParseResult, Value, exclusive, invalid, member, required};
 
-pub(super) fn is_directive(name: &str) -> bool {
-    matches!(
-        name,
-        "address"
-            | "addresses"
-            | "clientid"
-            | "remote_clientid"
-            | "local_clientid"
-            | "cleansession"
-            | "local_cleansession"
-            | "idle_timeout"
-            | "keepalive_interval"
-            | "local_password"
-            | "local_username"
-            | "notifications"
-            | "notifications_local_only"
-            | "notification_topic"
-            | "password"
-            | "remote_password"
-            | "restart_timeout"
-            | "round_robin"
-            | "start_type"
-            | "threshold"
-            | "topic"
-            | "try_private"
-            | "username"
-            | "remote_username"
-            | "bridge_attempt_unsubscribe"
-            | "bridge_cafile"
-            | "bridge_alpn"
-            | "bridge_ciphers"
-            | "bridge_ciphers_tls1.3"
-            | "bridge_bind_address"
-            | "bridge_capath"
-            | "bridge_certfile"
-            | "bridge_identity"
-            | "bridge_insecure"
-            | "bridge_require_ocsp"
-            | "bridge_max_packet_size"
-            | "bridge_max_topic_alias"
-            | "bridge_outgoing_retain"
-            | "bridge_keyfile"
-            | "bridge_protocol_version"
-            | "bridge_psk"
-            | "bridge_receive_maximum"
-            | "bridge_reload_type"
-            | "bridge_session_expiry_interval"
-            | "bridge_tcp_keepalive"
-            | "bridge_tcp_user_timeout"
-            | "bridge_tls_use_os_certs"
-            | "bridge_tls_version"
-    )
+pub(super) fn parse(value: Value<'_>, notices: &mut Vec<String>) -> ParseResult<BridgeConfig> {
+    let object = value.object()?;
+    exclusive(object, "address", "addresses")?;
+    exclusive(object, "clientid", "remote_clientid")?;
+    exclusive(object, "username", "remote_username")?;
+    exclusive(object, "password", "remote_password")?;
+    let mut bridge = BridgeConfig::new(required(object, "name")?.string()?);
+    for (name, json) in object {
+        let value = Value::new(name, json);
+        match value.name {
+            "name" => (),
+            "topics" => {
+                for (index, json) in value.array()?.iter().enumerate() {
+                    topic(&mut bridge, Value::new("topic", json), notices)
+                        .map_err(|error| format!("topics[{index}]: {}", error.0))?;
+                }
+            }
+            _ => directive(&mut bridge, value, notices)?,
+        }
+    }
+    Ok(bridge)
 }
 
 // Mosquitto src/conf.c: config__read/config__check_bridges.
-pub(super) fn finish(bridges: &mut [BridgeConfig]) -> ParseResult<()> {
-    let mut ids = std::collections::BTreeSet::new();
-    for bridge in bridges {
-        if bridge.addresses.is_empty() {
-            return Err("Invalid bridge configuration: no remote addresses defined.".into());
-        }
-        if bridge.topics.is_empty() {
-            return Err("Invalid bridge configuration: no topics defined.".into());
-        }
-        bridge.tls.validate()?;
-        if bridge.remote_clientid.is_empty() {
-            bridge.default_remote_clientid = true;
-            bridge.remote_clientid = format!(
-                "{}.{}",
-                gethostname::gethostname().to_string_lossy(),
-                bridge.name
-            );
-        }
-        if bridge.local_clientid.is_empty() {
-            bridge.default_local_clientid = true;
-            bridge.local_clientid = format!("local.{}", bridge.remote_clientid);
-        }
-        if !ids.insert(&bridge.local_clientid) {
-            return Err(format!("Bridge local_clientid '{}' is not unique. Try changing or setting the local_clientid value for one of the bridges.", bridge.local_clientid).into());
-        }
+pub(super) fn finish(bridge: &mut BridgeConfig) -> ParseResult<()> {
+    if bridge.addresses.is_empty() {
+        return Err("Invalid bridge configuration: no remote addresses defined.".into());
+    }
+    if bridge.topics.is_empty() {
+        return Err("Invalid bridge configuration: no topics defined.".into());
+    }
+    bridge.tls.validate()?;
+    if bridge.remote_clientid.is_empty() {
+        bridge.default_remote_clientid = true;
+        bridge.remote_clientid = format!(
+            "{}.{}",
+            gethostname::gethostname().to_string_lossy(),
+            bridge.name
+        );
+    }
+    if bridge.local_clientid.is_empty() {
+        bridge.default_local_clientid = true;
+        bridge.local_clientid = format!("local.{}", bridge.remote_clientid);
     }
     Ok(())
 }
 
-// Mosquitto src/conf.c: config__read_file_core, including the separate atoi paths.
-pub(super) fn directive(
+// Mosquitto src/conf.c: config__read_file_core, with typed JSON values.
+fn directive(
     bridge: &mut BridgeConfig,
     value: Value<'_>,
     notices: &mut Vec<String>,
 ) -> ParseResult<()> {
     let name = value.name;
-    let string = |label, defined| {
-        Value {
-            name: label,
-            ..value
-        }
-        .unique_string(defined)
-    };
+    let string = || value.string();
     let tls = &mut bridge.tls;
     match name {
         "address" | "addresses" => {
-            if !bridge.addresses.is_empty() {
-                return Err("Invalid bridge configuration, 'address' only allowed once.".into());
-            }
-            for address in value.words().take_while(|word| !word.starts_with('#')) {
-                let (host, port) = address
-                    .rsplit_once(':')
-                    .map_or((address, 1883), |(host, port)| (host, atoi(port)));
-                let port = u16::try_from(port)
-                    .ok()
-                    .filter(|&port| port != 0)
-                    .ok_or_else(|| format!("Invalid bridge port value ({port})."))?;
-                bridge.addresses.push((host.into(), port));
-            }
-            if bridge.addresses.is_empty() {
-                return Err(empty("address"));
+            for json in value.array()? {
+                bridge
+                    .addresses
+                    .push(endpoint(Value::new(name, json).text()?)?);
             }
         }
-        "clientid" | "remote_clientid" => {
-            bridge.remote_clientid =
-                string("bridge remote clientid", !bridge.remote_clientid.is_empty())?
-        }
-        "local_clientid" => {
-            bridge.local_clientid =
-                string("bridge local clientd", !bridge.local_clientid.is_empty())?
-        }
-        "local_username" => {
-            bridge.local_username = Some(string(
-                "bridge local_username",
-                bridge.local_username.is_some(),
-            )?)
-        }
-        "local_password" => {
-            bridge.local_password = Some(string(
-                "bridge local_password",
-                bridge.local_password.is_some(),
-            )?)
-        }
-        "username" | "remote_username" => {
-            bridge.remote_username = Some(string(
-                "bridge remote_username",
-                bridge.remote_username.is_some(),
-            )?)
-        }
-        "password" | "remote_password" => {
-            bridge.remote_password = Some(string(
-                "bridge remote_password",
-                bridge.remote_password.is_some(),
-            )?)
-        }
+        "clientid" | "remote_clientid" => bridge.remote_clientid = string()?,
+        "local_clientid" => bridge.local_clientid = string()?,
+        "local_username" => bridge.local_username = Some(string()?),
+        "local_password" => bridge.local_password = Some(string()?),
+        "username" | "remote_username" => bridge.remote_username = Some(string()?),
+        "password" | "remote_password" => bridge.remote_password = Some(string()?),
         "cleansession" => bridge.clean_session = value.boolean()?,
         "local_cleansession" => bridge.local_clean_session = Some(value.boolean()?),
         "notifications" => bridge.notifications = value.boolean()?,
         "notifications_local_only" => bridge.notifications_local_only = value.boolean()?,
-        "notification_topic" => {
-            bridge.notification_topic = Some(string(name, bridge.notification_topic.is_some())?)
-        }
+        "notification_topic" => bridge.notification_topic = Some(string()?),
         "round_robin" => bridge.round_robin = value.boolean()?,
         "try_private" => bridge.try_private = value.boolean()?,
         "bridge_attempt_unsubscribe" => bridge.attempt_unsubscribe = value.boolean()?,
@@ -187,7 +105,7 @@ pub(super) fn directive(
             bridge.threshold = threshold.max(1) as usize;
         }
         "start_type" => {
-            bridge.start = match value.word()? {
+            bridge.start = match value.text()? {
                 "automatic" => Start::Automatic,
                 "lazy" => Start::Lazy,
                 "once" => Start::Once,
@@ -201,16 +119,15 @@ pub(super) fn directive(
         }
         "restart_timeout" => bridge.restart = restart(value, notices)?,
         "bridge_protocol_version" => {
-            bridge.protocol = match value.value {
+            bridge.protocol = match value.text()? {
                 "mqttv31" => Protocol::V31,
                 "mqttv311" => Protocol::V311,
                 "mqttv50" => Protocol::V5,
-                "" => return Err(empty(name)),
                 bad => return Err(invalid(name, bad)),
             }
         }
         "bridge_reload_type" => {
-            bridge.reload_immediate = match value.word()? {
+            bridge.reload_immediate = match value.text()? {
                 "immediate" => true,
                 "lazy" => false,
                 bad => {
@@ -239,22 +156,20 @@ pub(super) fn directive(
         }
         "bridge_max_packet_size" => bridge.max_packet_size = value.nonnegative()?,
         "bridge_tcp_keepalive" => {
-            let mut words = value.words();
-            let mut field = |name, label| -> ParseResult<u32> {
-                let n = Value {
-                    name,
-                    value: words.next().unwrap_or(""),
-                }
-                .integer()?;
-                if n <= 0 {
+            let [idle, interval, counter] = value.array()? else {
+                return Err("'bridge_tcp_keepalive' requires [idle, interval, counter].".into());
+            };
+            let field = |json, label| -> ParseResult<u32> {
+                let number = Value::new(name, json).integer()?;
+                if number <= 0 {
                     return Err(format!("invalid TCP keepalive {label} value.").into());
                 }
-                Ok(n as u32)
+                Ok(number as u32)
             };
             bridge.tcp_keepalive = Some((
-                field("bridge_tcp_keepalive_idle", "idle")?,
-                field("bridge_tcp_keepalive_interval", "interval")?,
-                field("bridge_tcp_keepalive_counter", "counter")?,
+                field(idle, "idle")?,
+                field(interval, "interval")?,
+                field(counter, "counter")?,
             ));
         }
         "bridge_tcp_user_timeout" => {
@@ -263,7 +178,7 @@ pub(super) fn directive(
             )
         }
         "bridge_bind_address" => {
-            bridge.bind_address = Some(string(name, bridge.bind_address.is_some())?)
+            bridge.bind_address = Some(string()?);
         }
         "bridge_cafile" | "bridge_capath" | "bridge_certfile" | "bridge_keyfile" => {
             let field = match name {
@@ -272,25 +187,14 @@ pub(super) fn directive(
                 "bridge_certfile" => &mut tls.certfile,
                 _ => &mut tls.keyfile,
             };
-            *field = Some(string(name, field.is_some())?.into());
+            *field = Some(value.path()?);
         }
-        "bridge_psk" => {
-            if tls.psk.is_some() && !value.value.is_empty() {
-                return Err("Duplicate 'bridge_psk' value in configuration.".into());
-            }
-            let key = value.value.trim_matches(c_space);
-            if key.is_empty() {
-                return Err(empty(name));
-            }
-            tls.psk = Some(Psk::from_hex(key)?);
-        }
-        "bridge_identity" => tls.identity = Some(string(name, tls.identity.is_some())?.into()),
-        "bridge_alpn" => tls.alpn = Some(string(name, tls.alpn.is_some())?),
-        "bridge_ciphers" => tls.ciphers = Some(string(name, tls.ciphers.is_some())?),
-        "bridge_ciphers_tls1.3" => {
-            tls.ciphers_tls13 = Some(string(name, tls.ciphers_tls13.is_some())?)
-        }
-        "bridge_tls_version" => tls.version = Some(string(name, tls.version.is_some())?),
+        "bridge_psk" => tls.psk = Some(Psk::from_hex(value.text()?)?),
+        "bridge_identity" => tls.identity = Some(string()?.into()),
+        "bridge_alpn" => tls.alpn = Some(string()?),
+        "bridge_ciphers" => tls.ciphers = Some(string()?),
+        "bridge_ciphers_tls1.3" => tls.ciphers_tls13 = Some(string()?),
+        "bridge_tls_version" => tls.version = Some(string()?),
         "bridge_tls_use_os_certs" => tls.use_os_certs = value.boolean()?,
         "bridge_require_ocsp" => tls.require_ocsp = value.boolean()?,
         "bridge_insecure" => {
@@ -302,30 +206,81 @@ pub(super) fn directive(
                 ));
             }
         }
-        "topic" => topic(bridge, value, notices)?,
-        _ => unreachable!("checked bridge directive"),
+        _ => return Err(format!("Unknown configuration variable '{name}'.").into()),
     }
     Ok(())
 }
 
+fn endpoint(address: &str) -> ParseResult<(String, u16)> {
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, suffix) = rest
+            .split_once(']')
+            .ok_or_else(|| invalid("address", address))?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid("address", address));
+        }
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(
+                suffix
+                    .strip_prefix(':')
+                    .ok_or_else(|| invalid("address", address))?,
+            )
+        };
+        (host, port)
+    } else if address.parse::<std::net::Ipv6Addr>().is_ok() {
+        (address, None)
+    } else {
+        address
+            .rsplit_once(':')
+            .map_or((address, None), |(host, port)| (host, Some(port)))
+    };
+    if host.is_empty() || host.contains(['[', ']']) || host.chars().any(char::is_whitespace) {
+        return Err(invalid("address", address));
+    }
+    if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(invalid("address", address));
+    }
+    let port = if let Some(port) = port {
+        port.parse::<u16>()
+            .ok()
+            .filter(|&n| n != 0 && port.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| format!("Invalid bridge port value ({port})."))?
+    } else {
+        1883
+    };
+    Ok((host.into(), port))
+}
+
 fn restart(value: Value<'_>, notices: &mut Vec<String>) -> ParseResult<Restart> {
-    let mut words = value.words();
-    let mut base = atoi(words.next().ok_or_else(|| empty(value.name))?);
+    let (base, cap, stable) = if value.json.is_array() {
+        let args = value.array()?;
+        if !(1..=3).contains(&args.len()) {
+            return Err("'restart_timeout' requires one to three integers.".into());
+        }
+        let integer = |json| Value::new(value.name, json).integer();
+        (
+            integer(&args[0])?,
+            args.get(1).map(integer).transpose()?,
+            args.get(2).map(integer).transpose()?.unwrap_or(0),
+        )
+    } else {
+        (value.integer()?, None, 0)
+    };
     if base < 1 {
         notices.push("restart_timeout interval too low, using 1 second.".into());
     }
     if base > 3600 {
         notices.push("restart_timeout interval too high, using 3600 seconds.".into());
     }
-    base = base.clamp(1, 3600);
-    let cap = words.next().map(atoi);
+    let base = base.clamp(1, 3600);
     if cap.is_some_and(|cap| cap < base) {
         return Err("backoff cap is lower than the base in restart_timeout.".into());
     }
     if cap.is_some_and(|cap| cap > 7200) {
         notices.push("Error: backoff cap too high, using 7200 seconds.".into());
     }
-    let stable = cap.and_then(|_| words.next()).map_or(0, atoi);
     if stable < 0 {
         return Err("stable connection period cannot be negative.".into());
     }
@@ -342,42 +297,48 @@ fn topic(
     value: Value<'_>,
     notices: &mut Vec<String>,
 ) -> ParseResult<()> {
-    let line = value.value.trim_start_matches(' ');
-    let first = value.word()?;
-    let rest = &line[first.len()..];
-    let (pattern, rest) = if first.starts_with('"') && !first.starts_with("\"\"") {
-        let (tail, rest) = rest
-            .strip_prefix(' ')
-            .unwrap_or(rest)
-            .split_once('"')
-            .ok_or_else(|| {
-                format!(
-                    "Missing closing quote in topic value ({}).",
-                    rest.strip_prefix(' ').unwrap_or(rest)
-                )
-            })?;
-        (Some(format!("{} {tail}", &first[1..])), rest)
-    } else {
-        ((first != "\"\"").then(|| first.to_owned()), rest)
+    let object = value.object()?;
+    for name in object.keys() {
+        if !matches!(
+            name.as_str(),
+            "pattern" | "direction" | "qos" | "local_prefix" | "remote_prefix"
+        ) {
+            return Err(format!("Unknown configuration variable '{name}'.").into());
+        }
+    }
+    let optional_text = |v: Value<'_>| -> ParseResult<Option<String>> {
+        if v.raw_text()?.is_empty() {
+            Ok(None)
+        } else {
+            v.string().map(Some)
+        }
     };
-    let mut words = rest.split(' ').filter(|word| !word.is_empty());
-    let direction = match words.next() {
+    let pattern = optional_text(required(object, "pattern")?)?;
+    let direction = match member(object, "direction").map(Value::text).transpose()? {
         None => Direction::Out,
-        Some(word) if word.eq_ignore_ascii_case("out") => Direction::Out,
-        Some(word) if word.eq_ignore_ascii_case("in") => Direction::In,
-        Some(word) if word.eq_ignore_ascii_case("both") => Direction::Both,
-        Some(word) => return Err(format!("Invalid bridge topic direction '{word}'.").into()),
+        Some(text) if text.eq_ignore_ascii_case("out") => Direction::Out,
+        Some(text) if text.eq_ignore_ascii_case("in") => Direction::In,
+        Some(text) if text.eq_ignore_ascii_case("both") => Direction::Both,
+        Some(text) => return Err(format!("Invalid bridge topic direction '{text}'.").into()),
     };
-    let mut args = words.take_while(|word| !word.starts_with('#'));
-    let level = args.next().unwrap_or("0");
-    let qos = match atoi(level) as u8 {
+    let qos = match member(object, "qos")
+        .map(Value::integer)
+        .transpose()?
+        .unwrap_or(0)
+    {
         0 => QoS::AtMostOnce,
         1 => QoS::AtLeastOnce,
         2 => QoS::ExactlyOnce,
-        _ => return Err(format!("Invalid bridge QoS level '{level}'.").into()),
+        level => return Err(format!("Invalid bridge QoS level '{level}'.").into()),
     };
-    let local_prefix = args.next().filter(|s| *s != "\"\"").map(str::to_owned);
-    let remote_prefix = args.next().filter(|s| *s != "\"\"").map(str::to_owned);
+    let local_prefix = member(object, "local_prefix")
+        .map(optional_text)
+        .transpose()?
+        .flatten();
+    let remote_prefix = member(object, "remote_prefix")
+        .map(optional_text)
+        .transpose()?
+        .flatten();
     for (prefix, which) in [(&local_prefix, "local"), (&remote_prefix, "remote")] {
         if let Some(prefix) = prefix
             && mqx_topic::validate_topic_name(prefix).is_err()
@@ -409,12 +370,10 @@ fn topic(
             prefix.as_deref().unwrap_or(""),
             pattern.as_deref().unwrap_or("")
         );
-        if prefix.is_some() && mqx_topic::validate_topic_filter(&filter).is_err() {
-            // bridge__add_topic passes `local` even for the remote combination.
-            return Err(format!(
-                "Invalid bridge topic local prefix and pattern combination '{filter}'."
-            )
-            .into());
+        if mqx_topic::validate_topic_filter(&filter).is_err() {
+            return Err(
+                format!("Invalid bridge topic prefix and pattern combination '{filter}'.").into(),
+            );
         }
         Ok(filter)
     };

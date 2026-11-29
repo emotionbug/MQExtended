@@ -32,7 +32,11 @@ use tokio::{
 };
 
 use crate::{
-    ConnectionStream, ListenerConfig, ListenerProtocol, ServerConfig, ServerError, SocketDomain,
+    ConnectionStream, IotEndpoint, ListenerConfig, ListenerProtocol, ServerConfig, ServerError,
+    SocketDomain,
+    iot_authorizer::{self, Listener as IotAuthorizer},
+    iot_domains,
+    iot_websocket::{self, IotWebsocket},
     tls::{self, ListenerAcceptor},
     transport::{self, PeerAddress, SocketStream},
 };
@@ -54,6 +58,17 @@ impl AcceptBackoff {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct AuthorizerIdentity(pub(crate) Arc<dyn mqx_broker::IotAuthenticator>);
+
+impl PartialEq for AuthorizerIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AuthorizerIdentity {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CertIdentity {
     None,
@@ -62,20 +77,49 @@ pub enum CertIdentity {
     /// A client certificate on the locally verified TLS connection, with no
     /// username mapping; CONNECT credentials still authenticate the client.
     Presented,
+    /// Leaf of a locally verified mTLS chain; the broker checks current enrollment separately.
+    IotCertificate {
+        der: Box<[u8]>,
+        has_sni: bool,
+    },
+    IotFleetCertificate {
+        der: Box<[u8]>,
+        has_sni: bool,
+        provisioning: crate::iot_provisioning::Identity,
+    },
+    /// A certificate policy target authenticated by the AWS IoT WebSocket upgrade.
+    IotDevice {
+        target: String,
+    },
+    IotAuthorizer(AuthorizerIdentity),
     /// Common Name asserted by the upstream PROXY peer, not locally authenticated.
     ForwardedUsername(String),
     /// The transport is valid, but the broker must refuse CONNECT as bad credentials.
     MissingOrInvalid,
 }
 
-impl From<CertIdentity> for mqx_broker::CertIdentity {
-    fn from(identity: CertIdentity) -> Self {
-        match identity {
-            CertIdentity::None => Self::None,
-            CertIdentity::Username(name) => Self::Username(name),
-            CertIdentity::Presented => Self::Presented,
-            CertIdentity::ForwardedUsername(name) => Self::ForwardedUsername(name),
-            CertIdentity::MissingOrInvalid => Self::MissingOrInvalid,
+impl CertIdentity {
+    pub fn into_broker(self, broker: &mqx_broker::Broker) -> mqx_broker::CertIdentity {
+        use mqx_broker::CertIdentity as Identity;
+
+        match self {
+            Self::None => Identity::None,
+            Self::Username(name) => Identity::Username(name),
+            Self::Presented => Identity::Presented,
+            Self::ForwardedUsername(name) => Identity::ForwardedUsername(name),
+            Self::IotCertificate { der, has_sni } => broker
+                .iot_certificate_target_with_sni(&der, has_sni)
+                .map_or(Identity::MissingOrInvalid, |target| Identity::IotDevice {
+                    target,
+                }),
+            Self::IotFleetCertificate {
+                der,
+                has_sni,
+                provisioning,
+            } => provisioning.resolve(broker, &der, has_sni),
+            Self::IotDevice { target } => Identity::IotDevice { target },
+            Self::IotAuthorizer(authorizer) => Identity::IotAuthorizer(authorizer.0),
+            Self::MissingOrInvalid => Identity::MissingOrInvalid,
         }
     }
 }
@@ -97,6 +141,8 @@ pub struct Connection {
     /// The negotiated TLS version and OpenSSL cipher name, when this listener
     /// terminated TLS itself.
     pub tls: Option<(String, String)>,
+    /// Kernel-observed addresses for direct TLS IoT device transports.
+    pub iot_socket: Option<mqx_broker::IotSocketInfo>,
 }
 
 pub struct Server {
@@ -175,6 +221,12 @@ struct ListenerOptions {
     limit: Option<Arc<Semaphore>>,
     live: watch::Sender<LiveTls>,
     websockets: Option<WsOptions>,
+    iot_websocket: Option<IotWebsocket>,
+    iot_authorizer: Option<IotAuthorizer>,
+    iot_provisioning: Option<crate::iot_provisioning::Identity>,
+    iot_domain: Option<mqx_iot::domains::Binding>,
+    iot_jitr: Option<crate::iot_jitr::Gate>,
+    reserved_domains: Option<Arc<[mqx_iot::domains::Binding]>>,
 }
 
 /// Listener settings Mosquitto reads from the listener on every connection,
@@ -270,7 +322,12 @@ impl CertificateWatch {
         // listener. Keep using the old context until a new one is complete.
         let acceptor = if sampled.is_some() {
             let config = &self.listener.config;
-            match tls::acceptor_for(config.port, config.protocol, &self.desired) {
+            let next = match &self.listener.iot_domain {
+                Some(domain) => tls::domain_acceptor(config.port, &self.desired, domain)
+                    .map(|acceptor| Some(ListenerAcceptor::Rustls(acceptor))),
+                None => tls::acceptor_for(config.port, config.protocol, &self.desired),
+            };
+            match next {
                 Ok(acceptor) => acceptor,
                 Err(error) => {
                     if !std::mem::replace(&mut self.failed, true) {
@@ -281,6 +338,18 @@ impl CertificateWatch {
             }
         } else {
             None
+        };
+        let acceptor = if self.listener.iot_authorizer.is_some() {
+            let websocket = self.listener.websockets.is_some();
+            let Some(acceptor) = IotAuthorizer::configure(acceptor, websocket) else {
+                tracing::error!(
+                    "Cannot replace AWS IoT custom authorizer TLS with incompatible settings"
+                );
+                return;
+            };
+            Some(acceptor)
+        } else {
+            acceptor
         };
         self.listener.live.send_replace(LiveTls {
             acceptor,
@@ -316,7 +385,30 @@ impl CertificateReloader {
     pub fn refresh(&mut self, fresh: Option<&ServerConfig>) {
         for watch in &mut self.listeners {
             if let Some(fresh) = fresh {
-                let new = &fresh.listeners[watch.listener.index].tls;
+                let listener = &fresh.listeners[watch.listener.index];
+                let new = &listener.tls;
+                if watch.listener.iot_domain.is_some()
+                    && !listener.aws_iot_domain.as_ref().is_some_and(|domain| {
+                        Some(domain) == watch.listener.config.aws_iot_domain.as_ref()
+                            && domain.permits_listener(listener)
+                            && listener.aws_iot_websocket == watch.listener.config.aws_iot_websocket
+                    })
+                {
+                    tracing::error!("Cannot replace AWS IoT domain TLS with incompatible settings");
+                    continue;
+                }
+                if watch.listener.iot_websocket.is_some() && !IotWebsocket::can_use_tls(new) {
+                    tracing::error!(
+                        "Cannot replace AWS IoT WebSocket listener TLS with incompatible settings"
+                    );
+                    continue;
+                }
+                if watch.listener.iot_authorizer.is_some() && !IotAuthorizer::can_use_tls(new) {
+                    tracing::error!(
+                        "Cannot replace AWS IoT custom authorizer TLS with incompatible settings"
+                    );
+                    continue;
+                }
                 let tls = Arc::make_mut(&mut watch.desired);
                 // Mosquitto src/conf.c: config__read_file_core keeps a path the
                 // reloaded file omits; listener__set_defaults resets the flags.
@@ -350,8 +442,22 @@ impl CertificateReloader {
 impl Server {
     /// Resolves hosts, builds TLS state, and binds all sockets before serving any clients.
     pub async fn bind(config: &ServerConfig) -> Result<Self, ServerError> {
+        Self::bind_with_iot(config, None).await
+    }
+
+    /// Bind all configured listeners, including dedicated AWS IoT WebSocket
+    /// listeners. Supply the corresponding broker through `with_broker_observation`
+    /// before serving so those listeners can verify current certificate enrollment.
+    pub async fn bind_with_iot(
+        config: &ServerConfig,
+        endpoint: Option<&IotEndpoint>,
+    ) -> Result<Self, ServerError> {
         let mut listeners = Vec::new();
         let mut first_failure = None;
+        let domain_catalog: Option<Arc<[_]>> = endpoint
+            .map(IotEndpoint::domain_catalog)
+            .filter(|catalog| !catalog.is_empty())
+            .map(Arc::from);
         if config.local_only {
             tracing::warn!(
                 "Starting in local only mode. Connections will only be possible from clients running on this machine."
@@ -371,6 +477,60 @@ impl Server {
             if config.local_only && http && listeners.is_empty() {
                 break;
             }
+            let iot_websocket = IotWebsocket::for_listener(listener, endpoint)?;
+            let iot_authorizer = IotAuthorizer::for_listener(listener, endpoint)?;
+            let iot_provisioning =
+                crate::iot_provisioning::Identity::for_listener(listener, endpoint);
+            let jitr = listener.tls.aws_iot_jitr.as_ref();
+            if jitr.is_some() && endpoint.is_none() {
+                return Err(ServerError::Arguments(
+                    "aws_iot_jitr requires a local IoT endpoint.".into(),
+                ));
+            }
+            let iot_domain = if listener.aws_iot_domain.is_some() {
+                let invalid = || {
+                    ServerError::Arguments(
+                    "AWS IoT MQTT domain must be present in the endpoint's TLS binding catalog.".into(),
+                )
+                };
+                let endpoint = endpoint.ok_or_else(invalid)?;
+                let (region, account) = endpoint.namespace();
+                let binding = iot_domains::listener_binding(listener, &region, &account)?
+                    .ok_or_else(invalid)?;
+                if !endpoint.domain_catalog().contains(&binding) {
+                    return Err(invalid());
+                }
+                Some(binding)
+            } else {
+                None
+            };
+            let reserved_domains = if iot_domain.is_none() {
+                let catalog = domain_catalog.as_deref().unwrap_or_default();
+                if let Some(authority) = listener
+                    .aws_iot_websocket
+                    .as_ref()
+                    .or(listener.aws_iot_authorizer.as_ref())
+                    && crate::iot_endpoint::parse_authority(authority).is_some_and(|authority| {
+                        iot_domains::reserved(Some(authority.host()), catalog)
+                    })
+                {
+                    return Err(ServerError::Arguments(
+                        "A dedicated AWS IoT domain hostname cannot be reused by a default IoT listener.".into(),
+                    ));
+                }
+                if jitr.is_some_and(|jitr| iot_domains::reserved(Some(&jitr.sni), catalog)) {
+                    return Err(ServerError::Arguments(
+                        "A dedicated AWS IoT domain hostname cannot be reused by an unbound JITR listener.".into(),
+                    ));
+                }
+                if listener.tls.aws_iot_certificate || iot_websocket.is_some() {
+                    domain_catalog.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let proxy = if http {
                 None
             } else {
@@ -389,13 +549,30 @@ impl Server {
             // Mosquitto src/listeners.c: listeners__start ignores
             // http_api__start's result, so an HTTP listener that cannot load
             // its certificate, resolve its host or bind is skipped.
-            let acceptor = match tls::acceptor(listener) {
+            let tls_acceptor = match &iot_domain {
+                Some(domain) => tls::domain_acceptor(listener.port, &listener.tls, domain)
+                    .map(|acceptor| Some(ListenerAcceptor::Rustls(acceptor))),
+                None => tls::acceptor(listener),
+            };
+            let acceptor = match tls_acceptor {
                 Ok(acceptor) => acceptor,
                 Err(error) if http => {
                     tracing::error!("{error}");
                     continue;
                 }
                 Err(error) => return Err(error),
+            };
+            let acceptor = if iot_authorizer.is_some() {
+                Some(
+                    IotAuthorizer::configure(acceptor, websockets.is_some()).ok_or_else(|| {
+                        ServerError::Tls {
+                            port: listener.port,
+                            message: "AWS IoT custom authorizer requires direct rustls TLS".into(),
+                        }
+                    })?,
+                )
+            } else {
+                acceptor
             };
             let mut sockets = Vec::new();
             // Mosquitto src/net.c: net__socket_listen selects AF_UNIX for port 0;
@@ -472,6 +649,12 @@ impl Server {
                             .then(|| Arc::new(Semaphore::new(listener.max_connections))),
                         live,
                         websockets,
+                        iot_websocket,
+                        iot_authorizer,
+                        iot_provisioning,
+                        iot_domain,
+                        iot_jitr: jitr.map(|_| crate::iot_jitr::Gate::default()),
+                        reserved_domains,
                     }),
                 });
             } else if !config.local_only && !http {
@@ -739,6 +922,18 @@ impl Server {
         U: Future<Output = ()>,
         S: FnOnce(),
     {
+        if self.observed_broker.is_none()
+            && self.listeners.iter().any(|listener| {
+                let options = &listener.options;
+                options.iot_websocket.is_some()
+                    || options.iot_authorizer.is_some()
+                    || options.iot_domain.is_some()
+            })
+        {
+            return Err(ServerError::Arguments(
+                "AWS IoT device listeners require the IoT broker.".into(),
+            ));
+        }
         let (cancel, _) = watch::channel(false);
         let mut serving = JoinSet::new();
         let handler = Arc::new(handler);
@@ -921,6 +1116,14 @@ impl SocketWorker {
                     let options = options.clone();
                     let mut cancel = cancel.clone();
                     let observation = observed_broker.as_ref().map(mqx_broker::Broker::track_socket);
+                    let iot_broker = if options.iot_websocket.is_some()
+                        || options.iot_domain.is_some()
+                        || options.iot_jitr.is_some()
+                    {
+                        observed_broker.clone()
+                    } else {
+                        None
+                    };
                     connections.spawn(async move {
                         let _permits = (local, global, fd);
                         let connection_messages = || observation.as_ref().map_or(
@@ -936,22 +1139,114 @@ impl SocketWorker {
                             ),
                         };
                         let listener = &options.config;
+                        let iot_socket = match (&stream, peer_addr) {
+                            (SocketStream::Tcp(stream), Some(source_addr))
+                                if proxy.is_none()
+                                    && (tls.aws_iot_certificate || options.iot_websocket.is_some()) =>
+                            {
+                                Some(mqx_broker::IotSocketInfo {
+                                    source_addr,
+                                    target_addr: stream.local_addr().ok(),
+                                })
+                            }
+                            _ => None,
+                        };
                         // Mosquitto src/net.c: net__socket_accept logs direct
                         // transport sockets before negotiation, not PROXY sockets.
                         if connection_messages() && proxy.is_none() {
                             tracing::info!(target: "mqx::notice", "New connection from {peer} on port {}.", listener.port);
                         }
-                        let (stream, cert_identity, tls_session) = if proxy.is_some()
-                            || acceptor.is_some() || options.websockets.is_some()
+                        let (stream, cert_identity, tls_session) = if options.iot_websocket.is_some()
+                            || options.iot_authorizer.is_some()
+                            || options.iot_domain.is_some()
+                            || proxy.is_some() || acceptor.is_some() || options.websockets.is_some()
                         {
+                            let budget = if options.iot_authorizer.is_some() {
+                                iot_authorizer::HANDSHAKE_TIMEOUT
+                            } else if options.iot_websocket.is_some() {
+                                iot_websocket::HANDSHAKE_TIMEOUT
+                            } else if options.iot_domain.is_some() {
+                                iot_domains::HANDSHAKE_TIMEOUT
+                            } else {
+                                PROXY_HEADER_TIMEOUT
+                            };
+                            let negotiation = async {
+                                let reserved = options.reserved_domains.as_deref().unwrap_or_default();
+                                let jitr = options.iot_jitr.as_ref();
+                                if jitr.is_some()
+                                    && (proxy.is_some()
+                                        || options.websockets.is_some()
+                                        || options.iot_authorizer.is_some()
+                                        || !matches!(listener.protocol, ListenerProtocol::Mqtt))
+                                {
+                                    return Err(transport::NegotiationError::IotJitrUnavailable);
+                                }
+                                if let Some(domain) = &options.iot_domain {
+                                    let (
+                                        SocketStream::Tcp(stream),
+                                        Some(ListenerAcceptor::Rustls(acceptor)),
+                                        Some(broker),
+                                    ) = (stream, acceptor, iot_broker.as_ref()) else {
+                                        return Err(transport::NegotiationError::IotDomainUnavailable);
+                                    };
+                                    use mqx_iot::domains::Protocol;
+                                    return match (domain.protocol, options.websockets.as_ref(), options.iot_websocket.as_ref()) {
+                                        (Protocol::SecureMqtt, None, None) => transport::negotiate_iot_mqtt(
+                                            stream, acceptor, &tls, transport::IotSni::Bound(domain), broker, jitr,
+                                        ).await.map(Some),
+                                        (Protocol::MqttWss, Some(ws), Some(auth)) => transport::negotiate_iot_websocket(
+                                            stream, acceptor, ws, auth, broker, transport::IotSni::Bound(domain),
+                                        ).await.map(Some),
+                                        _ => Err(transport::NegotiationError::IotDomainUnavailable),
+                                    };
+                                }
+                                if jitr.is_some() {
+                                    let (
+                                        SocketStream::Tcp(stream),
+                                        Some(ListenerAcceptor::Rustls(acceptor)),
+                                        Some(broker),
+                                    ) = (stream, acceptor, iot_broker.as_ref()) else {
+                                        return Err(transport::NegotiationError::IotJitrUnavailable);
+                                    };
+                                    return transport::negotiate_iot_mqtt(
+                                        stream, acceptor, &tls, transport::IotSni::Unbound(reserved), broker, jitr,
+                                    ).await.map(Some);
+                                }
+                                if let Some(auth) = &options.iot_authorizer {
+                                    let (SocketStream::Tcp(stream), Some(ListenerAcceptor::Rustls(acceptor))) = (stream, acceptor) else {
+                                        return Err(transport::NegotiationError::IotAuthorizerUnavailable);
+                                    };
+                                    return auth.negotiate(stream, acceptor, options.websockets.as_ref()).await.map(Some);
+                                }
+                                if let Some(auth) = &options.iot_websocket {
+                                    let (
+                                        SocketStream::Tcp(stream),
+                                        Some(ListenerAcceptor::Rustls(acceptor)),
+                                        Some(ws),
+                                        Some(broker),
+                                    ) = (stream, acceptor, options.websockets.as_ref(), iot_broker.as_ref())
+                                    else {
+                                        return Err(transport::NegotiationError::IotWebsocketUnavailable);
+                                    };
+                                    return transport::negotiate_iot_websocket(
+                                        stream, acceptor, ws, auth, broker, transport::IotSni::Unbound(reserved),
+                                    ).await.map(Some);
+                                }
+                                transport::negotiate(
+                                    stream, &mut peer, proxy, transport::Layers {
+                                        acceptor,
+                                        tls: &tls,
+                                        ws: options.websockets.as_ref(),
+                                        reserved,
+                                    },
+                                ).await
+                            };
                             // Mosquitto src/context.c: context__init and src/keepalive.c:
                             // keepalive__check. Layer upgrades share one pre-CONNECT budget.
                             let negotiated = tokio::select! {
                                 biased;
                                 _ = cancel.changed() => return,
-                                result = timeout_at(accepted_at + PROXY_HEADER_TIMEOUT, transport::negotiate(
-                                    stream, &mut peer, proxy, acceptor, &tls, options.websockets.as_ref(),
-                                )) => result,
+                                result = timeout_at(accepted_at + budget, negotiation) => result,
                             };
                             match negotiated {
                                 Ok(Ok(Some(transport))) => transport,
@@ -972,6 +1267,12 @@ impl SocketWorker {
                         } else {
                             (ConnectionStream::plain(stream), transport::plain_identity(&tls), None)
                         };
+                        let cert_identity = match (cert_identity, &options.iot_provisioning) {
+                            (CertIdentity::IotCertificate { der, has_sni }, Some(provisioning)) => {
+                                CertIdentity::IotFleetCertificate { der, has_sni, provisioning: provisioning.clone() }
+                            }
+                            (identity, _) => identity,
+                        };
                         handler(Connection {
                             stream,
                             listener: listener.clone(),
@@ -981,6 +1282,7 @@ impl SocketWorker {
                             cert_identity,
                             peer_text: peer.text(),
                             tls: tls_session,
+                            iot_socket,
                         }).await;
                     });
                 }
@@ -1382,7 +1684,7 @@ mod tests {
         fs::write(&cert_path, cert.pem()).unwrap();
         fs::write(&key_path, signing_key.serialize_pem()).unwrap();
         let mut config = ServerConfig::parse(
-            "listener 1883 127.0.0.1\nlistener 9883 127.0.0.1\nprotocol http_api\n",
+            r#"{"listeners":[{"port":1883,"host":"127.0.0.1"},{"port":9883,"host":"127.0.0.1","protocol":"http_api"}]}"#,
         )
         .unwrap();
         for listener in &mut config.listeners {
@@ -1439,7 +1741,7 @@ mod tests {
         }
 
         let mut config = ServerConfig::parse(
-            "allow_anonymous true\nlistener 1883 127.0.0.1\nlistener 9883 127.0.0.1\nprotocol http_api\n",
+            r#"{"allow_anonymous":true,"listeners":[{"port":1883,"host":"127.0.0.1"},{"port":9883,"host":"127.0.0.1","protocol":"http_api"}]}"#,
         )
         .unwrap();
         for listener in &mut config.listeners {

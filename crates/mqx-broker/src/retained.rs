@@ -151,7 +151,10 @@ impl Retained {
         self.for_each_stored(|message, _| visit(message));
     }
 
-    pub(crate) fn for_each_stored(&self, mut visit: impl FnMut(&Arc<Message>, Option<Duration>)) {
+    pub(crate) fn for_each_stored<'a>(
+        &'a self,
+        mut visit: impl FnMut(&'a Arc<Message>, Option<Duration>),
+    ) {
         self.ordinary.for_each(&mut visit);
         self.dollar.for_each(&mut visit);
     }
@@ -170,11 +173,15 @@ impl Retained {
 
     // An exact lookup of the stored slot, without replay or expiry handling.
     pub(crate) fn get(&self, topic: &str) -> Option<&Arc<Message>> {
+        self.get_stored(topic).map(|(message, _)| message)
+    }
+
+    pub(crate) fn get_stored(&self, topic: &str) -> Option<(&Arc<Message>, Option<Duration>)> {
         let mut branch = self.root(topic);
         for level in topic.split('/') {
             branch = branch.child(level)?;
         }
-        branch.message.as_ref()
+        Some((branch.message.as_ref()?, branch.stored_at))
     }
 
     fn root(&self, topic: &str) -> &Branch {
@@ -389,7 +396,7 @@ impl Branch {
         self.children.iter_mut().flat_map(|map| map.values_mut())
     }
 
-    fn for_each(&self, visit: &mut impl FnMut(&Arc<Message>, Option<Duration>)) {
+    fn for_each<'a>(&'a self, visit: &mut impl FnMut(&'a Arc<Message>, Option<Duration>)) {
         if let Some(message) = &self.message {
             visit(message, self.stored_at);
         }
@@ -638,6 +645,7 @@ mod tests {
                 security: 0,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             topic: topic.into(),
             payload: bytes::Bytes::from_static(payload),

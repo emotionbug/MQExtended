@@ -180,7 +180,8 @@ impl Broker {
         let (filters, subscribed_at) = match operation {
             Operation::Receive(p)
             | Operation::ReceiveAdmitted(p)
-            | Operation::ReceiveBirth { publication: p, .. } => {
+            | Operation::ReceiveBirth { publication: p, .. }
+            | Operation::IotReceive(p, ..) => {
                 return self.resolve_write(lease, p).await;
             }
             Operation::Subscribe(filters, at) | Operation::SubscribeDollarRoot(filters, at) => {
@@ -549,6 +550,7 @@ mod tests {
                 security: 0,
                 dynamic_security: None,
                 external: bound.then_some((0, Default::default())),
+                device_target: None,
             },
             clean_start: false,
             bridge: false,
@@ -559,6 +561,8 @@ mod tests {
             internal_bridge: None,
             dynamic_security_revision: None,
             verdicts: Vec::new(),
+            username_verified: false,
+            iot_authorization: None,
         }
     }
 

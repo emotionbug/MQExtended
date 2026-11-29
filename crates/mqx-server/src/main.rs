@@ -23,9 +23,10 @@ use mqx_broker::{
 use mqx_cluster::{ClusterError, SurvivorReason};
 use mqx_codec::QoS;
 use mqx_server::{
-    BrokerSignal, CertificateReloader, HttpApi, ListenerConfig, ListenerProtocol, LogConfig,
-    LogTopics, Logging, SecurityConfig, Server, ServerConfig, ServerError, broker_is_live,
-    connect_bridge_tls, init_logging, parse_command_line_port, run_kubernetes_rollout, startup_log,
+    BrokerSignal, CertificateReloader, HttpApi, IotDispatch, IotEndpoint, ListenerConfig,
+    ListenerProtocol, LogConfig, LogTopics, Logging, SecurityConfig, Server, ServerConfig,
+    ServerError, broker_is_live, connect_bridge_tls, init_logging, parse_command_line_port,
+    run_kubernetes_rollout, startup_log,
 };
 
 use file_security::{PolicyWatch, SecurityHandles};
@@ -38,7 +39,7 @@ use process::{PidFile, StartupError, TERMINATING};
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-const USAGE: &str = "Usage: mqextended [-c <mosquitto.conf>] [-d] [-p <port>]... [-q] [-v] [--test-config] [--version] [-h]";
+const USAGE: &str = "Usage: mqextended [-c <mqextended.json>] [-d] [-p <port>]... [-q] [-v] [--test-config] [--version] [-h]";
 
 #[derive(Default)]
 struct Cli {
@@ -158,6 +159,12 @@ fn start() -> Result<ExitCode, StartupError> {
     // Mosquitto src/mosquitto.c: main tests configuration before any
     // privilege, daemon, pid-file or log-destination changes.
     if cli.test_config {
+        if let Some(path) = &config.aws_iot_config {
+            let connectors = IotEndpoint::check_config_with_listeners(path, &config.listeners)
+                .map_err(|error| StartupError::invalid(error.to_string()))?;
+            IotDispatch::check(connectors)
+                .map_err(|_| StartupError::invalid("Invalid AWS IoT connector configuration."))?;
+        }
         let code = if cli.file.is_some() {
             startup_log(&config.log, format_args!("Configuration file is OK."));
             ExitCode::SUCCESS
@@ -494,6 +501,11 @@ fn reload_config(
     if let Some(location) = std::env::var_os("MOSQUITTO_PERSISTENCE_LOCATION") {
         fresh.persistence.location = Some(location.into());
     }
+    if bound.aws_iot_config != fresh.aws_iot_config {
+        return Err(ServerError::Arguments(
+            "Changing aws_iot_config requires a restart.".into(),
+        ));
+    }
     let changed_layout = || {
         ServerError::Arguments(
             "Changing listeners or per_listener_settings requires a restart.".into(),
@@ -515,6 +527,44 @@ fn reload_config(
             })
             .ok_or_else(changed_layout)?;
         fresh.listeners.swap(i, i + offset);
+        if old.tls.aws_iot_certificate != fresh.listeners[i].tls.aws_iot_certificate {
+            return Err(ServerError::Arguments(
+                "Changing a listener's AWS IoT certificate authorization requires a restart."
+                    .into(),
+            ));
+        }
+        if old.tls.aws_iot_jitr != fresh.listeners[i].tls.aws_iot_jitr {
+            return Err(ServerError::Arguments(
+                "Changing a listener's AWS IoT JITR binding requires a restart.".into(),
+            ));
+        }
+        if old.aws_iot_websocket != fresh.listeners[i].aws_iot_websocket {
+            return Err(ServerError::Arguments(
+                "Changing a listener's AWS IoT WebSocket authority requires a restart.".into(),
+            ));
+        }
+        if old.aws_iot_authorizer != fresh.listeners[i].aws_iot_authorizer {
+            return Err(ServerError::Arguments(
+                "Changing a listener's AWS IoT custom authorizer authority requires a restart."
+                    .into(),
+            ));
+        }
+        let new = &fresh.listeners[i];
+        if old.aws_iot_domain != new.aws_iot_domain {
+            return Err(ServerError::Arguments(
+                "Changing a listener's AWS IoT domain binding requires a restart.".into(),
+            ));
+        }
+        if new
+            .aws_iot_domain
+            .as_ref()
+            .is_some_and(|domain| !domain.permits_listener(new))
+        {
+            return Err(ServerError::Arguments(
+                "An AWS IoT domain listener must keep its configured TLS and authentication mode."
+                    .into(),
+            ));
+        }
     }
     fresh.retain_startup_plugins(bound)?;
     Ok(fresh)
@@ -593,11 +643,28 @@ async fn serve_broker(
         && cluster
             .as_ref()
             .is_some_and(|cluster| cluster.membership_generation == 0);
+    let iot = match &config.aws_iot_config {
+        Some(path) => {
+            let mut endpoint = IotEndpoint::bind_with_listeners(path, &config.listeners)
+                .await
+                .map_err(|error| ServerError::Listen(Box::new(error)))?;
+            let worker = IotDispatch::new(endpoint.take_connectors(), endpoint.destinations())
+                .map_err(|_| {
+                    ServerError::Arguments("Invalid AWS IoT connector configuration.".into())
+                })?;
+            Some((endpoint, worker))
+        }
+        None => None,
+    };
+    let mut broker_options = broker_config(&config);
+    broker_options.iot = iot.as_ref().map(|(endpoint, _)| endpoint.namespace());
+    broker_options.iot_logging = iot.as_ref().and_then(|(_, worker)| worker.logging_sink());
+    let file_limits = broker_options.reloadable_limits();
     let persistence = cluster
         .is_none()
         .then(|| Arc::new(Persistence::new(config.persistence.clone())));
     let (broker, membership, server) = if let Some(mut cluster) = cluster {
-        let server = Server::bind(&config)
+        let server = Server::bind_with_iot(&config, iot.as_ref().map(|(endpoint, _)| endpoint))
             .await
             .map_err(|error| ServerError::Listen(Box::new(error)))?;
         let limits = &config.limits;
@@ -610,10 +677,9 @@ async fn serve_broker(
             .set_packet_limit(packet_limit)
             .map_err(mqx_broker::BrokerError::from)
             .map_err(ServerError::Cluster)?;
-        let broker =
-            Broker::clustered_with_security(broker_config(&config), cluster, &security.handles())
-                .await
-                .map_err(ServerError::Cluster)?;
+        let broker = Broker::clustered_with_security(broker_options, cluster, &security.handles())
+            .await
+            .map_err(ServerError::Cluster)?;
         let membership = broker
             .cluster_membership()
             .expect("the clustered broker owns membership control");
@@ -632,7 +698,7 @@ async fn serve_broker(
                 if migration_node {
                     persistence::migrate_cluster(&broker, &config).await?;
                 }
-                warn_on_committed_limits(&broker, &broker_config(&config).reloadable_limits());
+                warn_on_committed_limits(&broker, &file_limits);
                 Ok(())
             };
             if let Err(error) = ready.await {
@@ -644,11 +710,11 @@ async fn serve_broker(
         }
         (broker, Some(membership), server)
     } else {
-        let broker = Broker::new(broker_config(&config));
+        let broker = Broker::new(broker_options);
         security.register(&broker).await?;
         dynsec_config::register(&broker, config.dynamic_security.as_ref(), true).await?;
         // mosquitto.c: plugin initializers run before the listener opens.
-        let server = Server::bind(&config)
+        let server = Server::bind_with_iot(&config, iot.as_ref().map(|(endpoint, _)| endpoint))
             .await
             .map_err(|error| ServerError::Listen(Box::new(error)))?;
         if let Some(persistence) = &persistence {
@@ -667,7 +733,6 @@ async fn serve_broker(
         let broker = broker.clone();
         let security = security.clone();
         let dynamic_security = config.dynamic_security.clone();
-        let file_limits = broker_config(&config).reloadable_limits();
         let registered = registered.clone();
         let migration =
             (deferred && migration_node && config.persistence.enabled).then(|| config.clone());
@@ -719,6 +784,7 @@ async fn serve_broker(
                 .as_ref()
                 .is_none_or(|m| m.lease_valid_until().is_some())
     });
+    let iot_ready = ready.clone();
     // retain.c: retain__queue rechecks the source with an ordinary context
     // and no listener, even if the live publication came from a bridge.
     let bridge_security = if config.per_listener_settings {
@@ -799,7 +865,7 @@ async fn serve_broker(
                     let info = ConnectionInfo {
                         peer_addr: connection.peer_addr,
                         listener: policy(&policies, connection.listener_index),
-                        cert_identity: connection.cert_identity.into(),
+                        cert_identity: connection.cert_identity.into_broker(&broker),
                     };
                     if let Err(error) = broker
                         .serve_accepted_with(
@@ -812,6 +878,7 @@ async fn serve_broker(
                                     .tls
                                     .as_ref()
                                     .map(|(version, cipher)| (version.as_str(), cipher.as_str())),
+                                iot_socket: connection.iot_socket,
                             },
                         )
                         .await
@@ -955,8 +1022,20 @@ async fn serve_broker(
             },
             || broker.shutdown(),
         );
+    let serve_iot = async {
+        let Some((endpoint, worker)) = iot else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            result = endpoint.run(broker.clone(), iot_ready) => result,
+            () = worker.run(broker.clone()) => {
+                Err(ServerError::ListenerTask("AWS IoT connector worker stopped".into()))
+            }
+        }
+    };
     let result = tokio::select! {
         result = serve => result,
+        result = serve_iot => result,
         // The node stopped itself: report its failure, or the recovery switch
         // that `start` re-execs for.
         () = async {
@@ -1029,6 +1108,8 @@ fn broker_config(config: &ServerConfig) -> BrokerConfig {
         connection_messages: config.log.connection_messages,
         cluster_qos1_replay_batch: config.cluster_qos1_replay_batch,
         sparkplug_aware: config.sparkplug_aware,
+        iot: None,
+        iot_logging: None,
     }
 }
 

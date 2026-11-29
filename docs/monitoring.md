@@ -6,7 +6,7 @@ MQExtended provides Mosquitto's `$SYS` topics, MQTT broker control API and HTTP 
 
 `$SYS/broker/...` carries the same topics, payload formats and retain flags as Mosquitto 2.1.4 (`src/sys_tree.c`), so existing dashboards keep working.
 
-- `sys_interval <seconds>` sets the period (default 10). `0` turns `$SYS` off entirely, including the version and other startup topics. SIGHUP applies a new value.
+- `sys_interval` sets the period in seconds (default `10`). `0` turns `$SYS` off entirely, including the version and other startup topics. SIGHUP applies a new value.
 - `$SYS/broker/version` reports `mosquitto version 2.1.4`, the behaviour MQExtended reproduces. The MQExtended release is in the [cluster endpoint](#cluster-status).
 - `$SYS/broker/heap/*` is not published. Mosquitto only publishes it in builds with memory tracking.
 
@@ -16,7 +16,7 @@ A backward wall-clock step does not suspend cluster `$SYS` publishing or reduce 
 
 ## MQTT broker control API
 
-Set `enable_control_api true` before starting the broker to expose the read-only endpoint. As in Mosquitto 2.1.4, SIGHUP reloads other settings but does not change whether this endpoint is enabled. In a cluster, configure each node that should accept these requests.
+Set `"enable_control_api": true` in the [broker JSON](configuration.md) before starting the broker to expose the read-only endpoint. As in Mosquitto 2.1.4, SIGHUP reloads other settings but does not change whether this endpoint is enabled. In a cluster, configure each node that should accept these requests.
 
 Subscribe to `$CONTROL/broker/v1/response` and publish to `$CONTROL/broker/v1`, for example:
 
@@ -30,7 +30,7 @@ Grant write access to the request topic only to clients allowed to query the bro
 
 ## HTTP API
 
-A `listener <port>` with `protocol http_api` serves Mosquitto's HTTP API (`src/http_api.c`):
+A listener object with `"protocol": "http_api"` serves Mosquitto's HTTP API (`src/http_api.c`). For example, `{"port": 9883, "host": "127.0.0.1", "protocol": "http_api", "listener_allow_anonymous": true}` in `listeners` enables anonymous access on loopback. Any applicable ACL still has to allow the request. The broker also needs an MQTT listener.
 
 | Path | Content |
 | --- | --- |
@@ -43,7 +43,7 @@ A `listener <port>` with `protocol http_api` serves Mosquitto's HTTP API (`src/h
 | `/metrics` | MQExtended: Prometheus text format, below |
 | anything else | A file from the listener's `http_dir`, if set |
 
-Access works as in Mosquitto: only `GET`; HTTP Basic credentials are checked against the listener's `password_file` (or `allow_anonymous` without credentials), and the `acl_file`, if any, must grant `read` on the request path for that user. `certfile` and `keyfile` turn on HTTPS. With no config file at all, Mosquitto's local-only mode also opens the API on `127.0.0.1:9883`, and so does MQExtended.
+Access works as in Mosquitto: only `GET`; HTTP Basic credentials are checked against the effective `password_file`. A request without credentials needs anonymous access, controlled by `listener_allow_anonymous` for this listener or the global `allow_anonymous`. If set, `acl_file` must grant `read` on the request path for that user. `certfile` and `keyfile` turn on HTTPS. With no configuration file at all, Mosquitto's local-only mode opens the API on `127.0.0.1:9883`, and so does MQExtended.
 
 The API allows 20 seconds to read request headers and 20 seconds to handle a request. A stalled response write times out after 20 seconds without progress; a download that keeps progressing has no total deadline. For probe settings, see [Kubernetes](cluster.md#restart-and-upgrade) and [systemd](migration.md#4-run-mqextended-in-place-of-mosquitto).
 
@@ -59,4 +59,4 @@ The API allows 20 seconds to read request headers and 20 seconds to handle a req
 
 On cluster nodes, `mqx_raft_wal_appended_entries_total` and `mqx_raft_wal_sync_batches_total` show how many entries share a WAL sync batch. `mqx_raft_wal_sync_seconds_total` records time spent syncing WAL files. Compare `mqx_raft_wal_sync_max_seconds`, `mqx_raft_wal_write_max_seconds` and `mqx_raft_wal_queue_wait_max_seconds` with proposal latency to separate long filesystem syncs from writes or time spent waiting for the WAL worker. The maxima are for completed work since node startup, not a scrape interval.
 
-`mqx_raft_snapshot_size_bytes` is the size of this node's current `snapshot.mpk`, or 0 before its first snapshot. Alert well before it reaches the smallest `cluster_max_snapshot_size` among the members. `mqx_storage_available_bytes` is the free space on the `cluster_data_dir` volume, and `mqx_storage_reserve_bytes` is the number of bytes the node has preallocated as a reserve. Alert when `mqx_storage_pressure` is 1 on any node (0 means that node is not under pressure). See [storage and state growth](cluster.md#storage-and-state-growth) for what clients see.
+`mqx_raft_snapshot_size_bytes` is the size of this node's current `snapshot.mpk`, or 0 before its first snapshot. Alert well before it reaches the smallest `cluster.max_snapshot_size` among the members. `mqx_storage_available_bytes` is the free space on the `cluster.data_dir` volume, and `mqx_storage_reserve_bytes` is the number of bytes the node has preallocated as a reserve. Alert when `mqx_storage_pressure` is 1 on any node (0 means that node is not under pressure). See [storage and state growth](cluster.md#storage-and-state-growth) for what clients see.

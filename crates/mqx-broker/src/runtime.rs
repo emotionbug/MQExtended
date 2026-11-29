@@ -2,9 +2,14 @@ mod bridge;
 mod control;
 mod dynamic_security;
 mod external;
+mod iot_authorizer;
+mod iot_logging;
+mod iot_provisioning;
 mod proposals;
 mod telemetry;
 pub use bridge::{BridgeAck, BridgeIdentity, BridgeSession};
+pub use iot_authorizer::IotAuthenticator;
+pub use iot_provisioning::{FleetProviderFuture, IotFleetProvider};
 pub use telemetry::SocketObservation;
 
 use std::{
@@ -33,8 +38,9 @@ use crate::{
     inbox::{Delivery, Inbox, Offer, Outbound},
     persistence::PersistentState,
     state::{
-        BatchEntry, Claim, ClaimToken, Command, Effect, Epoch, Lease, Mutations, Operation, Owner,
-        Publication, Reply, ResolvedVerdict, State, VerdictKey, VerdictTarget,
+        BatchEntry, Claim, ClaimToken, Command, Effect, Epoch, Lease, LifecycleConnect,
+        LifecycleEnd, Mutations, Operation, Owner, Publication, Reply, ResolvedVerdict, State,
+        VerdictKey, VerdictTarget,
     },
     sys::{Metric, ProposalLatency, Traffic},
 };
@@ -100,6 +106,7 @@ enum Log {
 
 struct ReplicatedLog {
     cluster: Cluster<Machine>,
+    iot_membership: Option<Box<mqx_cluster::MembershipControl>>,
     owner: Owner,
     applied: watch::Receiver<u64>,
     clock: watch::Receiver<Option<ClockAnchor>>,
@@ -159,6 +166,22 @@ struct Runtime {
     dynamic_security_dirty: bool,
     verdict_resolver: Option<external::Resolver>,
     queue_expiry_running: bool,
+    iot_confirmations: HashMap<[u8; 16], Option<oneshot::Sender<()>>>,
+}
+
+struct PendingIotConfirmation<'a> {
+    runtime: &'a Mutex<Runtime>,
+    nonce: [u8; 16],
+}
+
+impl Drop for PendingIotConfirmation<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .lock()
+            .unwrap()
+            .iot_confirmations
+            .remove(&self.nonce);
+    }
 }
 
 struct Pending {
@@ -176,6 +199,7 @@ struct Disconnect {
     graceful: bool,
     expiry: Option<u32>,
     now: Duration,
+    lifecycle: Option<LifecycleEnd>,
     // The live task gets the first attempt; its drop guard hands off retries.
     retry: bool,
     from_snapshot: bool,
@@ -427,6 +451,12 @@ impl Broker {
             },
         )
         .await?;
+        if !cluster.read(|machine| {
+            crate::iot::compatible_namespace(machine.state.iot.as_deref(), config.iot.as_ref())
+        }) {
+            cluster.shutdown().await?;
+            return Err(BrokerError::IotNamespaceMismatch);
+        }
         let broker = Self(Arc::new(Inner {
             connection_messages: AtomicBool::new(config.connection_messages),
             control_inventory: OnceLock::new(),
@@ -438,6 +468,10 @@ impl Broker {
             dynamic_security_registration: tokio::sync::Mutex::new(()),
             external_enabled: AtomicBool::new(false),
             log: Log::Replicated(ReplicatedLog {
+                iot_membership: config
+                    .iot
+                    .as_ref()
+                    .map(|_| Box::new(cluster.membership_control())),
                 cluster,
                 owner,
                 applied,
@@ -558,7 +592,7 @@ impl Broker {
         let peer = connection::Address::new(info.peer_addr, transport.address);
         let permit = self.admit(&info, &peer);
         let result = if permit.is_some() {
-            connection::serve(self, &mut stream, info, accepted_at, peer, transport.tls).await
+            connection::serve(self, &mut stream, info, accepted_at, peer, transport).await
         } else {
             Ok(())
         };
@@ -578,6 +612,353 @@ impl Broker {
 
     pub fn connection_messages(&self) -> bool {
         self.0.connection_messages.load(Ordering::Relaxed)
+    }
+
+    /// Apply a trusted, statically authorized IoT request.
+    pub async fn iot_request(
+        &self,
+        request: mqx_iot::Request,
+    ) -> Result<mqx_iot::Response, BrokerError> {
+        self.iot_authorized_request(request, None).await
+    }
+
+    /// Apply an authenticated IoT request. The endpoint checks static grants;
+    /// any attached policy must also allow the action at the committed index.
+    pub async fn iot_authorized_request(
+        &self,
+        request: mqx_iot::Request,
+        policy_target: Option<String>,
+    ) -> Result<mqx_iot::Response, BrokerError> {
+        let Some((region, account)) = self.0.config.startup().iot.as_ref() else {
+            return Ok(crate::iot::unauthorized("AWS IoT scope is not enabled"));
+        };
+        if request.mqtt || region != &request.region || account != &request.account {
+            return Ok(crate::iot::forbidden(
+                "Request is outside the configured AWS IoT scope",
+            ));
+        }
+        if mqx_iot::logging::handles(&request.action) {
+            return match mqx_iot::logging::Control::parse(&request) {
+                Ok(control) => self.iot_logging_request(control, policy_target).await,
+                Err(error) => Ok(error),
+            };
+        }
+        if request.action == "TestInvokeAuthorizer" {
+            // The body carries device credentials; it must never enter Raft.
+            return Ok(crate::iot::invalid(
+                "TestInvokeAuthorizer requires the TLS invocation path",
+            ));
+        }
+        let wait = if request.action == "SendDirectMessage" {
+            match crate::iot::confirmation_timeout(&request) {
+                Ok(seconds) => seconds,
+                Err(error) => return Ok(error),
+            }
+        } else {
+            None
+        };
+        let pending = if let Some(wait) = wait {
+            let nonce = request.nonce;
+            let (sender, receiver) = oneshot::channel();
+            {
+                let mut runtime = self.0.runtime.lock().unwrap();
+                let std::collections::hash_map::Entry::Vacant(slot) =
+                    runtime.iot_confirmations.entry(nonce)
+                else {
+                    return Ok(mqx_iot::Response::error(
+                        500,
+                        "InternalFailureException",
+                        "Duplicate IoT request identifier",
+                    ));
+                };
+                slot.insert(Some(sender));
+            }
+            let registration = PendingIotConfirmation {
+                runtime: &self.0.runtime,
+                nonce,
+            };
+            Some((registration, receiver, wait))
+        } else {
+            None
+        };
+        let Reply::Iot(response) = self
+            .submit(Command::Iot(Box::new(request), policy_target))
+            .await?
+        else {
+            unreachable!("IoT command must return its response");
+        };
+        if (200..300).contains(&response.status)
+            && let Some((registration, receiver, wait)) = pending
+        {
+            return Ok(
+                if tokio::time::timeout(wait, receiver)
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                {
+                    crate::iot::direct_response(registration.nonce, true)
+                } else {
+                    mqx_iot::Response::error(
+                        504,
+                        "GatewayTimeoutException",
+                        "No delivery confirmation",
+                    )
+                },
+            );
+        }
+        Ok(*response)
+    }
+
+    /// Match a local AWS API credential against its attached IoT policies.
+    pub fn iot_allows(&self, target: &str, action: &str, resource: &str) -> bool {
+        let Some((region, account)) = self.0.config.startup().iot.as_ref() else {
+            return false;
+        };
+        if matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease()) {
+            return false;
+        }
+        self.read_state(|state| {
+            state.iot.as_ref().is_some_and(|store| {
+                store.accepts_namespace(region, account) && store.allows(target, action, resource)
+            })
+        })
+    }
+
+    /// Only the serving Raft leader (or standalone broker) may send a destination
+    /// challenge or external rule action.
+    pub fn iot_destination_serving(&self) -> bool {
+        !*self.0.shutdown.borrow()
+            && self.0.config.startup().iot.is_some()
+            && !matches!(&self.0.log, Log::Replicated(log) if
+                log.cluster.leader() != Some(log.owner.node) || !log.iot_has_lease())
+    }
+
+    pub fn iot_destination(&self, arn: &str) -> Option<mqx_iot::destinations::Snapshot> {
+        self.read_iot_egress(|store| store.destination(arn))
+    }
+
+    pub fn iot_destination_by_challenge(&self, digest: [u8; 32]) -> Option<String> {
+        self.read_iot_egress(|store| store.destination_by_challenge(digest))
+    }
+
+    /// `None` means this node no longer serves the head; leave it unacknowledged.
+    /// `Some(false)` means the committed head is permanently fenced.
+    pub fn iot_dispatch_allowed(&self, id: u64, binding: Option<[u8; 32]>) -> Option<bool> {
+        self.read_iot_egress(|store| store.dispatch_allowed(id, binding))
+    }
+
+    fn read_iot_egress<T>(&self, read: impl FnOnce(&mqx_iot::Store) -> Option<T>) -> Option<T> {
+        let (region, account) = self.0.config.startup().iot.as_ref()?;
+        self.read_state(|state| {
+            if !self.iot_destination_serving() {
+                return None;
+            }
+            let store = state
+                .iot
+                .as_deref()
+                .filter(|s| s.accepts_namespace(region, account))?;
+            read(store)
+        })
+    }
+
+    /// The server polls this head on the serving leader (or standalone).
+    /// Delivery is at least once: an external success can precede a lost ack.
+    pub fn iot_pending(&self) -> Option<(u64, mqx_iot::Dispatch)> {
+        self.read_iot_egress(|store| store.pending().map(|(id, item)| (id, item.clone())))
+    }
+
+    /// Acknowledge the replicated outbox head without dropping a successor.
+    pub async fn iot_complete(&self, id: u64) -> Result<(), BrokerError> {
+        let (region, account) = self
+            .0
+            .config
+            .startup()
+            .iot
+            .as_ref()
+            .ok_or(BrokerError::IotNamespaceMismatch)?;
+        self.submit(Command::IotComplete {
+            id,
+            region: region.clone(),
+            account: account.clone(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Resolve a peer certificate that the TLS transport has verified.
+    /// CONNECT admission re-checks active status and policies in Raft.
+    pub fn iot_certificate_target(&self, der: &[u8]) -> Option<String> {
+        self.iot_certificate_target_with_sni(der, false)
+    }
+
+    /// Resolve enrollment using SNI observed on the verified TLS session.
+    pub fn iot_certificate_target_with_sni(&self, der: &[u8], has_sni: bool) -> Option<String> {
+        let (region, account) = self.0.config.startup().iot.as_ref()?;
+        let now = self.now().as_secs();
+        self.read_state(|state| {
+            let store = state.iot.as_ref()?;
+            if !store.accepts_namespace(region, account) {
+                return None;
+            }
+            let id = store.active_certificate_id(der, now)?;
+            if !has_sni && store.device_requires_sni(id) {
+                return None;
+            }
+            Some(format!("arn:aws:iot:{region}:{account}:cert/{id}"))
+        })
+    }
+
+    /// Check a trusted WSS device principal before transport upgrade.
+    pub fn iot_device_active(&self, target: &str) -> bool {
+        let Some((region, account)) = self.0.config.startup().iot.as_ref() else {
+            return false;
+        };
+        if !target.starts_with(&format!("arn:aws:iot:{region}:{account}:cert/")) {
+            return false;
+        }
+        if matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease()) {
+            return false;
+        }
+        let now = self.now().as_secs();
+        self.read_state(|state| {
+            state.iot.as_ref().is_some_and(|store| {
+                store.accepts_namespace(region, account) && store.device_active(target, now)
+            })
+        })
+    }
+
+    /// Check the full local TLS binding against the applied IoT domain configuration.
+    pub fn iot_domain_enabled(&self, binding: &mqx_iot::domains::Binding) -> bool {
+        let Some((region, account)) = self.0.config.startup().iot.as_ref() else {
+            return false;
+        };
+        if *self.0.shutdown.borrow()
+            || matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease())
+        {
+            return false;
+        }
+        self.read_state(|state| {
+            state.iot.as_ref().is_some_and(|store| {
+                store.accepts_namespace(region, account) && store.domain_enabled(binding)
+            })
+        })
+    }
+
+    /// Used only after direct mTLS with the locally pinned JITR trust anchor.
+    pub fn iot_jitr_admission(
+        &self,
+        ca_id: &str,
+        der: &[u8],
+    ) -> mqx_iot::certificates::jitr::Admission {
+        use mqx_iot::certificates::jitr::Admission;
+        let Some((region, account)) = self.0.config.startup().iot.as_ref() else {
+            return Admission::Denied;
+        };
+        if *self.0.shutdown.borrow()
+            || matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease())
+        {
+            return Admission::Denied;
+        }
+        let now = self.now().as_secs();
+        self.read_state(|state| {
+            state.iot.as_ref().map_or(Admission::Denied, |store| {
+                store.jitr_admission(ca_id, der, now, region, account)
+            })
+        })
+    }
+
+    pub async fn iot_jitr(
+        &self,
+        ca_id: &str,
+        der: &[u8],
+        domain: Option<&mqx_iot::domains::Binding>,
+    ) -> Result<(), BrokerError> {
+        self.submit(Command::IotJitr(
+            Box::new(mqx_iot::certificates::jitr::Attempt {
+                ca_id: ca_id.into(),
+                leaf_der: der.into(),
+            }),
+            domain.cloned().map(Box::new),
+            self.now(),
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Read settings for a signed UpdateDomainConfiguration request.
+    pub fn iot_domain_binding(&self, name: &str) -> Option<mqx_iot::domains::Binding> {
+        let (region, account) = self.0.config.startup().iot.as_ref()?;
+        if *self.0.shutdown.borrow()
+            || matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease())
+        {
+            return None;
+        }
+        self.read_state(|state| {
+            let store = state.iot.as_ref()?;
+            if !store.accepts_namespace(region, account) {
+                return None;
+            }
+            store.domain_binding(name).cloned()
+        })
+    }
+
+    /// Authorize one role-alias grant for a transport-verified peer certificate.
+    pub fn iot_role_alias_grant(
+        &self,
+        der: &[u8],
+        thing: Option<&str>,
+        alias: &str,
+        has_sni: bool,
+    ) -> Option<mqx_iot::role_aliases::Grant> {
+        let (region, account) = self.0.config.startup().iot.as_ref()?;
+        if *self.0.shutdown.borrow()
+            || matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease())
+        {
+            return None;
+        }
+        let now = self.now().as_secs();
+        self.read_state(|state| {
+            state
+                .iot
+                .as_ref()?
+                .role_alias_grant(der, thing, alias, now, region, account, has_sni)
+        })
+    }
+
+    pub(super) fn iot_delivery_allowed(
+        &self,
+        lease: &Lease,
+        message: &crate::inbox::Message,
+    ) -> bool {
+        if matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease()) {
+            return false;
+        }
+        let now = self.now();
+        self.read_state(|state| state.iot_delivery_allowed(lease, message, now))
+    }
+
+    pub(super) fn with_iot_delivery<R>(
+        &self,
+        lease: &Lease,
+        message: &crate::inbox::Message,
+        write: impl FnOnce() -> R,
+    ) -> Option<R> {
+        if matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease()) {
+            return None;
+        }
+        let now = self.now();
+        // Do not release the state lock between the policy/epoch fence and the
+        // first nonblocking transport write. Pending writes recheck on poll.
+        self.read_state(|state| state.iot_delivery_allowed(lease, message, now).then(write))
+    }
+
+    pub(super) async fn iot_transient_ack(
+        &self,
+        lease: &Lease,
+        nonce: [u8; 16],
+    ) -> Result<(), BrokerError> {
+        self.submit(Command::IotTransientAck(lease.clone(), nonce))
+            .await?;
+        Ok(())
     }
 
     /// Whether this replica has MQTT state that would fence a migration.
@@ -602,6 +983,12 @@ impl Broker {
     /// Run once before accepting connections. Cluster imports publish the
     /// image through the replicated log and apply it atomically.
     pub async fn restore_persistence(&self, state: PersistentState) -> Result<bool, BrokerError> {
+        if !crate::iot::compatible_namespace(
+            state.iot.as_deref(),
+            self.0.config.startup().iot.as_ref(),
+        ) {
+            return Err(BrokerError::IotNamespaceMismatch);
+        }
         match &self.0.log {
             Log::Local { .. } => {
                 let mut runtime = self.0.runtime.lock().unwrap();
@@ -825,7 +1212,9 @@ impl Broker {
                     Reply::Full => return Ok(ClaimResult::Full),
                     Reply::StoragePressure => return Ok(ClaimResult::StoragePressure),
                     Reply::Stale => return Ok(ClaimResult::Stale),
-                    Reply::DynamicSecurityChanged => return Ok(ClaimResult::Unauthorized),
+                    Reply::Unauthorized | Reply::DynamicSecurityChanged => {
+                        return Ok(ClaimResult::Unauthorized);
+                    }
                     _ => unreachable!(),
                 };
                 let live = Arc::new(Live::new(
@@ -890,7 +1279,7 @@ impl Broker {
                         pending.take();
                         return Ok(ClaimResult::StoragePressure);
                     }
-                    Reply::DynamicSecurityChanged => {
+                    Reply::Unauthorized | Reply::DynamicSecurityChanged => {
                         pending.take();
                         return Ok(ClaimResult::Unauthorized);
                     }
@@ -1038,6 +1427,37 @@ impl Broker {
         Ok(Some((applied, reply)))
     }
 
+    fn receive_operation(
+        &self,
+        publication: Publication,
+        admitted: bool,
+        birth: bool,
+    ) -> Result<Operation, BrokerError> {
+        if let Some(scope) = &self.0.config.startup().iot
+            && crate::iot::service_thing(&publication.packet.topic).is_some()
+        {
+            let scope = Box::new(crate::iot::MqttScope::new(scope)?);
+            return Ok(Operation::IotReceive(publication, admitted, scope));
+        }
+        Ok(Operation::receive(publication, admitted, birth))
+    }
+
+    pub(super) async fn forward_admitted(
+        &self,
+        live: &Live,
+        message: Arc<crate::inbox::Message>,
+        now: Duration,
+    ) -> Result<Reply, BrokerError> {
+        let operation = if let Some(scope) = &self.0.config.startup().iot
+            && crate::iot::service_thing(&message.topic).is_some()
+        {
+            Operation::IotForward(message, now, Box::new(crate::iot::MqttScope::new(scope)?))
+        } else {
+            Operation::Forward(message, now)
+        };
+        self.act(live, operation).await
+    }
+
     pub(super) async fn receive(
         &self,
         live: &Live,
@@ -1064,8 +1484,11 @@ impl Broker {
                 .forward_fast(log, live, index, route, publication)
                 .await;
         }
-        self.act(live, Operation::receive(publication, admitted_local, birth))
-            .await
+        self.act(
+            live,
+            self.receive_operation(publication, admitted_local, birth)?,
+        )
+        .await
     }
 
     // Only a publisher with no possible self-delivery may aggregate PUBACKs:
@@ -1194,7 +1617,7 @@ impl Broker {
                 if log.flush_fast(live, &mut fast, &mut responses).await? {
                     return Ok(responses);
                 }
-                durable.push(Operation::receive(publication, local, birth));
+                durable.push(self.receive_operation(publication, local, birth)?);
             }
         }
         if log.flush_fast(live, &mut fast, &mut responses).await? {
@@ -1239,7 +1662,7 @@ impl Broker {
                         let admitted =
                             publication.packet.qos == QoS::AtLeastOnce && live.inbox.is_some();
                         let birth = sparkplug_aware && publication.sparkplug_birth();
-                        let operation = Operation::receive(publication, admitted, birth);
+                        let operation = self.receive_operation(publication, admitted, birth)?;
                         let reply = runtime.apply_local(
                             Command::Act(live.lease.clone(), operation),
                             &self.0.config,
@@ -1392,6 +1815,11 @@ impl Broker {
     }
 
     pub(super) async fn next_outbound(&self, live: &Live) -> Result<Option<Outbound>, BrokerError> {
+        if self.0.config.startup().iot.is_some()
+            && let Some(packet) = live.pop_reserved()?
+        {
+            return Ok(Some(packet));
+        }
         if let Some(inbox) = &live.inbox {
             let mut inbox = inbox.lock().unwrap();
             let now = self.now();
@@ -1476,15 +1904,42 @@ impl Broker {
         }
     }
 
+    pub(super) async fn iot_connect_failed(
+        &self,
+        id: Arc<str>,
+        target: Arc<str>,
+        event: LifecycleConnect,
+    ) -> Result<(), BrokerError> {
+        self.submit(Command::IotConnectFailed {
+            id,
+            target,
+            event: Box::new(event),
+            now: self.now(),
+        })
+        .await?;
+        Ok(())
+    }
+
     pub(super) async fn detach(
         &self,
         lease: Lease,
         graceful: bool,
         expiry: Option<u32>,
     ) -> Result<(), BrokerError> {
+        self.detach_with_lifecycle(lease, graceful, expiry, None)
+            .await
+    }
+
+    pub(super) async fn detach_with_lifecycle(
+        &self,
+        lease: Lease,
+        graceful: bool,
+        expiry: Option<u32>,
+        lifecycle: Option<LifecycleEnd>,
+    ) -> Result<(), BrokerError> {
         match &self.0.log {
             Log::Local { .. } => {
-                self.detach_local(lease, graceful, expiry);
+                self.detach_local(lease, graceful, expiry, lifecycle);
                 Ok(())
             }
             Log::Replicated(log) => {
@@ -1494,6 +1949,7 @@ impl Broker {
                     graceful,
                     expiry,
                     now: self.now(),
+                    lifecycle,
                     retry: false,
                     from_snapshot: false,
                 };
@@ -1519,7 +1975,7 @@ impl Broker {
 
     pub(super) fn detach_cancelled(&self, lease: Lease, graceful: bool, expiry: Option<u32>) {
         if let Log::Local { .. } = self.0.log {
-            self.detach_local(lease, graceful, expiry);
+            self.detach_local(lease, graceful, expiry, None);
         } else {
             let mut runtime = self.0.runtime.lock().unwrap();
             if runtime.remove_live(lease.epoch).is_some() {
@@ -1534,21 +1990,24 @@ impl Broker {
             graceful,
             expiry,
             now,
+            lifecycle,
             ..
         } = disconnect;
         self.submit(Command::Act(
             lease,
-            Operation::Disconnect {
-                graceful,
-                now,
-                expiry,
-            },
+            lifecycle_disconnect_operation(graceful, now, expiry, lifecycle),
         ))
         .await?;
         Ok(())
     }
 
-    fn detach_local(&self, lease: Lease, graceful: bool, expiry: Option<u32>) {
+    fn detach_local(
+        &self,
+        lease: Lease,
+        graceful: bool,
+        expiry: Option<u32>,
+        lifecycle: Option<LifecycleEnd>,
+    ) {
         let mut runtime = self.0.runtime.lock().unwrap();
         if runtime.remove_live(lease.epoch).is_none() {
             return;
@@ -1556,11 +2015,7 @@ impl Broker {
         runtime.apply_local(
             Command::Act(
                 lease,
-                Operation::Disconnect {
-                    graceful,
-                    now: self.now(),
-                    expiry,
-                },
+                lifecycle_disconnect_operation(graceful, self.now(), expiry, lifecycle),
             ),
             &self.0.config,
             None,
@@ -1588,6 +2043,12 @@ impl Broker {
 }
 
 impl ReplicatedLog {
+    fn iot_has_lease(&self) -> bool {
+        self.iot_membership
+            .as_ref()
+            .is_some_and(|membership| membership.lease_valid_until().is_some())
+    }
+
     fn clock_anchor(&self) -> Option<ClockAnchor> {
         *self.clock.borrow()
     }
@@ -1792,6 +2253,12 @@ impl ReplicatedLog {
             | Command::InitDynamicSecurity(_)
             | Command::ReloadLimits(_)
             | Command::StoragePressure { .. }
+            | Command::Iot(..)
+            | Command::IotLogging(..)
+            | Command::IotProvisionAdmin(..)
+            | Command::IotProvisionDevice(..)
+            | Command::IotJitr(..)
+            | Command::IotAuthorizerPublish(..)
             | Command::ImportPersistence {
                 finish: Some(_), ..
             } => true,
@@ -1802,7 +2269,16 @@ impl ReplicatedLog {
         // Cluster::submit follows definitive redirects, but never retries an
         // ambiguous write. Propagation closes the MQTT connection on uncertainty.
         let started = Instant::now();
-        let applied = self.cluster.submit(command).await;
+        let applied = if matches!(&command, Command::IotLogging(_, Some(_), _)) {
+            // The prior local binding check must never survive a redirect.
+            match self.cluster.submit_if_leader(command).await {
+                Ok(Some(applied)) => Ok(applied),
+                Ok(None) => return Ok(Reply::Iot(Box::new(iot_logging::not_logging_leader()))),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.cluster.submit(command).await
+        };
         self.proposal_latency.record(started.elapsed());
         let applied = applied?;
         self.wait_applied(applied.index).await?;
@@ -2278,6 +2754,7 @@ impl Runtime {
                 graceful,
                 expiry,
                 now,
+                lifecycle: None,
                 retry: true,
                 from_snapshot,
             },
@@ -2385,6 +2862,36 @@ impl Runtime {
                         if first {
                             live.ready.notify_one();
                         }
+                    }
+                }
+                Effect::IotDirect { owner, packet } => {
+                    let Some(live) = self.live.get(&owner) else {
+                        continue;
+                    };
+                    let mut outbox = live.outbox.lock().unwrap();
+                    let maximum = if config.max_queued_messages == 0 {
+                        32
+                    } else {
+                        config.max_queued_messages.min(32)
+                    };
+                    if outbox.interrupted || outbox.packets.len() >= maximum {
+                        continue;
+                    }
+                    outbox.packets.push_back(Outbound::Publish {
+                        delivery: packet,
+                        id: None,
+                        dup: false,
+                    });
+                    drop(outbox);
+                    live.ready.notify_one();
+                }
+                Effect::IotDirectAck(nonce) => {
+                    if let Some(waiter) = self
+                        .iot_confirmations
+                        .get_mut(&nonce)
+                        .and_then(Option::take)
+                    {
+                        let _ = waiter.send(());
                     }
                 }
                 Effect::Takeover(owner) => {
@@ -2499,6 +3006,27 @@ impl LocalLog {
 
 fn report_drop(id: &str) {
     tracing::info!("Outgoing messages are being dropped for client {id}.");
+}
+
+fn lifecycle_disconnect_operation(
+    graceful: bool,
+    now: Duration,
+    expiry: Option<u32>,
+    lifecycle: Option<LifecycleEnd>,
+) -> Operation {
+    match lifecycle {
+        Some(reason) => Operation::IotLifecycleDisconnect {
+            graceful,
+            now,
+            expiry,
+            reason,
+        },
+        None => Operation::Disconnect {
+            graceful,
+            now,
+            expiry,
+        },
+    }
 }
 
 fn new_token() -> Result<[u8; 16], BrokerError> {
@@ -3119,6 +3647,7 @@ mod tests {
             security: 0,
             dynamic_security: None,
             external: None,
+            device_target: None,
         });
         broker.0.runtime.lock().unwrap().deliver(
             live.lease.epoch,
@@ -3182,6 +3711,7 @@ mod tests {
                 security: 0,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             clean_start: true,
             bridge: false,
@@ -3192,6 +3722,8 @@ mod tests {
             internal_bridge: None,
             dynamic_security_revision: None,
             verdicts: Vec::new(),
+            username_verified: false,
+            iot_authorization: None,
         };
         let ClaimResult::Accepted(live, false) =
             broker.claim(&security, claim("old"), None).await.unwrap()
@@ -3242,6 +3774,7 @@ mod tests {
             security: 0,
             dynamic_security: None,
             external: None,
+            device_target: None,
         });
         let payload = Arc::downgrade(&message);
         let id = PacketId::new(1);
@@ -3315,6 +3848,7 @@ mod tests {
                     security: 0,
                     dynamic_security: None,
                     external: None,
+                    device_target: None,
                 },
                 clean_start: !persistent,
                 bridge: false,
@@ -3325,6 +3859,8 @@ mod tests {
                 internal_bridge: None,
                 dynamic_security_revision: None,
                 verdicts: Vec::new(),
+                username_verified: false,
+                iot_authorization: None,
             };
             let ClaimResult::Accepted(publisher, false) =
                 broker.claim(&security, claim("pub"), None).await.unwrap()
@@ -3443,6 +3979,7 @@ mod tests {
                 security: 0,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             clean_start,
             bridge: false,
@@ -3453,6 +3990,8 @@ mod tests {
             internal_bridge: None,
             dynamic_security_revision: None,
             verdicts: Vec::new(),
+            username_verified: false,
+            iot_authorization: None,
         };
         let ClaimResult::Accepted(sink, false) = broker
             .claim(&security, claim("sink", false), None)
@@ -3599,6 +4138,7 @@ mod tests {
                 security: 0,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             clean_start: true,
             bridge: false,
@@ -3609,6 +4149,8 @@ mod tests {
             internal_bridge: None,
             dynamic_security_revision: None,
             verdicts: Vec::new(),
+            username_verified: false,
+            iot_authorization: None,
         };
         let ClaimResult::Accepted(publisher, false) =
             origin.claim(&security, claim("pub"), None).await.unwrap()
@@ -3847,6 +4389,7 @@ mod tests {
                 security: 0,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             clean_start: true,
             bridge: false,
@@ -3863,6 +4406,8 @@ mod tests {
             internal_bridge: None,
             dynamic_security_revision: None,
             verdicts: Vec::new(),
+            username_verified: false,
+            iot_authorization: None,
         };
         let ClaimResult::Accepted(old, false) = broker
             .claim(&security, claim("offline"), None)

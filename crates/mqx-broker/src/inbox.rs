@@ -7,22 +7,44 @@ use std::{
 use bytes::Bytes;
 use mqx_codec::v5::Property;
 use mqx_codec::{PacketId, QoS};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 
 use crate::{
     BrokerConfig,
     persistence::{PersistentOutgoing, PersistentSession},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Publisher {
     pub(crate) id: Arc<str>,
     pub(crate) username: Option<Arc<str>>,
     pub(crate) security: u64,
     #[serde(default)]
     pub(crate) dynamic_security: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) external: Option<(u32, mqx_auth::external::Binding)>,
+    #[serde(default)]
+    pub(crate) device_target: Option<Arc<str>>,
+}
+
+impl Serialize for Publisher {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let device = self.device_target.is_some();
+        let external = device || self.external.is_some();
+        let mut publisher = serializer
+            .serialize_struct("Publisher", 4 + usize::from(external) + usize::from(device))?;
+        publisher.serialize_field("id", &self.id)?;
+        publisher.serialize_field("username", &self.username)?;
+        publisher.serialize_field("security", &self.security)?;
+        publisher.serialize_field("dynamic_security", &self.dynamic_security)?;
+        if external {
+            publisher.serialize_field("external", &self.external)?;
+        }
+        if device {
+            publisher.serialize_field("device_target", &self.device_target)?;
+        }
+        publisher.end()
+    }
 }
 
 pub(crate) const MAX_MESSAGE_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
@@ -73,6 +95,7 @@ impl Message {
                 security: 0,
                 dynamic_security: None,
                 external: None,
+                device_target: None,
             },
             topic: topic.into_boxed_str(),
             payload: self.payload.clone(),
@@ -174,6 +197,7 @@ pub(crate) enum Ack {
     Rejected,
     Dropped,
     Expired,
+    PublishRefused,
 }
 
 impl Ack {
@@ -182,7 +206,11 @@ impl Ack {
     pub(crate) fn counts_for_persistence(self) -> bool {
         matches!(
             self,
-            Self::Acknowledged | Self::Completed | Self::Rejected | Self::Expired
+            Self::Acknowledged
+                | Self::PublishRefused
+                | Self::Completed
+                | Self::Rejected
+                | Self::Expired
         )
     }
 }
@@ -377,7 +405,10 @@ impl Inbox {
                 .map(|entry| (entry, false))
                 .chain(self.queued.iter().map(|entry| (entry, true)))
                 .filter_map(|(entry, queued)| {
-                    let delivery = entry.delivery.as_ref().filter(|d| !d.message.expired(now));
+                    let delivery = entry.delivery.as_ref().filter(|d| {
+                        d.message.source.id.as_ref() != crate::iot::DIRECT_SOURCE
+                            && !d.message.expired(now)
+                    });
                     let release = entry.is_release();
                     if delivery.is_none() && !release {
                         return None;
@@ -986,6 +1017,14 @@ impl Inbox {
         self.acknowledge(id, kind, config, true)
     }
 
+    pub(crate) fn iot_direct_nonce(&self, id: PacketId) -> Option<[u8; 16]> {
+        let entry = self
+            .in_flight
+            .iter()
+            .find(|entry| entry.id == Some(id) && entry.phase == Phase::AwaitAck)?;
+        crate::iot::direct_nonce(&entry.delivery.as_ref()?.message)
+    }
+
     pub(crate) fn in_flight(&self, id: PacketId) -> bool {
         self.in_flight.iter().any(|entry| entry.id == Some(id))
     }
@@ -1023,7 +1062,10 @@ impl Inbox {
         // lib/handle_pubackcomp.c: even unknown ACK/COMP returns send quota.
         // database.c: oversize drops and negative PUBREC remove the message
         // without returning this quota for the current connection.
-        if matches!(kind, Ack::Acknowledged | Ack::Completed) {
+        if matches!(
+            kind,
+            Ack::Acknowledged | Ack::PublishRefused | Ack::Completed
+        ) {
             self.send_used = self.send_used.saturating_sub(1);
         }
         if let Some(index) = self.in_flight.iter().position(|entry| entry.id == Some(id)) {
@@ -1155,7 +1197,7 @@ impl Inbox {
     // db__expire_all_messages prunes both directions on reconnection.
     pub(crate) fn resume(
         &mut self,
-        mut allowed: impl FnMut(&str, bool) -> bool,
+        mut allowed: impl FnMut(&Message, bool) -> bool,
         config: &BrokerConfig,
         now: Duration,
     ) {
@@ -1168,7 +1210,7 @@ impl Inbox {
             let allowed = entry
                 .delivery
                 .as_ref()
-                .is_none_or(|delivery| allowed(&delivery.message.topic, false));
+                .is_none_or(|delivery| allowed(&delivery.message, false));
             if !allowed {
                 self.flight_stats.change(entry, false);
                 if let Some(id) = entry.id {
@@ -1181,7 +1223,7 @@ impl Inbox {
             let allowed = entry
                 .delivery
                 .as_ref()
-                .is_none_or(|delivery| allowed(&delivery.message.topic, false));
+                .is_none_or(|delivery| allowed(&delivery.message, false));
             if !allowed {
                 self.queue_stats.change(entry, false);
                 if let Some(id) = entry.id {
@@ -1197,7 +1239,7 @@ impl Inbox {
             let Some(message) = &entry.message else {
                 return true;
             };
-            let allowed = allowed(&message.topic, true);
+            let allowed = allowed(message, true);
             if !allowed {
                 self.incoming_bytes -= message.payload.len();
             }
@@ -1359,7 +1401,7 @@ fn ack_entry(entry: &mut Outgoing, kind: Ack) -> bool {
             entry.phase = Phase::AwaitComp;
             true
         }
-        Ack::Acknowledged => entry.qos() == QoS::AtLeastOnce,
+        Ack::Acknowledged | Ack::PublishRefused => entry.qos() == QoS::AtLeastOnce,
         Ack::Completed => entry.qos() == QoS::ExactlyOnce && entry.phase == Phase::AwaitComp,
         Ack::Rejected => entry.qos() == QoS::ExactlyOnce && entry.phase == Phase::AwaitRec,
         Ack::Dropped => true,
@@ -1381,6 +1423,7 @@ mod tests {
                     security: 0,
                     dynamic_security: None,
                     external: None,
+                    device_target: None,
                 },
                 topic: "topic".into(),
                 payload: Bytes::from_static(bytes),

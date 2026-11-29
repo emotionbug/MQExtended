@@ -125,6 +125,7 @@ impl State {
                     security: 0,
                     dynamic_security: None,
                     external: None,
+                    device_target: None,
                 },
                 topic: DYNSEC_RESPONSE_TOPIC.into(),
                 payload: Bytes::from(result.response),
@@ -159,6 +160,8 @@ impl State {
             self.dynamic_security.as_ref(),
             &self.external_plugins,
             &self.verdicts,
+            self.iot.as_deref().zip(self.config.iot.as_ref()),
+            self.iot_authorizers.as_deref(),
             VerdictContext::new(now),
         );
         for (id, session) in &mut self.sessions {

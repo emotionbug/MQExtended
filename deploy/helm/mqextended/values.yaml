@@ -15,8 +15,9 @@ rollout:
 qos1ReplayBatch: {}
 # Disable Nagle on accepted TCP connections. Small frames may use more packets.
 setTcpNoDelay: false
-# Global mosquitto.conf overrides, e.g. {retain_max_age: 30d} for shorter
-# retained replay. No setting extends the broker's 90-day message lifetime.
+# Typed broker JSON overrides (YAML booleans, integers and duration strings).
+# For example, {retain_max_age: 30d} shortens retained replay. No override
+# extends the broker's 90-day message lifetime.
 brokerOptions: {}
 
 image:

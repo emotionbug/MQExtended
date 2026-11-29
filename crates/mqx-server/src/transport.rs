@@ -8,9 +8,11 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
+use mqx_broker::Broker;
+use mqx_iot::domains::Binding as DomainBinding;
 use mqx_proxy::{ProxyAddresses, ProxyInfo, ProxyOptions, read_proxy_header};
 use mqx_ws::WsOptions;
-use openssl::ssl::Ssl;
+use openssl::ssl::{NameType, Ssl};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::{
@@ -20,7 +22,8 @@ use tokio::{
 use tokio_openssl::SslStream;
 
 use crate::{
-    CertIdentity, TlsConfig,
+    CertIdentity, TlsConfig, iot_domains,
+    iot_websocket::IotWebsocket,
     tls::{self, ListenerAcceptor},
 };
 
@@ -90,7 +93,7 @@ impl ConnectionStream {
         }
     }
 
-    fn layered(stream: impl TransportIo + 'static) -> Self {
+    pub(crate) fn layered(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
         Self(Stream::Layered(Box::new(stream)))
     }
 }
@@ -218,6 +221,14 @@ pub(crate) enum NegotiationError {
     Tls(#[source] io::Error),
     #[error("WebSocket handshake failed: {0}")]
     Websocket(#[from] mqx_ws::WsError),
+    #[error("AWS IoT WebSocket requires direct TLS and an active IoT broker")]
+    IotWebsocketUnavailable,
+    #[error("AWS IoT custom authorizer requires direct TLS with the configured SNI and protocol")]
+    IotAuthorizerUnavailable,
+    #[error("AWS IoT domain requires a matching active TLS binding")]
+    IotDomainUnavailable,
+    #[error("AWS IoT JITR did not admit this MQTT connection")]
+    IotJitrUnavailable,
 }
 
 pub(crate) fn plain_identity(tls: &TlsConfig) -> CertIdentity {
@@ -264,39 +275,113 @@ fn log_proxy_rejection(options: ProxyOptions, error: &mqx_proxy::ProxyError) {
 /// TLS session this listener terminated itself.
 pub(crate) type Negotiated = (ConnectionStream, CertIdentity, Option<(String, String)>);
 
+pub(crate) enum IotSni<'a> {
+    Bound(&'a DomainBinding),
+    Unbound(&'a [DomainBinding]),
+}
+
+pub(crate) async fn negotiate_iot_websocket(
+    stream: TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    options: &WsOptions,
+    auth: &IotWebsocket,
+    broker: &Broker,
+    sni: IotSni<'_>,
+) -> Result<Negotiated, NegotiationError> {
+    // Signed listeners do not run the standard PROXY or certificate identity path.
+    let stream = match sni {
+        IotSni::Bound(binding) => iot_domains::accept(&acceptor, binding, broker, stream).await,
+        IotSni::Unbound(catalog) => iot_domains::accept_unbound(&acceptor, catalog, stream).await,
+    }
+    .map_err(NegotiationError::Tls)?;
+    let session = stream
+        .get_ref()
+        .1
+        .negotiated_cipher_suite()
+        .and_then(tls::rustls_session);
+    let (stream, identity) = mqx_ws::accept_checked(stream, options, |target, headers| {
+        if matches!(sni, IotSni::Bound(binding) if !broker.iot_domain_enabled(binding)) {
+            return None;
+        }
+        auth.authenticate(broker, target, headers)
+    })
+    .await?;
+    Ok((ConnectionStream::layered(stream), identity, session))
+}
+
+pub(crate) async fn negotiate_iot_mqtt(
+    stream: TcpStream,
+    acceptor: tokio_rustls::TlsAcceptor,
+    tls: &TlsConfig,
+    sni: IotSni<'_>,
+    broker: &Broker,
+    jitr: Option<&crate::iot_jitr::Gate>,
+) -> Result<Negotiated, NegotiationError> {
+    let (stream, binding) = match sni {
+        IotSni::Bound(binding) => (
+            iot_domains::accept(&acceptor, binding, broker, stream).await,
+            Some(binding),
+        ),
+        IotSni::Unbound(catalog) => (
+            iot_domains::accept_unbound(&acceptor, catalog, stream).await,
+            None,
+        ),
+    };
+    let stream = stream.map_err(NegotiationError::Tls)?;
+    match (jitr, tls.aws_iot_jitr.as_ref()) {
+        (Some(gate), Some(settings)) => {
+            if !gate
+                .admit(stream.get_ref().1, settings, binding, broker)
+                .await
+            {
+                return Err(NegotiationError::IotJitrUnavailable);
+            }
+        }
+        (None, None) => {}
+        _ => return Err(NegotiationError::IotJitrUnavailable),
+    }
+    let (identity, session) = rustls_details(tls, stream.get_ref().1);
+    Ok((ConnectionStream::layered(stream), identity, session))
+}
+
+fn rustls_details(
+    tls: &TlsConfig,
+    connection: &rustls::ServerConnection,
+) -> (CertIdentity, Option<(String, String)>) {
+    let certificate = connection
+        .peer_certificates()
+        .and_then(|chain| chain.first());
+    let identity = tls::identity(
+        tls,
+        certificate.map(AsRef::as_ref),
+        connection.server_name().is_some(),
+    );
+    let session = connection
+        .negotiated_cipher_suite()
+        .and_then(tls::rustls_session);
+    (identity, session)
+}
+
+pub(crate) struct Layers<'a> {
+    pub(crate) acceptor: Option<ListenerAcceptor>,
+    pub(crate) tls: &'a TlsConfig,
+    pub(crate) ws: Option<&'a WsOptions>,
+    pub(crate) reserved: &'a [DomainBinding],
+}
+
 pub(crate) async fn negotiate(
     stream: SocketStream,
     peer: &mut PeerAddress<'_>,
     proxy: Option<ProxyOptions>,
-    acceptor: Option<ListenerAcceptor>,
-    tls: &TlsConfig,
-    ws: Option<&WsOptions>,
+    layers: Layers<'_>,
 ) -> Result<Option<Negotiated>, NegotiationError> {
     match stream {
         SocketStream::Tcp(stream) => {
-            negotiate_stream(
-                stream,
-                ConnectionStream::tcp,
-                peer,
-                proxy,
-                acceptor,
-                tls,
-                ws,
-            )
-            .await
+            negotiate_stream(stream, ConnectionStream::tcp, peer, proxy, layers).await
         }
         #[cfg(unix)]
         SocketStream::Unix(stream) => {
-            negotiate_stream(
-                stream,
-                ConnectionStream::unix,
-                peer,
-                proxy,
-                acceptor,
-                tls,
-                ws,
-            )
-            .await
+            negotiate_stream(stream, ConnectionStream::unix, peer, proxy, layers).await
         }
     }
 }
@@ -306,11 +391,9 @@ async fn negotiate_stream<S: TransportIo + 'static>(
     plain: impl FnOnce(S) -> ConnectionStream,
     peer: &mut PeerAddress<'_>,
     proxy: Option<ProxyOptions>,
-    acceptor: Option<ListenerAcceptor>,
-    tls: &TlsConfig,
-    ws: Option<&WsOptions>,
+    layers: Layers<'_>,
 ) -> Result<Option<Negotiated>, NegotiationError> {
-    let mut identity = plain_identity(tls);
+    let mut identity = plain_identity(layers.tls);
     let prefix = if let Some(options) = proxy {
         let (info, prefix) = read_proxy_header(&mut stream, options)
             .await
@@ -350,42 +433,34 @@ async fn negotiate_stream<S: TransportIo + 'static>(
     };
 
     let mut session = None;
-    let stream = if acceptor.is_none() && ws.is_none() && prefix.is_empty() {
+    let stream = if layers.acceptor.is_none() && layers.ws.is_none() && prefix.is_empty() {
         plain(stream)
     } else if prefix.is_empty() {
-        upgrade(stream, acceptor, tls, ws, &mut identity, &mut session).await?
+        upgrade(stream, layers, &mut identity, &mut session).await?
     } else {
         let stream = Replay { stream, prefix };
-        upgrade(stream, acceptor, tls, ws, &mut identity, &mut session).await?
+        upgrade(stream, layers, &mut identity, &mut session).await?
     };
     Ok(Some((stream, identity, session)))
 }
 
 async fn upgrade<S: TransportIo + 'static>(
     stream: S,
-    acceptor: Option<ListenerAcceptor>,
-    tls: &TlsConfig,
-    ws: Option<&WsOptions>,
+    Layers {
+        acceptor,
+        tls,
+        ws,
+        reserved,
+    }: Layers<'_>,
     identity: &mut CertIdentity,
     session: &mut Option<(String, String)>,
 ) -> Result<ConnectionStream, NegotiationError> {
     match acceptor {
         Some(ListenerAcceptor::Rustls(acceptor)) => {
-            let stream = acceptor
-                .accept(stream)
+            let stream = iot_domains::accept_unbound(&acceptor, reserved, stream)
                 .await
                 .map_err(NegotiationError::Tls)?;
-            let certificate = stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|chain| chain.first());
-            *identity = tls::identity(tls, certificate.map(AsRef::as_ref));
-            *session = stream
-                .get_ref()
-                .1
-                .negotiated_cipher_suite()
-                .and_then(tls::rustls_session);
+            (*identity, *session) = rustls_details(tls, stream.get_ref().1);
             upgrade_websocket(stream, ws).await
         }
         Some(ListenerAcceptor::OpenSsl(context)) => {
@@ -396,13 +471,17 @@ async fn upgrade<S: TransportIo + 'static>(
                 .accept()
                 .await
                 .map_err(|error| NegotiationError::Tls(io::Error::other(error)))?;
+            let sni = stream.ssl().servername(NameType::HOST_NAME);
+            if iot_domains::reserved(sni, reserved) {
+                return Err(NegotiationError::IotDomainUnavailable);
+            }
             let certificate = stream
                 .ssl()
                 .peer_certificate()
                 .map(|cert| cert.to_der())
                 .transpose()
                 .map_err(tls_error)?;
-            *identity = tls::identity(tls, certificate.as_deref());
+            *identity = tls::identity(tls, certificate.as_deref(), sni.is_some());
             // src/handle_connect.c: SSL_get_cipher_version and SSL_get_cipher_name.
             *session = stream
                 .ssl()
