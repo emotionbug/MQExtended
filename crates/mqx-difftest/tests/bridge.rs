@@ -20,6 +20,11 @@ const RESPONSE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 const ANONYMOUS: &str = "allow_anonymous true\n";
 const PERSISTENT: &str = "allow_anonymous true\npersistence true\npersistence_file bridge.db\n";
+// Cluster-only scenarios don't need the reference broker's $SYS wakeup tick.
+// Keep the debug CONNECT diagnostic used by bridge_owner without enabling
+// synchronous Raft trace logging on the same disk as the test WALs.
+const CLUSTER_BRIDGE_PRELUDE: &str = "sys_interval 0\nlog_type error\nlog_type warning\n\
+    log_type notice\nlog_type information\nlog_type debug\n";
 const VERSIONS: [Version; 2] = [Version::V311, Version::V5];
 const BRIDGE_OPTS: u8 = 0x0c; // No Local and Retain As Published
 const PING: &[u8] = &[0xc0, 0];
@@ -66,8 +71,18 @@ fn bridge_config(version: Version, addr: SocketAddr, options: &str, topics: &str
     // bridge.c: bridge_check schedules a retry once. An earlier event can
     // wake the reference mux before its retry is due without rearming that
     // timer. Give the reference loop a regular tick independent of traffic.
+    bridge_config_with_prelude("sys_interval 1\n", version, addr, options, topics)
+}
+
+fn bridge_config_with_prelude(
+    prelude: &str,
+    version: Version,
+    addr: SocketAddr,
+    options: &str,
+    topics: &str,
+) -> String {
     format!(
-        "sys_interval 1\nconnection bridge_sample\naddress {addr}\nbridge_protocol_version {}\n{options}{topics}",
+        "{prelude}connection bridge_sample\naddress {addr}\nbridge_protocol_version {}\n{options}{topics}",
         version.directive()
     )
 }
@@ -818,22 +833,23 @@ fn connack_receive_maximum_applies_to_publications_accepted_during_the_handshake
     });
 }
 
-// Cluster variant: another node accepts the publication while the bridge
-// owner awaits CONNACK, which then lowers Receive Maximum. The remote sees
-// the message once, from the one node that dialled it.
+// The writer uses a different node from the bridge owner. The remote sees
+// each publication once even when the first is accepted before a CONNACK
+// that lowers Receive Maximum.
 #[test]
 #[ignore = "requires cluster-enabled mqextended"]
 fn cluster_bridge_delivers_publications_accepted_while_waiting_for_connack_once() {
     let topic = "bridge/handshake";
     let mut remote = Remote::bind();
-    let bridge = bridge_config(
+    let bridge = bridge_config_with_prelude(
+        CLUSTER_BRIDGE_PRELUDE,
         Version::V5,
         remote.addr(),
         "local_cleansession true\nnotifications false\nbridge_attempt_unsubscribe false\n\
          bridge_max_topic_alias 0\n",
         &format!("topic {topic} out 1\n"),
     );
-    let conf = format!("{ANONYMOUS}log_type all\n{bridge}");
+    let conf = format!("{ANONYMOUS}{bridge}");
     let mut cluster = Harness::start_cluster(config(&conf), ClusterConfig::default()).unwrap();
     let mut peer = remote.accept();
     remote.expect(
@@ -872,6 +888,11 @@ fn cluster_bridge_delivers_publications_accepted_while_waiting_for_connack_once(
     peer.write_all(&ack(0x40, 2)).unwrap();
     peer.write_all(PING).unwrap();
     remote.expect(&mut peer, PONG);
+    assert_eq!(
+        drain(&mut peer, Duration::from_millis(500)),
+        Vec::<Vec<u8>>::new(),
+        "bridge sent an additional frame after both publications were acknowledged"
+    );
     assert!(
         remote.accept_within(Duration::from_millis(250)).is_none(),
         "more than one live bridge"
@@ -1961,14 +1982,15 @@ fn bridge_owner(h: &Harness, remote_id: &str) -> usize {
 fn sigkill_of_bridge_owner_resumes_inflight_and_queued_messages_on_one_survivor() {
     let version = Version::V311;
     let mut remote = Remote::bind();
-    let bridge = bridge_config(
+    let bridge = bridge_config_with_prelude(
+        CLUSTER_BRIDGE_PRELUDE,
         version,
         remote.addr(),
         "local_clientid failover-local\nnotifications false\nbridge_attempt_unsubscribe false\n\
          restart_timeout 1\nbridge_max_topic_alias 0\n",
         "topic bridge/# out 1\n",
     );
-    let conf = format!("{ANONYMOUS}log_type all\nmax_inflight_messages 1\n{bridge}");
+    let conf = format!("{ANONYMOUS}max_inflight_messages 1\n{bridge}");
     let mut cluster = Harness::start_cluster(config(&conf), ClusterConfig::default()).unwrap();
     let mut peer = remote.connect(version, false);
     peer.write_all(PING).unwrap();

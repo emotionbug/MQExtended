@@ -113,6 +113,7 @@ fn upstream(scenario: &str) {
             .arg(&binary)
             .arg(&reference.plugin)
             .arg(&script)
+            .arg(mqx_difftest::next_loopback_port().unwrap().to_string())
             .current_dir(scratch.path())
             .env("BUILD_ROOT", &reference.build)
             .env("PYTHONDONTWRITEBYTECODE", "1")

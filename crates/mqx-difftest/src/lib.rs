@@ -12,7 +12,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use mqx_codec::{
     DecodeContext, DecodeError, EncodeError, Packet, ProtocolVersion, decode, encode, v5,
 };
-pub use process::{ClusterConfig, ClusterReadiness, Placement};
+pub use process::{ClusterConfig, ClusterReadiness, Placement, next_loopback_port};
 use thiserror::Error;
 
 use process::Brokers;

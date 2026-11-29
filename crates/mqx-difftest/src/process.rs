@@ -721,35 +721,45 @@ impl Reservation {
 /// redialling a stopped peer) can take it and the broker fails with
 /// `AddrInUse`. Outbound connects never get ports outside the ephemeral range;
 /// the per-process offset keeps concurrent test binaries apart.
-fn reserve_ports(count: usize) -> io::Result<Vec<Reservation>> {
+fn reserve_port() -> io::Result<Reservation> {
+    use std::sync::LazyLock;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const FIRST: u32 = 10_000;
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let ephemeral = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|range| range.split_whitespace().next()?.parse::<u32>().ok())
-        .unwrap_or(32_768);
+    static EPHEMERAL: LazyLock<u32> = LazyLock::new(|| {
+        fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .ok()
+            .and_then(|range| range.split_whitespace().next()?.parse().ok())
+            .unwrap_or(32_768)
+    });
+    let ephemeral = *EPHEMERAL;
     if ephemeral <= FIRST + 1_000 {
-        return (0..count).map(|_| Reservation::bind(0)).collect();
+        return Reservation::bind(0);
     }
     let span = ephemeral - FIRST;
     let offset = std::process::id().wrapping_mul(7_919) % span;
-    (0..count)
-        .map(|_| {
-            for _ in 0..span {
-                let port = FIRST + (offset + NEXT.fetch_add(1, Ordering::Relaxed)) % span;
-                let port = u16::try_from(port).expect("below the ephemeral range");
-                if let Ok(reservation) = Reservation::bind(port) {
-                    return Ok(reservation);
-                }
-            }
-            Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "no free port below the ephemeral range",
-            ))
-        })
-        .collect()
+    for _ in 0..span {
+        let port = FIRST + (offset + NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+        let port = u16::try_from(port).expect("below the ephemeral range");
+        if let Ok(reservation) = Reservation::bind(port) {
+            return Ok(reservation);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no free port below the ephemeral range",
+    ))
+}
+
+fn reserve_ports(count: usize) -> io::Result<Vec<Reservation>> {
+    (0..count).map(|_| reserve_port()).collect()
+}
+
+/// Select a port from the harness pool for a scenario that starts its own broker.
+/// The port is released before return so the child can bind it.
+pub fn next_loopback_port() -> io::Result<u16> {
+    Ok(reserve_port()?.addr.port())
 }
 
 fn node_config(
