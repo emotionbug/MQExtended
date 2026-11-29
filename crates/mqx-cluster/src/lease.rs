@@ -18,7 +18,7 @@ pub struct NodeEvent {
     pub index: u64,
     pub node_id: u64,
     pub status: NodeStatus,
-    /// Time since the Unix epoch on the proposing leader, not on the applying replica.
+    /// Timestamp on the proposing leader; lease expiry can use application time.
     pub occurred_at: Duration,
 }
 
@@ -93,6 +93,14 @@ impl Leases {
         });
     }
 
+    pub(crate) fn retain(&mut self, mut live: impl FnMut(u64, NodeStatus) -> bool) {
+        self.0.retain(|&id, lease| live(id, lease.status));
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) {
+        self.0.remove(&id);
+    }
+
     pub(crate) fn status(&self, id: u64) -> NodeStatus {
         self.0
             .get(&id)
@@ -114,16 +122,21 @@ impl Leases {
             .collect()
     }
 
-    pub(crate) fn apply(&mut self, log_id: LogId, command: LeaseCommand) -> Option<NodeEvent> {
+    // An accepted heartbeat may renew a lease without changing its status.
+    pub(crate) fn apply(
+        &mut self,
+        log_id: LogId,
+        command: LeaseCommand,
+    ) -> Result<Option<NodeEvent>, ()> {
         let (node_id, stamp) = match command {
             LeaseCommand::Heartbeat { node_id, stamp }
             | LeaseCommand::Expire { node_id, stamp, .. } => (node_id, stamp),
         };
         // A proposal can race with the local node stepping down and regaining leadership.
         if stamp.leader != log_id.leader_id {
-            return None;
+            return Err(());
         }
-        let lease = self.0.get_mut(&node_id)?;
+        let lease = self.0.get_mut(&node_id).ok_or(())?;
         let status = match command {
             LeaseCommand::Heartbeat { .. } => {
                 if lease.expired_at.is_some_and(|expiry| {
@@ -131,7 +144,7 @@ impl Leases {
                 }) || lease.heartbeat.is_some_and(|h| {
                     h.stamp.leader == stamp.leader && h.stamp.millis > stamp.millis
                 }) {
-                    return None;
+                    return Err(());
                 }
                 lease.expired_at = None;
                 lease.heartbeat = Some(Heartbeat {
@@ -149,7 +162,7 @@ impl Leases {
                 if heartbeat_index != lease.heartbeat.map(|h| h.index)
                     || !lease.is_expired(stamp, timeout_ms)
                 {
-                    return None;
+                    return Err(());
                 }
                 lease.expired_at = Some(stamp);
                 NodeStatus::Down
@@ -157,12 +170,12 @@ impl Leases {
         };
         let changed = lease.status != status;
         lease.status = status;
-        changed.then_some(NodeEvent {
+        Ok(changed.then_some(NodeEvent {
             index: log_id.index,
             node_id,
             status,
             occurred_at: stamp.occurred_at,
-        })
+        }))
     }
 }
 
@@ -197,23 +210,23 @@ mod tests {
             stamp: stamp(millis),
         };
         let mut leases = Leases::new([1, 2].into_iter());
-        let alive = leases.apply(id(1), heartbeat(100)).unwrap();
+        let alive = leases.apply(id(1), heartbeat(100)).unwrap().unwrap();
         assert_eq!(alive.status, NodeStatus::Alive);
         assert_eq!(alive.occurred_at, stamp(100).occurred_at);
 
         let expired = leases.expired(stamp(200), 100)[0];
-        assert_eq!(leases.apply(id(2), heartbeat(190)), None);
-        assert_eq!(leases.apply(id(3), expired), None);
+        assert_eq!(leases.apply(id(2), heartbeat(190)), Ok(None));
+        assert_eq!(leases.apply(id(3), expired), Err(()));
         assert_eq!(leases.statuses()[&2], NodeStatus::Alive);
 
         let expired = leases.expired(stamp(300), 100)[0];
-        let down = leases.apply(id(4), expired).unwrap();
+        let down = leases.apply(id(4), expired).unwrap().unwrap();
         assert_eq!(down.status, NodeStatus::Down);
         assert_eq!(down.occurred_at, stamp(300).occurred_at);
-        assert_eq!(leases.apply(id(5), expired), None);
-        assert_eq!(leases.apply(id(6), heartbeat(299)), None);
+        assert_eq!(leases.apply(id(5), expired), Err(()));
+        assert_eq!(leases.apply(id(6), heartbeat(299)), Err(()));
         assert_eq!(
-            leases.apply(id(7), heartbeat(301)).unwrap().status,
+            leases.apply(id(7), heartbeat(301)).unwrap().unwrap().status,
             NodeStatus::Alive
         );
     }

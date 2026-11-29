@@ -451,14 +451,21 @@ impl Syslog {
     // Mosquitto src/logging.c uses openlog("mosquitto", LOG_PID|LOG_CONS, ...)
     // and syslog(). Deliver one datagram per event without a NUL or newline.
     fn write_packet(&mut self, path: &Path, packet: &[u8]) {
-        if let Some(socket) = &self.socket
-            && socket.send(packet).is_ok()
-        {
-            return;
+        if let Some(socket) = &self.socket {
+            match socket.send(packet) {
+                Ok(_) => return,
+                // A slow syslog reader must not stall every log destination
+                // and the broker tasks that write to them.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => self.socket = None,
+            }
         }
         self.socket = UnixDatagram::unbound()
             .ok()
-            .filter(|socket| socket.connect(path).is_ok() && socket.send(packet).is_ok());
+            .filter(|socket| socket.set_nonblocking(true).is_ok() && socket.connect(path).is_ok());
+        if let Some(socket) = &self.socket {
+            let _ = socket.send(packet);
+        }
     }
 }
 
@@ -500,20 +507,33 @@ struct LogFile {
 
 impl LogFile {
     fn write(&mut self, line: &[u8]) -> Option<io::Error> {
-        let written = self.file.write_all(line);
         if self.max_size == 0 {
+            let _ = self.file.write_all(line);
             return None;
         }
+        if self.size >= self.max_size {
+            let warning = self.try_rotate();
+            if self.size >= self.max_size {
+                // A persistent failure must not grow the active file forever.
+                // The other destinations still receive these lines.
+                return warning;
+            }
+        }
+        let written = self.file.write_all(line);
         self.size = if written.is_ok() {
             self.size.saturating_add(line.len() as u64)
         } else {
             // A partial write may have crossed the threshold.
             self.max_size
         };
+        self.try_rotate()
+    }
+
+    fn try_rotate(&mut self) -> Option<io::Error> {
         if self.size < self.max_size || self.retry_at.is_some_and(|retry| Instant::now() < retry) {
             return None;
         }
-        match self.rotate_if_full() {
+        match self.rotate_if_full(Utc::now().naive_utc()) {
             Ok(()) => {
                 self.retry_at = None;
                 None
@@ -526,7 +546,7 @@ impl LogFile {
         }
     }
 
-    fn rotate_if_full(&mut self) -> io::Result<()> {
+    fn rotate_if_full(&mut self, stamp: NaiveDateTime) -> io::Result<()> {
         let opened = self.file.metadata()?;
         self.size = opened.len();
         // No fstat in the normal write path. A copytruncate can only make
@@ -541,10 +561,21 @@ impl LogFile {
             ));
         }
 
+        // Make space before creating an archive. If old archives cannot be
+        // removed, keep the current descriptor rather than accumulating more.
+        let newest = prune_rotated_logs(&self.path)?;
+        let stamp = match newest {
+            // Keep retention ordered by creation, even when the clock moves
+            // backwards or repeats the timestamp of the previous rotation.
+            Some(newest) if stamp <= newest => newest
+                .checked_add_signed(chrono::TimeDelta::nanoseconds(1))
+                .ok_or_else(|| io::Error::other("log archive timestamp exhausted"))?,
+            _ => stamp,
+        };
         let mut archive = self.path.clone();
         archive
             .as_mut_os_string()
-            .push(format!(".{}", Utc::now().format(ROTATION_STAMP)));
+            .push(format!(".{}", stamp.format(ROTATION_STAMP)));
         move_log(&self.path, &archive)?;
         // main opens logs after drop_privileges. The replacement uses the
         // running identity and must never open an entry created by someone else.
@@ -559,7 +590,7 @@ impl LogFile {
                 return Err(error);
             }
         }
-        prune_rotated_logs(&self.path)
+        Ok(())
     }
 }
 
@@ -596,34 +627,37 @@ fn move_log(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-fn prune_rotated_logs(path: &Path) -> io::Result<()> {
+fn prune_rotated_logs(path: &Path) -> io::Result<Option<NaiveDateTime>> {
     let directory = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let basename = path.file_name().expect("open regular file has a basename");
-    let mut newest = Vec::with_capacity(ROTATION_KEEP);
+    let mut newest = Vec::with_capacity(ROTATION_KEEP - 1);
     let mut failure = Ok(());
     for entry in directory.read_dir()? {
         let entry = entry?;
         let name = entry.file_name();
-        if !is_rotated_log(basename.as_encoded_bytes(), name.as_encoded_bytes())
-            || !entry.file_type()?.is_file()
-        {
+        let Some(stamp) = rotation_stamp(basename.as_encoded_bytes(), name.as_encoded_bytes())
+        else {
+            continue;
+        };
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        if newest.len() < ROTATION_KEEP {
-            newest.push(name);
+        let archive = (stamp, name);
+        if newest.len() < ROTATION_KEEP - 1 {
+            newest.push(archive);
             continue;
         }
         let oldest = newest
             .iter_mut()
             .min()
             .expect("retention keeps at least one log");
-        let stale = if name > *oldest {
-            std::mem::replace(oldest, name)
+        let (_, stale) = if archive > *oldest {
+            std::mem::replace(oldest, archive)
         } else {
-            name
+            archive
         };
         if let Err(error) = fs::remove_file(directory.join(stale))
             && error.kind() != io::ErrorKind::NotFound
@@ -632,27 +666,24 @@ fn prune_rotated_logs(path: &Path) -> io::Result<()> {
             failure = Err(error);
         }
     }
-    failure
+    failure.map(|()| newest.into_iter().map(|(stamp, _)| stamp).max())
 }
 
-fn is_rotated_log(basename: &[u8], name: &[u8]) -> bool {
-    let Some(stamp) = name
-        .strip_prefix(basename)
-        .and_then(|suffix| suffix.strip_prefix(b"."))
-    else {
-        return false;
-    };
-    stamp.len() == 26
-        && stamp[8] == b'T'
-        && stamp[15] == b'.'
-        && stamp[25] == b'Z'
-        && stamp[..8]
+fn rotation_stamp(basename: &[u8], name: &[u8]) -> Option<NaiveDateTime> {
+    let stamp = name.strip_prefix(basename)?.strip_prefix(b".")?;
+    if stamp.len() != 26
+        || stamp[8] != b'T'
+        || stamp[15] != b'.'
+        || stamp[25] != b'Z'
+        || !stamp[..8]
             .iter()
             .chain(&stamp[9..15])
             .chain(&stamp[16..25])
             .all(u8::is_ascii_digit)
-        && NaiveDateTime::parse_from_str(std::str::from_utf8(stamp).expect("ASCII"), ROTATION_STAMP)
-            .is_ok()
+    {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(std::str::from_utf8(stamp).expect("ASCII"), ROTATION_STAMP).ok()
 }
 
 fn open_log_file(path: &Path, create_only: bool) -> io::Result<(File, u64)> {
@@ -824,7 +855,9 @@ mod tests {
             .read_dir()
             .unwrap()
             .map(|entry| entry.unwrap())
-            .filter(|entry| is_rotated_log(b"broker.log", entry.file_name().as_encoded_bytes()))
+            .filter(|entry| {
+                rotation_stamp(b"broker.log", entry.file_name().as_encoded_bytes()).is_some()
+            })
             .map(|entry| entry.path())
             .collect();
         archives.sort_unstable();
@@ -844,6 +877,58 @@ mod tests {
             assert_eq!(current.mode() & 0o777, 0o600);
             assert_eq!(current.uid(), nix::unistd::geteuid().as_raw());
         }
+    }
+
+    #[test]
+    fn failed_clock_and_repeated_stamps_do_not_overwrite_or_prune_new_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.log");
+        let future =
+            rotation_stamp(b"broker.log", b"broker.log.20400101T000000.000000000Z").unwrap();
+        let past = rotation_stamp(b"broker.log", b"broker.log.19700101T000000.000000000Z").unwrap();
+        let mut sink = file_sink(&path, 1);
+        for (index, stamp) in [future, future, past, past, past].into_iter().enumerate() {
+            sink.file.write_all(&[index as u8]).unwrap();
+            sink.rotate_if_full(stamp).unwrap();
+        }
+        assert!(
+            !dir.path()
+                .join("broker.log.20400101T000000.000000000Z")
+                .exists()
+        );
+        for index in 1..=4 {
+            let archive = dir
+                .path()
+                .join(format!("broker.log.20400101T000000.{index:09}Z"));
+            assert_eq!(fs::read(archive).unwrap(), [index as u8]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_retention_leaves_the_active_log_capped_without_creating_archives() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.log");
+        let mut sink = file_sink(&path, 2);
+        let original = dir.path().metadata().unwrap().permissions();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let error = sink.write(b"a\n");
+        for _ in 0..4 {
+            sink.retry_at = Some(Instant::now());
+            let _ = sink.write(b"b\n");
+        }
+        fs::set_permissions(dir.path(), original).unwrap();
+        assert_eq!(error.unwrap().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"a\n");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        sink.retry_at = Some(Instant::now());
+        assert!(sink.write(b"c").is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"c");
     }
 
     #[test]
@@ -878,7 +963,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn failed_log_rename_warns_once_to_other_destinations_and_keeps_appending() {
+    fn failed_log_rename_warns_once_and_caps_the_active_file() {
         let dir = tempfile::tempdir().unwrap();
         // The original basename fits NAME_MAX, but not with the appended timestamp.
         let path = dir.path().join("l".repeat(255));
@@ -891,7 +976,7 @@ mod tests {
         for message in ["a", "b", "c"] {
             sinks.log(LogType::Notice, format_args!("{message}"), &sender);
         }
-        assert_eq!(fs::read(&path).unwrap(), b"a\nb\nc\n");
+        assert_eq!(fs::read(&path).unwrap(), b"a\n");
         let warnings: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
             .filter_map(|(topic, line)| (topic == "$SYS/broker/log/W").then_some(line))
             .collect();
@@ -925,13 +1010,13 @@ mod tests {
 
         assert!(sink.write(b"a\n").is_some());
         assert!(sink.write(b"b\n").is_none());
-        assert_eq!(fs::read(&external).unwrap(), b"a\nb\n");
+        assert_eq!(fs::read(&external).unwrap(), b"a\n");
         assert_eq!(fs::read(&active).unwrap(), b"external replacement");
 
         fs::rename(&external, &active).unwrap();
         sink.retry_at = Some(Instant::now());
         assert!(sink.write(b"c\n").is_none());
-        assert!(fs::read(&active).unwrap().is_empty());
+        assert_eq!(fs::read(&active).unwrap(), b"");
         assert!(sink.retry_at.is_none());
     }
 
@@ -973,5 +1058,43 @@ mod tests {
             let expected = format!("<{pri}>Jan  2 03:04:05 mosquitto[42]: 1767323045: broker log");
             assert_eq!(&received[..bytes], expected.as_bytes());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saturated_syslog_drops_a_line_and_delivers_again_after_drain() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.sock");
+        let receiver = UnixDatagram::bind(&path).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut sink = Syslog {
+            facility: 3,
+            socket: None,
+        };
+        sink.write_packet(&path, b"initial");
+        let socket = sink.socket.as_ref().unwrap();
+        assert!(
+            OFlag::from_bits_truncate(fcntl(socket, FcntlArg::F_GETFL).unwrap())
+                .contains(OFlag::O_NONBLOCK)
+        );
+        loop {
+            match socket.send(b"fill") {
+                Ok(_) => {}
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        }
+        sink.write_packet(&path, b"discarded");
+        let mut bytes = [0; 32];
+        while let Ok(length) = receiver.recv(&mut bytes) {
+            assert_ne!(&bytes[..length], b"discarded");
+        }
+        sink.write_packet(&path, b"resumed");
+        let length = receiver.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..length], b"resumed");
     }
 }

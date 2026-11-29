@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
 
-use mqx_auth::external::Verdict;
+use mqx_auth::external::{AclAccess, AclIdentity, Authorization, ExternalSecurity, Verdict};
 use tokio::task::JoinSet;
 
 use super::*;
 use crate::state::{CheckStep, ExternalPlugins, SubscribeCheck, VerdictRequest};
 
 type Request = (VerdictTarget, Arc<[VerdictKey]>);
+
+const VERDICT_BACKLOG: usize = 256;
 
 struct SubscribePreflight<'a> {
     broker: &'a Broker,
@@ -68,23 +70,33 @@ impl SubscribePreflight<'_> {
 }
 
 pub(super) struct Resolver {
-    send: mpsc::UnboundedSender<Request>,
+    send: mpsc::Sender<Request>,
     active: BTreeMap<VerdictTarget, BTreeMap<Arc<[VerdictKey]>, bool>>,
+    saturated: bool,
+    cursor: Option<Arc<str>>,
 }
 
 impl Resolver {
     fn request(&mut self, target: VerdictTarget, mut keys: Vec<VerdictKey>) {
         keys.sort_unstable();
         keys.dedup();
-        let active = self.active.entry(target).or_default();
-        if let Some(dirty) = active.get_mut(keys.as_slice()) {
+        if let Some(dirty) = self
+            .active
+            .get_mut(&target)
+            .and_then(|active| active.get_mut(keys.as_slice()))
+        {
             // A fresh request can race the apply that completed this check.
             // Look again after it commits, not while the same check is running.
             *dirty = true;
         } else {
-            let keys: Arc<[_]> = keys.into();
-            if self.send.send((target, keys.clone())).is_ok() {
-                active.insert(keys, false);
+            match self.send.try_reserve() {
+                Ok(permit) => {
+                    let keys: Arc<[_]> = keys.into();
+                    permit.send((target, keys.clone()));
+                    self.active.entry(target).or_default().insert(keys, false);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => self.saturated = true,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
     }
@@ -98,6 +110,30 @@ impl Resolver {
             self.active.remove(&target);
         }
         dirty
+    }
+
+    pub(super) fn redrive(
+        &mut self,
+        state: &State,
+        now: Duration,
+        eligible: impl Fn(VerdictTarget) -> bool,
+    ) {
+        let capacity = self.send.capacity();
+        if capacity < VERDICT_BACKLOG / 2 {
+            return;
+        }
+        let after = self.cursor.take();
+        if after.is_none() {
+            self.saturated = false;
+        }
+        // Scan at most one ready batch and resume after the last client.
+        // Repeatedly starting at the smallest ID starves later clients under load.
+        self.cursor =
+            state.visit_pending_verdicts(now, after.as_deref(), capacity, |target, keys| {
+                if eligible(target) {
+                    self.request(target, keys);
+                }
+            });
     }
 }
 
@@ -116,10 +152,12 @@ impl Broker {
         let plugins = self.read_state(|state| state.external_plugins().clone());
         let mut runtime = self.0.runtime.lock().unwrap();
         if runtime.verdict_resolver.is_none() {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(VERDICT_BACKLOG);
             runtime.verdict_resolver = Some(Resolver {
                 send: tx,
                 active: BTreeMap::new(),
+                saturated: false,
+                cursor: None,
             });
             self.0.external_enabled.store(true, Ordering::Release);
             tokio::spawn(run(
@@ -246,30 +284,32 @@ impl Broker {
             return;
         };
         log.cluster.read(|machine| {
-            let requests = machine.state.pending_verdicts(self.now());
-            if !requests.is_empty() {
-                let mut runtime = self.0.runtime.lock().unwrap();
-                if let Some(resolver) = &mut runtime.verdict_resolver {
-                    for (target, keys) in requests {
-                        if responsible(&self.0, target) {
-                            resolver.request(target, keys);
-                        }
-                    }
-                }
+            let Some(now) = log.clock_now() else { return };
+            if let Some(resolver) = &mut self.0.runtime.lock().unwrap().verdict_resolver {
+                resolver.redrive(&machine.state, now, |target| responsible(&self.0, target));
             }
         });
     }
 
     fn finish_verdict_request(&self, target: VerdictTarget, finished: &[VerdictKey]) {
-        let dirty = self
-            .0
-            .runtime
-            .lock()
-            .unwrap()
-            .verdict_resolver
-            .as_mut()
-            .unwrap()
-            .finish(target, finished);
+        let dirty = {
+            let mut runtime = self.0.runtime.lock().unwrap();
+            let Runtime {
+                local,
+                verdict_resolver,
+                ..
+            } = &mut *runtime;
+            let resolver = verdict_resolver.as_mut().unwrap();
+            let dirty = resolver.finish(target, finished);
+            if let Some(local) = local
+                && (resolver.saturated || resolver.cursor.is_some())
+            {
+                // Full queues drop only work notifications, never parked
+                // state. Resume scanning when completed work frees capacity.
+                resolver.redrive(&local.state, self.now(), |_| true);
+            }
+            dirty
+        };
         if !dirty || !responsible(&self.0, target) {
             return;
         }
@@ -323,22 +363,38 @@ fn responsible(inner: &Inner, target: VerdictTarget) -> bool {
     match &inner.log {
         Log::Local { .. } => true,
         Log::Replicated(log) => {
-            owner == Some(log.owner)
-                || (log.cluster.leader() == Some(log.owner.node)
-                    && owner.is_none_or(|owner| {
-                        log.cluster
-                            .voter_status(owner.node)
-                            .is_none_or(|s| s == NodeStatus::Down)
-                    }))
+            log.clock_anchor().is_some()
+                && (owner == Some(log.owner)
+                    || (log.cluster.leader() == Some(log.owner.node)
+                        && owner.is_none_or(|owner| {
+                            log.cluster
+                                .voter_status(owner.node)
+                                .is_none_or(|s| s == NodeStatus::Down)
+                        })))
         }
     }
 }
 
+pub(super) async fn authorize(
+    plugin: &dyn ExternalSecurity,
+    identity: &AclIdentity,
+    topic: &str,
+    access: AclAccess,
+) -> Authorization {
+    tokio::time::timeout(
+        crate::EXTERNAL_CALLBACK_TIMEOUT,
+        plugin.authorize(identity, topic, access),
+    )
+    .await
+    .unwrap_or(Authorization {
+        verdict: Verdict::Error,
+        reuse_for: Duration::ZERO,
+    })
+}
+
 async fn check(plugins: &ExternalPlugins, key: &VerdictKey, started: Duration) -> ResolvedVerdict {
     let (verdict, expires) = if let Some(plugin) = plugins.get(key.plugin) {
-        let result = plugin
-            .authorize(&key.identity, &key.topic, key.access)
-            .await;
+        let result = authorize(plugin.as_ref(), &key.identity, &key.topic, key.access).await;
         let expires = if result.reuse_for.is_zero() {
             Duration::ZERO
         } else {
@@ -358,7 +414,7 @@ async fn check(plugins: &ExternalPlugins, key: &VerdictKey, started: Duration) -
 async fn run(
     inner: Weak<Inner>,
     plugins: ExternalPlugins,
-    mut requests: mpsc::UnboundedReceiver<Request>,
+    mut requests: mpsc::Receiver<Request>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     if *shutdown.borrow() {
@@ -385,18 +441,18 @@ async fn run(
                 }
                 let plugins = plugins.clone();
                 let inner = inner.clone();
-                let clock = match &node.log {
-                    Log::Local { started, wall_origin, .. } => Some((*started, *wall_origin)),
-                    Log::Replicated(_) => None,
-                };
                 tasks.spawn(async move {
-                    let now = || clock.map_or_else(wall_now, |(origin, wall)| wall.saturating_add(origin.elapsed()));
+                    let now = || inner.upgrade().map(|node| Broker(node).now());
                     let mut verdicts = Vec::with_capacity(keys.len());
                     for key in &*keys {
-                        verdicts.push(check(&plugins, key, now()).await);
+                        let Some(now) = now() else { break };
+                        verdicts.push(check(&plugins, key, now).await);
                     }
                     if let Some(inner) = inner.upgrade()
-                        && let Err(error) = Broker(inner).submit(Command::ResolveVerdicts { now: now(), target, verdicts }).await
+                        && let Err(error) = {
+                            let broker = Broker(inner);
+                            broker.submit(Command::ResolveVerdicts { now: broker.now(), target, verdicts }).await
+                        }
                     {
                         tracing::debug!(%error, "could not commit external ACL verdicts");
                     }
@@ -421,6 +477,7 @@ mod tests {
 
     #[derive(Default)]
     struct Acl {
+        block_auth: bool,
         block_read: bool,
         reading: Arc<Notify>,
         reads: AtomicUsize,
@@ -440,7 +497,11 @@ mod tests {
             _: Option<&'a str>,
             _: Option<&'a [u8]>,
         ) -> BoxFuture<'a, Verdict> {
-            Box::pin(async { Verdict::Allow })
+            if self.block_auth {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Verdict::Allow })
+            }
         }
 
         fn acl_identity(&self, _: Subject<'_>) -> Option<AclIdentity> {
@@ -499,6 +560,191 @@ mod tests {
             dynamic_security_revision: None,
             verdicts: Vec::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_external_read_callback_returns_a_noncacheable_error() {
+        let plugins = ExternalPlugins::default();
+        plugins.insert(
+            0,
+            Arc::new(Acl {
+                block_read: true,
+                ..Acl::default()
+            }),
+        );
+        let key = VerdictKey {
+            plugin: 0,
+            identity: AclIdentity {
+                client_id: None,
+                username: None,
+            },
+            topic: "read".into(),
+            access: AclAccess::Read,
+        };
+        let result = tokio::time::timeout(
+            crate::EXTERNAL_CALLBACK_TIMEOUT + Duration::from_secs(1),
+            check(&plugins, &key, Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.verdict, Verdict::Error);
+        assert_eq!(result.expires, Duration::ZERO);
+
+        let broker = Broker::new(BrokerConfig::default());
+        let security = SecurityHandle::default().with_external(0, plugins.get(0).unwrap());
+        assert!(
+            !tokio::time::timeout(
+                crate::EXTERNAL_CALLBACK_TIMEOUT + Duration::from_secs(1),
+                broker.http_read_allowed(&security, None, None, true, "/metrics"),
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_external_authentication_releases_its_socket() {
+        use mqx_codec::{Connect, Packet, ProtocolVersion, encode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let broker = Broker::new(BrokerConfig::default());
+        let security = SecurityHandle::default().with_external(
+            0,
+            Arc::new(Acl {
+                block_auth: true,
+                ..Acl::default()
+            }),
+        );
+        let (mut peer, server) = tokio::io::duplex(4096);
+        let serving = broker.clone();
+        let task = tokio::spawn(async move {
+            serving
+                .serve(
+                    server,
+                    crate::ConnectionInfo {
+                        listener: Arc::new(crate::ListenerPolicy {
+                            security,
+                            ..crate::ListenerPolicy::default()
+                        }),
+                        ..crate::ConnectionInfo::default()
+                    },
+                )
+                .await
+        });
+        let mut frame = bytes::BytesMut::new();
+        encode(
+            &Packet::Connect(Connect {
+                protocol: ProtocolVersion::V311,
+                is_bridge: false,
+                clean_session: true,
+                keep_alive: 0,
+                client_id: "stalled".into(),
+                will: None,
+                username: None,
+                password: None,
+            }),
+            &mut frame,
+        )
+        .unwrap();
+        peer.write_all(&frame).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                crate::EXTERNAL_CALLBACK_TIMEOUT + Duration::from_secs(1),
+                peer.read_u8()
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::UnexpectedEof,
+        );
+        task.await.unwrap().unwrap();
+        assert_eq!(broker.metrics().connections, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_acl_work_queue_recovers_every_parked_message() {
+        let broker = Broker::new(BrokerConfig::default());
+        let handle = SecurityHandle::default().with_external(0, Arc::new(Acl::default()));
+        let ClaimResult::Accepted(source, false) = broker
+            .claim(&SecurityHandle::default(), claim("source", false), None)
+            .await
+            .unwrap()
+        else {
+            panic!("source claim");
+        };
+        let mut sinks = Vec::new();
+        // Local state applies synchronously; the resolver has not been polled
+        // while this task populates more ready work than its channel can hold.
+        for n in 0..VERDICT_BACKLOG + 10 {
+            let id = format!("sink-{n}");
+            let topic = format!("topic/{n}");
+            let ClaimResult::Accepted(sink, false) =
+                broker.claim(&handle, claim(&id, true), None).await.unwrap()
+            else {
+                panic!("sink claim");
+            };
+            broker
+                .act(
+                    &sink,
+                    Operation::subscribe(
+                        vec![SubscriptionRequest::legacy((
+                            topic.clone(),
+                            QoS::AtLeastOnce,
+                        ))],
+                        broker.now(),
+                    ),
+                )
+                .await
+                .unwrap();
+            broker
+                .receive(
+                    &source,
+                    Publication::legacy(
+                        Publish {
+                            topic,
+                            payload: Bytes::from_static(b"recover"),
+                            qos: QoS::AtLeastOnce,
+                            packet_id: PacketId::new((n + 1) as u16),
+                            dup: false,
+                            retain: false,
+                        },
+                        broker.now(),
+                    ),
+                    false,
+                )
+                .await
+                .unwrap();
+            sinks.push(sink);
+        }
+        let active = broker
+            .0
+            .runtime
+            .lock()
+            .unwrap()
+            .verdict_resolver
+            .as_ref()
+            .unwrap()
+            .active
+            .values()
+            .map(BTreeMap::len)
+            .sum::<usize>();
+        assert_eq!(active, VERDICT_BACKLOG);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for (n, sink) in sinks.into_iter().enumerate() {
+                loop {
+                    if let Some(Outbound::Publish { delivery, .. }) =
+                        broker.next_outbound(&sink).await.unwrap()
+                    {
+                        assert_eq!(delivery.message.topic.as_ref(), format!("topic/{n}"));
+                        break;
+                    }
+                    sink.ready.notified().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

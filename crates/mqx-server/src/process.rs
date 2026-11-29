@@ -9,6 +9,69 @@ use mqx_server::{LogConfig, startup_log};
 
 pub(crate) const TERMINATING: &str = "mosquitto version 2.1.4 terminating";
 
+/// The binary, not its library, treats panics as fatal. In particular a
+/// panicking Tokio task must not leave the rest of the process using poisoned state.
+pub(crate) fn install_panic_hook() {
+    let stderr = std::panic::take_hook();
+    let reporting = std::sync::atomic::AtomicBool::new(false);
+    std::panic::set_hook(Box::new(move |info| {
+        if !claim_panic_report(&reporting) {
+            process::abort();
+        }
+        // Both the original hook and configured sinks can block (stdio locks,
+        // a full pipe, or stalled storage). Arm the deadline before either.
+        if std::thread::Builder::new()
+            .name("panic-exit".into())
+            .spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                process::abort();
+            })
+            .is_err()
+        {
+            process::abort();
+        }
+        let message = info.to_string();
+        // Report independently of stderr: a blocked stderr pipe need not
+        // prevent a configured file or syslog sink from recording the panic.
+        let log = std::thread::Builder::new()
+            .name("panic-log".into())
+            .spawn(move || tracing::error!("Fatal broker panic: {message}"));
+        stderr(info);
+        if let Ok(log) = log {
+            let _ = log.join();
+        }
+        process::exit(1);
+    }));
+}
+
+fn claim_panic_report(reporting: &std::sync::atomic::AtomicBool) -> bool {
+    !reporting.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+pub(crate) fn raise_file_limit() -> nix::Result<()> {
+    use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit, setrlimit};
+
+    let (soft, hard) = getrlimit(RLIMIT_NOFILE)?;
+    if soft < hard {
+        setrlimit(RLIMIT_NOFILE, hard, hard)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn report_file_limit() {
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit};
+
+        // Internal diagnostics are opt-in and never published to MQTT log topics.
+        match getrlimit(RLIMIT_NOFILE) {
+            Ok((soft, hard)) => tracing::trace!(soft, hard, "Broker file-descriptor limit"),
+            Err(error) => tracing::trace!(%error, "Unable to read broker file-descriptor limit"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StartupError {
     pub(crate) code: ExitCode,
@@ -291,15 +354,14 @@ pub(crate) fn watchdog() -> Option<std::time::Duration> {
     None
 }
 
-/// Mosquitto src/watchdog.c: watchdog__init halves WATCHDOG_USEC in whole
-/// seconds; watchdog__check pings when `now > next_ping` with second
-/// resolution, so the first ping follows within a second and the period is
-/// one second longer than the half.
+/// Mosquitto src/watchdog.c: watchdog__init requires a nonzero whole-second
+/// half interval. Probe more often than its half interval so an isolated
+/// failed health check doesn't expire a healthy service's watchdog.
 #[cfg(unix)]
 fn watchdog_period(value: &std::ffi::OsStr) -> Option<std::time::Duration> {
-    let usec = parse_long(value, 10).filter(|&usec| usec > 0)?;
-    let half = u64::try_from(usec / 1_000_000 / 2).ok()?;
-    (half > 0).then(|| std::time::Duration::from_secs(half + 1))
+    let usec = parse_long(value, 10).filter(|&usec| usec >= 2_000_000)?;
+    let seconds = u64::try_from(usec / 1_000_000).ok()?;
+    Some(std::time::Duration::from_secs((seconds / 4).max(1)))
 }
 
 #[cfg(unix)]
@@ -307,6 +369,7 @@ fn notify_socket(path: &std::ffi::OsStr, message: &[u8]) -> io::Result<()> {
     use std::os::unix::net::UnixDatagram;
 
     let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
     #[cfg(target_os = "linux")]
     if let Some(name) = path.as_encoded_bytes().strip_prefix(b"@") {
         use std::os::linux::net::SocketAddrExt as _;
@@ -336,6 +399,13 @@ fn notify_socket(path: &std::ffi::OsStr, message: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fatal_panic_reporting_attempted_only_once() {
+        let reporting = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_panic_report(&reporting));
+        assert!(!claim_panic_report(&reporting));
+    }
 
     #[test]
     fn pid_record_is_decimal_without_newline_and_removed_on_drop() {
@@ -392,11 +462,11 @@ mod tests {
 
         assert_eq!(
             watchdog_period(OsStr::new("180000000")),
-            Some(Duration::from_secs(91))
+            Some(Duration::from_secs(45))
         );
         assert_eq!(
             watchdog_period(OsStr::new(" +2000000")),
-            Some(Duration::from_secs(2))
+            Some(Duration::from_secs(1))
         );
         for ignored in ["", "abc", "2000000 ", "0", "-4000000", "1999999"] {
             assert_eq!(watchdog_period(OsStr::new(ignored)), None, "{ignored:?}");

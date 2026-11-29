@@ -208,6 +208,7 @@ impl BridgeSession {
         {
             let mut outbox = self.live.outbox.lock().unwrap();
             outbox.packets.clear();
+            outbox.packets.shrink_to(64);
             outbox.interrupted = false;
         }
         let now = self.broker.now();
@@ -274,10 +275,12 @@ impl BridgeSession {
         if remove && !self.live.taken.load(Ordering::Acquire) {
             self.apply(Operation::BridgeRemove).await?;
         }
-        self.detached = true;
-        self.broker
+        let result = self
+            .broker
             .detach(self.live.lease.clone(), self.leased(), None)
-            .await
+            .await;
+        self.detached = true;
+        result
     }
 
     pub async fn notify(
@@ -304,8 +307,18 @@ impl BridgeSession {
     pub async fn packet_id(&self) -> Result<PacketId, BrokerError> {
         match self.apply(Operation::BridgeMid).await? {
             Reply::BridgeMid(id) => Ok(id),
+            Reply::Full => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "bridge packet identifiers are all in use",
+            )
+            .into()),
             _ => unreachable!("bridge mid command returns a packet id"),
         }
+    }
+
+    pub async fn release_packet_id(&self, id: PacketId) -> Result<(), BrokerError> {
+        self.apply(Operation::BridgeReleaseMid(id)).await?;
+        Ok(())
     }
 
     pub async fn next_outbound(
@@ -348,11 +361,12 @@ impl BridgeSession {
         } else {
             Vec::new()
         };
-        if mqtt5 && let Some(expires) = message.expires {
-            let ttl = expires.as_secs().saturating_sub(now.as_secs());
-            if ttl != 0 {
-                properties.push(Property::MessageExpiryInterval(ttl as u32));
-            }
+        if mqtt5
+            && let Some(ttl) = message
+                .expires
+                .and_then(|at| crate::remaining_wire_expiry(at, now))
+        {
+            properties.push(Property::MessageExpiryInterval(ttl));
         }
         Ok(Some(Packet::Publish(Publish5 {
             dup,
@@ -480,4 +494,46 @@ fn subscriptions(filters: Vec<(String, QoS)>, replay: bool) -> Vec<SubscriptionR
             identifier: 0,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bridge_control_packet_ids_exhaust_and_recover_without_reuse_in_flight() {
+        let broker = Broker::new(crate::BrokerConfig::default());
+        let bridge = broker
+            .claim_bridge(
+                BridgeIdentity {
+                    name: "bridge",
+                    client_id: "local-bridge",
+                    remote_client_id: "remote-bridge",
+                    reuse_local_client_id: false,
+                    reuse_remote_client_id: false,
+                    username: None,
+                    local_clean: false,
+                    lazy: false,
+                    mqtt5: true,
+                    max_qos: QoS::ExactlyOnce,
+                },
+                &SecurityHandle::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for raw in 1..=u16::MAX {
+            assert_eq!(
+                bridge.packet_id().await.unwrap(),
+                PacketId::new(raw).unwrap()
+            );
+        }
+        assert!(matches!(
+            bridge.packet_id().await,
+            Err(BrokerError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock,
+        ));
+        let released = PacketId::new(31).unwrap();
+        bridge.release_packet_id(released).await.unwrap();
+        assert_eq!(bridge.packet_id().await.unwrap(), released);
+    }
 }

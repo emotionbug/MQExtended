@@ -904,13 +904,36 @@ fn compare_expiry(expected: &Transcript, actual: &Transcript) {
     });
 }
 
-// retain.c: retain__expire starts cleanup at the expired entry's parent.
-// The expired entry is still linked, so the sweep leaves the hierarchy intact.
-scenario!(
-    retained_expiry_sweep_preserves_hierarchy,
-    config("allow_anonymous true\nretain_expiry_interval 1")
-);
-fn retained_expiry_sweep_preserves_hierarchy(h: &mut Harness) {
+mod retained_expiry_sweep {
+    use super::*;
+    use crate::BrokerKind;
+
+    const CONF: &str = "allow_anonymous true\nretain_expiry_interval 1";
+
+    #[test]
+    #[ignore = "requires a real Mosquitto 2.1.4 binary"]
+    fn mosquitto_preserves_hierarchy() {
+        crate::run(BrokerKind::Mosquitto, config(CONF), |h| {
+            super::check_retained_sweep(h, false);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a standalone mqextended binary"]
+    fn standalone_prunes_empty_branches() {
+        crate::run(BrokerKind::MqExtended, config(CONF), |h| {
+            super::check_retained_sweep(h, true);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a cluster-enabled mqextended binary"]
+    fn cluster_prunes_empty_branches() {
+        super::check_retained_sweep(&mut crate::start_cluster(config(CONF)), true);
+    }
+}
+
+fn check_retained_sweep(h: &mut Harness, pruned: bool) {
     let publisher = client(h, "expiry-sweep-publisher");
     for (mid, topic, payload, expires) in [
         (1, "sweep/first/leaf", b"expired".as_slice(), true),
@@ -933,9 +956,9 @@ fn retained_expiry_sweep_preserves_hierarchy(h: &mut Harness) {
             R::NO_MATCHING_SUBSCRIBERS,
         );
     }
-    // Mosquitto tests its next sweep with `>` in whole seconds. Let the sweep
-    // run before the first retained replay could expire the entries on visit.
-    std::thread::sleep(Duration::from_secs(4));
+    // The configured interval is one minute, not one second. Wait for a
+    // periodic sweep without replaying either topic (which would expire it lazily).
+    std::thread::sleep(Duration::from_secs(65));
     publish_qos1(
         h,
         publisher,
@@ -948,10 +971,13 @@ fn retained_expiry_sweep_preserves_hierarchy(h: &mut Harness) {
 
     let subscriber = client(h, "expiry-sweep-subscriber");
     subscribe(h, subscriber, 1, "sweep/#", Q0);
-    for (topic, payload) in [
-        ("sweep/first/leaf", b"replacement".as_slice()),
-        ("sweep/second", b"sibling".as_slice()),
-    ] {
+    let first = ("sweep/first/leaf", b"replacement".as_slice());
+    let second = ("sweep/second", b"sibling".as_slice());
+    for (topic, payload) in if pruned {
+        [second, first]
+    } else {
+        [first, second]
+    } {
         received(
             h,
             subscriber,
@@ -961,8 +987,22 @@ fn retained_expiry_sweep_preserves_hierarchy(h: &mut Harness) {
             }),
         );
     }
-    // The empty child makes the dollar wildcard include the parent.
+    // retain.c: retain__expire leaves the empty child linked on Mosquitto,
+    // which makes the dollar wildcard include its parent.
     subscribe(h, subscriber, 2, "$sweep/#", Q0);
+    if !pruned {
+        received(
+            h,
+            subscriber,
+            Packet::Publish(Publish {
+                retain: true,
+                ..publication("$sweep", b"parent", Q0, 0)
+            }),
+        );
+    }
+    ping(h, subscriber);
+    // Pruning must not remove the parent's own retained value.
+    subscribe(h, subscriber, 3, "$sweep", Q0);
     received(
         h,
         subscriber,

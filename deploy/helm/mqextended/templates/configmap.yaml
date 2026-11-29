@@ -10,6 +10,7 @@ metadata:
 data:
   readiness.acl: |
     topic read /api/v1/mqx/ready
+    topic read /api/v1/mqx/live
   start.sh: |
     set -eu
     umask 077

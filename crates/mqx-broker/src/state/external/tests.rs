@@ -250,6 +250,126 @@ fn parked_deliveries_round_trip_and_do_not_let_cached_deliveries_overtake() {
 }
 
 #[test]
+fn a_stalled_acl_gate_cannot_bypass_queue_message_or_byte_limits() {
+    for (max_queued_messages, max_queued_bytes) in [(2, 0), (0, 14)] {
+        let mut state = state(BrokerConfig {
+            max_queued_messages,
+            max_queued_bytes,
+            ..BrokerConfig::default()
+        });
+        let source = connect(&mut state, claim("source", true, false));
+        let subscriber = connect(&mut state, claim("subscriber", true, true));
+        let allow = |topic, access| check("subscriber", topic, access, Verdict::Allow, NOW);
+        state.apply(authorized(
+            &subscriber,
+            subscribe(&["#"]),
+            vec![allow("#", AclAccess::Subscribe)],
+        ));
+        assert!(
+            resolve(
+                &mut state,
+                vec![
+                    allow("second", AclAccess::Read),
+                    allow("third", AclAccess::Read)
+                ]
+            )
+            .effects
+            .is_empty()
+        );
+        state.apply(Command::Act(source.clone(), receive("first", false)));
+        state.apply(Command::Act(source.clone(), receive("second", false)));
+        let snapshot = state.snapshot();
+        state.restore(&snapshot).unwrap();
+        state.apply(Command::Act(source.clone(), receive("third", false)));
+
+        let result = resolve(&mut state, vec![allow("first", AclAccess::Read)]);
+        let delivered: Vec<_> = result
+            .effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Deliver { owner, packet } if *owner == subscriber.epoch => {
+                    Some(packet.message.topic.as_ref())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered, ["first", "second"]);
+        assert_eq!(state.sys_counters.get(Metric::Dropped), 1);
+        assert!(state.pending_verdicts(NOW).is_empty());
+    }
+}
+
+#[test]
+fn draining_acl_deliveries_and_wills_releases_burst_capacity() {
+    let mut state = state(BrokerConfig::default());
+    let source = connect(&mut state, claim("source", true, false));
+    let subscriber = connect(&mut state, claim("subscriber", true, true));
+    state.apply(authorized(
+        &subscriber,
+        subscribe(&["queue"]),
+        vec![check(
+            "subscriber",
+            "queue",
+            AclAccess::Subscribe,
+            Verdict::Allow,
+            NOW,
+        )],
+    ));
+
+    let count = 80;
+    let mut allowed_wills = Vec::new();
+    for i in 0..count {
+        state.apply(Command::Act(source.clone(), receive("queue", false)));
+        let mut request = claim("will-owner", true, true);
+        let topic = format!("wills/{i}");
+        request.will = Some(LastWill {
+            topic: topic.clone(),
+            payload: Bytes::from_static(b"will"),
+            qos: QoS::AtMostOnce,
+            retain: true,
+        });
+        let lease = connect(&mut state, request);
+        state.apply(Command::Act(
+            lease,
+            Operation::Disconnect {
+                now: NOW,
+                graceful: false,
+                expiry: None,
+            },
+        ));
+        allowed_wills.push(check(
+            "will-owner",
+            &topic,
+            AclAccess::Write,
+            Verdict::Allow,
+            NOW,
+        ));
+    }
+    let result = resolve(
+        &mut state,
+        vec![check(
+            "subscriber",
+            "queue",
+            AclAccess::Read,
+            Verdict::Allow,
+            NOW,
+        )],
+    );
+    assert_eq!(
+        result
+            .effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Deliver { .. }))
+            .count(),
+        count
+    );
+    assert!(state.sessions[&subscriber.id].pending.capacity() <= 4);
+    resolve_for(&mut state, VerdictTarget::Will, allowed_wills);
+    assert_eq!(state.retained.count(), count as i64);
+    assert!(state.pending_wills.capacity() <= 4);
+}
+
+#[test]
 fn single_use_reads_consume_one_pin_on_the_requesting_owner() {
     let mut state = state(BrokerConfig::default());
     state.external_plugins().insert(

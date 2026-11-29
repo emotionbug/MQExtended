@@ -26,7 +26,7 @@ struct Fingerprint {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
-    identity: (u64, u64),
+    identity: (u64, u64, u32, u32, u32, i64, i64),
 }
 
 impl Fingerprint {
@@ -40,7 +40,15 @@ impl Fingerprint {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             #[cfg(unix)]
-            identity: (metadata.dev(), metadata.ino()),
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
         })
     }
 }
@@ -290,4 +298,38 @@ fn read_policy(path: &Path) -> io::Result<Vec<u8>> {
     let mut content = Vec::new();
     file.read_to_end(&mut content)?;
     Ok(content)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn fixing_permissions_retries_an_unchanged_policy_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.acl");
+        fs::write(&path, "topic read before\n").unwrap();
+        let config = ServerConfig::parse(&format!(
+            "listener 1883 127.0.0.1\nacl_file {}\n",
+            path.display()
+        ))
+        .unwrap();
+        let mut watch = PolicyWatch::new(&config);
+
+        fs::write(&path, "topic read after\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!watch.stable_change());
+        assert!(watch.stable_change(), "attempt the new policy");
+        assert!(!watch.stable_change(), "do not reread an unchanged policy");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!watch.stable_change());
+        assert!(
+            watch.stable_change(),
+            "permissions were fixed without a content edit"
+        );
+        let policy = Credentials::load(&config, 0).unwrap().acl.unwrap();
+        assert_eq!(policy.1, b"topic read after\n");
+    }
 }

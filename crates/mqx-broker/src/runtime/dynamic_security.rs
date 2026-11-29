@@ -116,6 +116,10 @@ impl Broker {
                 Ok::<(), BrokerError>(())
             })?,
         }
+        tokio::spawn(retry_policy_save(
+            Arc::downgrade(&self.0),
+            self.0.shutdown.subscribe(),
+        ));
         Ok(())
     }
 
@@ -186,8 +190,7 @@ impl Broker {
                 },
             };
             if let Some(identity) = plugin.acl_identity(subject) {
-                match plugin
-                    .authorize(&identity, url, AclAccess::Read)
+                match external::authorize(plugin, &identity, url, AclAccess::Read)
                     .await
                     .verdict
                 {
@@ -326,7 +329,12 @@ impl Runtime {
             .collect()
     }
 
-    pub(super) fn save_dynamic_security(&self, state: &State) {
+    pub(super) fn save_dynamic_security(&mut self, state: &State) {
+        self.dynamic_security_dirty = self.write_registered_dynamic_security(state);
+    }
+
+    // Return whether the latest policy still needs a durable write.
+    pub(super) fn write_registered_dynamic_security(&self, state: &State) -> bool {
         if let Some((path, (_, policy))) = self
             .dynamic_security_path
             .as_deref()
@@ -335,6 +343,41 @@ impl Runtime {
         {
             // config.c: a save failure is logged, not a rollback of the command.
             tracing::error!(path = %path.display(), %error, "Could not save Dynamic Security configuration");
+            return true;
+        }
+        false
+    }
+}
+
+const POLICY_RETRY: Duration = Duration::from_secs(30);
+
+async fn retry_policy_save(inner: Weak<Inner>, mut shutdown: watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(POLICY_RETRY) => {}
+        }
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        match &inner.log {
+            Log::Local { .. } => {
+                let mut runtime = inner.runtime.lock().unwrap();
+                if runtime.dynamic_security_dirty {
+                    runtime.dynamic_security_dirty = runtime
+                        .write_registered_dynamic_security(&runtime.local.as_ref().unwrap().state);
+                }
+            }
+            Log::Replicated(log) => {
+                if inner.runtime.lock().unwrap().dynamic_security_dirty {
+                    log.cluster.read(|machine| {
+                        let mut runtime = inner.runtime.lock().unwrap();
+                        if runtime.dynamic_security_dirty {
+                            runtime.save_dynamic_security(&machine.state);
+                        }
+                    });
+                }
+            }
         }
     }
 }
@@ -375,4 +418,86 @@ fn save(path: &Path, policy: &DynamicSecurity) -> io::Result<()> {
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::Publisher;
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_policy_save_recovers_without_another_mutation() {
+        let broker = Broker::new(BrokerConfig::default());
+        let storage = tempfile::tempdir().unwrap();
+        let active = storage.path().join("available");
+        let unavailable = storage.path().join("moved");
+        std::fs::create_dir(&active).unwrap();
+        let path = active.join("policy.json");
+        broker
+            .register_dynamic_security(path.clone(), Some(DynamicSecurity::default()))
+            .await
+            .unwrap();
+        let security = SecurityHandle::default();
+        let ClaimResult::Accepted(live, _) = broker
+            .claim(
+                &security,
+                Claim {
+                    publisher: Publisher {
+                        id: "config".into(),
+                        username: None,
+                        security: 0,
+                        dynamic_security: None,
+                        external: None,
+                    },
+                    clean_start: true,
+                    bridge: false,
+                    max_qos: QoS::ExactlyOnce,
+                    will: None,
+                    v5: None,
+                    now: Duration::ZERO,
+                    internal_bridge: None,
+                    dynamic_security_revision: None,
+                    verdicts: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("control claim");
+        };
+
+        let payload =
+            br#"{"commands":[{"command":"createRole","rolename":"written-after-outage"}]}"#;
+        std::fs::rename(&active, &unavailable).unwrap();
+        let reply = broker
+            .submit(Command::DynamicSecurityControl(DynamicControl {
+                origin: Owner::LOCAL,
+                lease: live.lease.clone(),
+                endpoint_registered: true,
+                request: Some(DynsecRequest::prepare(payload).unwrap()),
+                payload_len: payload.len(),
+                qos: QoS::AtMostOnce,
+                now: broker.now(),
+                verdicts: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(reply, Reply::ControlAccepted { changed: true }));
+        std::fs::rename(&unavailable, &active).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("written-after-outage")
+        );
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(POLICY_RETRY + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains("written-after-outage")
+        );
+    }
 }

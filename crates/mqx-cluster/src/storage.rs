@@ -3,7 +3,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+use tokio::time::Instant;
 
 #[cfg(unix)]
 use crate::MAX_STORAGE_RESERVE;
@@ -77,6 +79,8 @@ pub(crate) struct Storage<F> {
     metrics: Arc<StorageMetrics>,
     startup_compaction: bool,
     compaction_requested: bool,
+    stage_cleanup_needed: bool,
+    archive_clock: (SystemTime, Instant),
 }
 
 impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
@@ -88,12 +92,9 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
             metrics: Arc::default(),
             startup_compaction: false,
             compaction_requested: false,
+            stage_cleanup_needed: true,
+            archive_clock: (SystemTime::now(), Instant::now()),
         };
-        // A crash during preallocation can leave all the space in the staging
-        // file instead. Remove it before statvfs and before the WAL opens.
-        if storage.report(remove_regular(&storage.dir.join(STAGED_RESERVE_FILE))) == Some(true) {
-            let _ = storage.report(storage.sync_dir());
-        }
         let reserve = storage.dir.join(RESERVE_FILE);
         if let Some(Some(metadata)) = storage.report(regular(&reserve)) {
             let bytes = metadata.len();
@@ -126,6 +127,9 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
 
     /// Request emergency compaction once per low-space episode when the reserve is enabled.
     pub(crate) fn check(&mut self, sweep_archive: bool, snapshot_size: u64) -> bool {
+        // Reclaim a leftover stage before measuring space: the temporary
+        // allocation can itself prevent the next reserve from being created.
+        self.clean_reserve_stage();
         let Some(Space { available, target }) = self.report((self.read_space)(&self.dir)) else {
             if sweep_archive {
                 let _ = self.report(self.expire_archive(false));
@@ -164,9 +168,11 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
         if target != 0
             && available.saturating_sub(target) > headroom.saturating_mul(2)
             && self.metrics.reserve.load(Ordering::Relaxed) != target
+            && !self.stage_cleanup_needed
         {
             refresh = true;
-            if self.report(self.create_reserve(target)).is_some() {
+            let created = self.create_reserve(target);
+            if self.report(created).is_some() {
                 self.metrics.reserve.store(target, Ordering::Relaxed);
                 let _ = self.report(self.sync_dir());
             }
@@ -199,12 +205,7 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        if pressure
-            || metadata
-                .modified()?
-                .elapsed()
-                .is_ok_and(|age| age > ARCHIVE_RETENTION)
-        {
+        if pressure || self.archive_age(metadata.modified()?) >= ARCHIVE_RETENTION {
             fs::remove_dir_all(path)?;
             let _ = self.report(self.sync_dir());
             return Ok(true);
@@ -212,7 +213,28 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
         Ok(false)
     }
 
-    fn create_reserve(&self, bytes: u64) -> io::Result<()> {
+    fn archive_age(&self, modified: SystemTime) -> Duration {
+        // All archive writes happen before startup or after the monitor joins.
+        // Age from that startup sample so a wall-clock step during service
+        // neither expires the archive early nor keeps a future-dated one forever.
+        let (wall, monotonic) = self.archive_clock;
+        wall.duration_since(modified)
+            .unwrap_or_default()
+            .saturating_add(monotonic.elapsed())
+    }
+
+    fn clean_reserve_stage(&mut self) {
+        if self.stage_cleanup_needed
+            && let Some(removed) = self.report(remove_regular(&self.dir.join(STAGED_RESERVE_FILE)))
+        {
+            self.stage_cleanup_needed = false;
+            if removed {
+                let _ = self.report(self.sync_dir());
+            }
+        }
+    }
+
+    fn create_reserve(&mut self, bytes: u64) -> io::Result<()> {
         let path = self.dir.join(RESERVE_FILE);
         regular(&path)?;
         let stage = self.dir.join(STAGED_RESERVE_FILE);
@@ -224,11 +246,14 @@ impl<F: Fn(&Path) -> io::Result<Space>> Storage<F> {
             options.mode(0o600);
         }
         let mut file = options.open(&stage)?;
+        self.stage_cleanup_needed = true;
         let result = allocate(&mut file, bytes).and_then(|()| file.sync_all());
         drop(file);
         let result = result.and_then(|()| fs::rename(&stage, path));
         if result.is_err() {
-            let _ = self.report(remove_regular(&stage));
+            self.clean_reserve_stage();
+        } else {
+            self.stage_cleanup_needed = false;
         }
         result
     }
@@ -305,7 +330,6 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::os::unix::fs::MetadataExt;
-    use std::time::SystemTime;
 
     #[test]
     fn reserve_target_is_five_percent_of_volume_clamped() {
@@ -460,6 +484,52 @@ mod tests {
         assert_eq!(storage.metrics.bytes(), (2 * TARGET - 1, 0));
         assert!(storage.metrics.under_pressure());
         assert!(!storage.check(false, 0));
+    }
+
+    #[test]
+    fn storage_reclaims_a_stale_reserve_stage_without_a_restart() {
+        const TARGET: u64 = 4096;
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join(STAGED_RESERVE_FILE);
+        let available = Cell::new(TARGET);
+        let mut storage = Storage::start(dir.path().into(), Some(TARGET), |_| {
+            Ok(Space {
+                available: available.get() - fs::metadata(&stage).map_or(0, |meta| meta.len()),
+                target: TARGET,
+            })
+        });
+        available.set(4 * TARGET);
+        File::create(&stage).unwrap().set_len(2 * TARGET).unwrap();
+        storage.stage_cleanup_needed = true;
+        storage.check(false, 0);
+        assert_eq!(
+            fs::metadata(dir.path().join(RESERVE_FILE)).unwrap().len(),
+            TARGET
+        );
+        assert!(!stage.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn future_dated_archive_expires_after_monotonic_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join(DISCARDED);
+        let mut storage = Storage::start(dir.path().into(), Some(0), |_| {
+            Ok(Space {
+                available: 4096,
+                target: 4096,
+            })
+        });
+        storage.archive_clock = (SystemTime::UNIX_EPOCH, Instant::now());
+        fs::create_dir(&archive).unwrap();
+        File::open(&archive)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(7_258_118_400))
+            .unwrap();
+        storage.check(true, 0);
+        assert!(archive.is_dir());
+        tokio::time::advance(ARCHIVE_RETENTION).await;
+        storage.check(true, 0);
+        assert!(!archive.exists());
     }
 
     #[test]

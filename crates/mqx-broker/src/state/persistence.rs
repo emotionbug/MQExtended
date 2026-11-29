@@ -4,6 +4,28 @@ use crate::persistence::{PersistentSession, PersistentState, PersistentSubscript
 
 use super::*;
 
+pub(super) mod dollar_roots {
+    use serde::{Deserializer, Serializer, de::IgnoredAny};
+
+    use super::*;
+
+    // Keep the snapshot sequence of names. The sessions are authoritative:
+    // old snapshots can contain roots with no live subscription.
+    pub(in crate::state) fn serialize<S: Serializer>(
+        roots: &BTreeMap<Arc<str>, usize>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(roots.keys())
+    }
+
+    pub(in crate::state) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<Arc<str>, usize>, D::Error> {
+        IgnoredAny::deserialize(deserializer)?;
+        Ok(BTreeMap::new())
+    }
+}
+
 pub(super) mod shared_members {
     use std::fmt;
 
@@ -63,10 +85,12 @@ impl State {
         offset: usize,
         bytes: Bytes,
         finish: Option<Duration>,
+        now: Duration,
     ) -> Reply {
         if !self.can_import_persistence() {
             return Reply::NoChange;
         }
+        self.expire_import(now);
         // After an interrupted bootstrap, the designated node starts again
         // from the unchanged source. No records are visible until the last part.
         if offset == 0 {
@@ -77,6 +101,7 @@ impl State {
         };
         pending.length += bytes.len();
         pending.parts.push(bytes);
+        pending.received_at = now;
         let Some(now) = finish else {
             return Reply::PersistenceStaged;
         };
@@ -269,6 +294,7 @@ impl State {
                     internal_bridge: entry.bridge.map(Box::new),
                     clean_start: false,
                     pending: VecDeque::new(),
+                    pending_bytes: 0,
                 },
             );
         }
@@ -317,8 +343,8 @@ impl State {
                 .members;
             members.replace(id, subscription);
         } else {
-            if path.starts_with('$') && dollar_root(path) != "$SYS" {
-                self.dollar_roots.insert(Arc::from(dollar_root(path)));
+            if !session.filters.contains_key(&entry.filter) {
+                track_dollar_root(&mut self.dollar_roots, path);
             }
             self.normal.insert(path, id, subscription).unwrap();
         }

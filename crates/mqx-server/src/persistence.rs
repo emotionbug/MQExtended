@@ -171,6 +171,12 @@ impl Persistence {
         let mut retry_delay = AUTOSAVE_RETRY_DELAY;
         let mut changes = None;
         loop {
+            // A reload can arrive while the preceding file job is in flight.
+            // Do not carry over its failed-path backoff to the new settings.
+            if config.has_changed().unwrap_or(false) {
+                retry_at = None;
+                retry_delay = AUTOSAVE_RETRY_DELAY;
+            }
             let (threshold, by_changes, enabled) = {
                 let config = config.borrow_and_update();
                 (
@@ -179,6 +185,11 @@ impl Persistence {
                     config.enabled,
                 )
             };
+            if !enabled || threshold == 0 || !by_changes {
+                // Drop the subscriber so MQTT acknowledgements can go back
+                // to the uncontended counting path after a reload.
+                changes = None;
+            }
             if *stop.borrow() {
                 return;
             }
@@ -193,15 +204,14 @@ impl Persistence {
                 () = async {
                     if !enabled || threshold == 0 {
                         std::future::pending().await
+                    } else if let Some(deadline) = retry_at {
+                        time::sleep_until(deadline).await;
                     } else if by_changes {
                         let changes = changes.get_or_insert_with(|| {
                             broker.watch_persistence_changes().expect("standalone broker")
                         });
                         let _ = changes.wait_for(|&current| current - last_changes >= u64::from(threshold))
                             .await.expect("standalone broker is still running");
-                        if let Some(deadline) = retry_at {
-                            time::sleep_until(deadline).await;
-                        }
                     } else {
                         // src/loop.c: mosquitto__main_loop compares whole seconds with >.
                         time::sleep_until(last_backup + Duration::from_secs(u64::from(threshold) + 1)).await;
@@ -211,19 +221,21 @@ impl Persistence {
                         last_backup = Instant::now();
                     }
                     match self.backup(broker, false).await {
-                        Ok(Some(count)) if by_changes => {
-                            // src/loop.c: only automatic backups reset the count.
-                            last_changes = count;
+                        Ok(Some(count)) => {
+                            // src/loop.c: only automatic change-based backups reset the count.
+                            if by_changes {
+                                last_changes = count;
+                            }
                             retry_at = None;
                             retry_delay = AUTOSAVE_RETRY_DELAY;
                         }
-                        Ok(None) | Err(_) if by_changes => {
-                            // The threshold is still met. Back off without waiting
-                            // for new MQTT traffic or blocking reload/shutdown.
+                        Err(_) => {
+                            // A timed backup can be months apart. Retry disk errors
+                            // without waiting for the normal interval or new traffic.
                             retry_at = Some(Instant::now() + retry_delay);
                             retry_delay = (retry_delay * 2).min(AUTOSAVE_RETRY_MAX);
                         }
-                        _ => {}
+                        Ok(None) => {}
                     }
                     let _writer = self.writer.lock().await;
                     let current = self.config.borrow().clone();
@@ -485,6 +497,60 @@ fn log_imported(path: &Path, counts: PersistenceCounts) {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[tokio::test(start_paused = true)]
+    async fn autosave_retries_a_failed_timed_save_before_the_next_interval() {
+        use tokio::sync::Notify;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct FileFailure(std::sync::Arc<Notify>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FileFailure {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().level() == &tracing::Level::ERROR {
+                    self.0.notify_one();
+                }
+            }
+        }
+
+        let unavailable = std::sync::Arc::new(Notify::new());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::Registry::default().with(FileFailure(unavailable.clone())),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-yet-created");
+        let config = PersistenceConfig {
+            enabled: true,
+            location: Some(path.clone()),
+            autosave_interval: 3600,
+            ..PersistenceConfig::default()
+        };
+        let snapshot = snapshot_path(&config);
+        let (stopping, stop) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let broker = Broker::new(mqx_broker::BrokerConfig::default());
+            Persistence::new(config).autosave(&broker, stop).await;
+        });
+        time::timeout(Duration::from_secs(3620), unavailable.notified())
+            .await
+            .unwrap();
+        assert!(!snapshot.exists());
+        fs::create_dir(&path).unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            while !snapshot.is_file() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a timed backup must retry without another hourly wait");
+        stopping.send_replace(true);
+        task.await.unwrap();
+        assert!(PersistentState::read_snapshot(&snapshot).unwrap().is_some());
+    }
 
     #[test]
     fn archive_expires_only_after_native_snapshot_exists() {

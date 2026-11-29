@@ -1,15 +1,21 @@
-use std::{collections::HashMap, io, time::Duration};
+use std::{
+    collections::HashMap,
+    future::{Future, poll_fn},
+    io,
+    task::Poll,
+    time::Duration,
+};
 
 use bytes::{Buf, BytesMut};
 use mqx_codec::{
-    self as legacy, ProtocolVersion,
+    self as legacy, PacketId, ProtocolVersion,
     v5::{self, Packet, Property, PublishAck, ReasonCode as R},
 };
 use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpSocket, TcpStream, lookup_host},
-    time::Instant,
+    time::{Instant, timeout},
 };
 
 use crate::{BridgeConfig, Dialer, Protocol};
@@ -17,10 +23,20 @@ use crate::{BridgeConfig, Dialer, Protocol};
 pub trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 
+const RETAINED_OUTPUT: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+    Notification,
+    Subscribe,
+    Unsubscribe,
+}
+
 pub(crate) struct Wire {
     stream: Box<dyn Transport>,
     input: BytesMut,
     output: BytesMut,
+    write_timeout: Duration,
     pub(crate) protocol: Protocol,
     pub(crate) last_read: Instant,
     pub(crate) last_write: Instant,
@@ -28,6 +44,7 @@ pub(crate) struct Wire {
     pub(crate) alias_max: u16,
     inbound_aliases: HashMap<u16, String>,
     outbound_aliases: HashMap<String, u16>,
+    pub(crate) control_ids: HashMap<PacketId, Control>,
 }
 
 impl Wire {
@@ -59,19 +76,35 @@ impl Wire {
         } else {
             Box::new(stream)
         };
+        Ok(Self::new(
+            stream,
+            protocol,
+            config.max_packet_size,
+            Duration::from_secs(u64::from(config.keepalive.max(1))),
+        ))
+    }
+
+    fn new(
+        stream: Box<dyn Transport>,
+        protocol: Protocol,
+        packet_limit: usize,
+        write_timeout: Duration,
+    ) -> Self {
         let now = Instant::now();
-        Ok(Self {
+        Self {
             stream,
             protocol,
             last_read: now,
             last_write: now,
-            packet_limit: config.max_packet_size,
+            packet_limit,
             alias_max: 0,
             input: BytesMut::new(),
             output: BytesMut::new(),
+            write_timeout,
             inbound_aliases: HashMap::new(),
             outbound_aliases: HashMap::new(),
-        })
+            control_ids: HashMap::new(),
+        }
     }
 
     pub(crate) fn decode(&mut self) -> Result<Option<Packet>, crate::Error> {
@@ -153,13 +186,28 @@ impl Wire {
         // lib/send_publish.c: send__real_publish applies the packet limit.
         // Bridge control packets use the raw send helpers without this check.
         if publish && self.packet_limit != 0 && self.output.len() > self.packet_limit {
+            self.recycle_output();
             return Ok(false);
         }
-        self.stream.write_all(&self.output).await?;
+        self.write_packet().await?;
         if let Some((topic, id)) = alias {
             self.outbound_aliases.insert(topic, id);
         }
+        self.recycle_output();
         self.last_write = Instant::now();
+        if publish {
+            // A bridge with an always-ready outbound inbox must still read
+            // acknowledgements and inbound packets from the same transport.
+            let read = self.read();
+            tokio::pin!(read);
+            poll_fn(|cx| {
+                Poll::Ready(match read.as_mut().poll(cx) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => Ok(()),
+                })
+            })
+            .await?;
+        }
         Ok(true)
     }
 
@@ -169,9 +217,33 @@ impl Wire {
     ) -> Result<(), crate::Error> {
         self.output.clear();
         legacy::encode(&legacy::Packet::Connect(packet), &mut self.output)?;
-        self.stream.write_all(&self.output).await?;
+        self.write_packet().await?;
+        self.recycle_output();
         self.last_write = Instant::now();
         Ok(())
+    }
+
+    async fn write_packet(&mut self) -> io::Result<()> {
+        // Unlike bridge.c's nonblocking event loop, an awaited write can
+        // prevent the peer loop from ever observing a keepalive deadline.
+        timeout(self.write_timeout, self.stream.write_all(&self.output)).await?
+    }
+
+    fn recycle_output(&mut self) {
+        if self.output.capacity() > RETAINED_OUTPUT {
+            self.output = BytesMut::new();
+        }
+    }
+
+    pub(crate) fn acknowledge_control(&mut self, id: PacketId, expected: Control) -> bool {
+        if self.control_ids.get(&id) != Some(&expected) {
+            return false;
+        }
+        self.control_ids.remove(&id);
+        if self.control_ids.is_empty() {
+            self.control_ids = HashMap::new();
+        }
+        true
     }
 
     // lib/send_publish.c: send__real_publish sends an alias + topic on its
@@ -332,4 +404,76 @@ fn downgrade(packet: Packet, _protocol: ProtocolVersion) -> Result<legacy::Packe
         Packet::Disconnect(_) => L::Disconnect,
         _ => return Err(crate::Error::Protocol),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use mqx_codec::QoS;
+    use tokio::io::duplex;
+
+    #[tokio::test(start_paused = true)]
+    async fn write_to_peer_that_stops_reading_has_a_deadline() {
+        let (socket, _peer) = duplex(1);
+        let budget = Duration::from_secs(1);
+        let mut wire = Wire::new(Box::new(socket), Protocol::V5, 0, budget);
+        let result = timeout(budget * 2, wire.send(Packet::PingReq))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(crate::Error::Io(err)) if err.kind() == io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_large_publish_releases_send_buffer_and_keeps_wire_usable() {
+        let (socket, mut peer) = duplex(2);
+        let mut wire = Wire::new(Box::new(socket), Protocol::V5, 32, Duration::from_secs(1));
+        let dropped = Packet::Publish(v5::Publish {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: String::from("test"),
+            packet_id: None,
+            properties: Vec::new(),
+            payload: Bytes::from(vec![1; 4 * RETAINED_OUTPUT]),
+        });
+        assert!(!wire.send(dropped).await.unwrap());
+        assert!(wire.output.capacity() <= RETAINED_OUTPUT);
+        assert!(wire.send(Packet::PingReq).await.unwrap());
+        assert_eq!(peer.read_u16().await.unwrap(), 0xc000);
+    }
+
+    #[tokio::test]
+    async fn outgoing_publish_keeps_remote_input_moving_with_backlog() {
+        let (socket, mut peer) = duplex(64);
+        let mut wire = Wire::new(Box::new(socket), Protocol::V5, 0, Duration::from_secs(1));
+        peer.write_all(b"\xd0\0").await.unwrap();
+        assert!(
+            wire.send(Packet::Publish(v5::Publish {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic: String::from("test"),
+                packet_id: None,
+                properties: Vec::new(),
+                payload: Bytes::from_static(b"payload"),
+            }))
+            .await
+            .unwrap()
+        );
+        assert!(matches!(wire.decode(), Ok(Some(Packet::PingResp))));
+    }
+
+    #[test]
+    fn only_matching_control_ack_releases_packet_id() {
+        let (socket, _) = duplex(2);
+        let mut wire = Wire::new(Box::new(socket), Protocol::V5, 0, Duration::from_secs(1));
+        let id = PacketId::new(7).unwrap();
+        wire.control_ids.insert(id, Control::Subscribe);
+        assert!(!wire.acknowledge_control(id, Control::Unsubscribe));
+        assert!(wire.acknowledge_control(id, Control::Subscribe));
+        assert!(!wire.acknowledge_control(id, Control::Subscribe));
+    }
 }

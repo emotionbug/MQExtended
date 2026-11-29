@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, RwLock};
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -19,8 +20,9 @@ use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{BasicNode, EntryPayload, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, watch};
+use tokio::time::Instant;
 
-use crate::lease::{Leases, Stamp};
+use crate::lease::{LeaseCommand, Leases, Stamp};
 use crate::membership::{Desired, MemberRole, MemberStatus, MembershipStatus};
 use crate::node::{Command, Leadership, LogId, Types};
 use crate::snapshot_file::{SnapshotBody, SnapshotData};
@@ -35,6 +37,7 @@ const TEMP_FILE_RANDOM_LEN: usize = 6;
 // without making the replay budget unbounded as snapshots grow.
 const MIN_SNAPSHOT_BACKLOG: u64 = 32 * 1024 * 1024;
 const MAX_SNAPSHOT_BACKLOG: u64 = 256 * 1024 * 1024;
+const SNAPSHOT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) type Snapshot = SnapshotOf<Types, SnapshotData>;
 pub(crate) type SnapshotMeta = SnapshotMetaOf<Types>;
@@ -65,6 +68,7 @@ pub(crate) struct Store<S> {
     pub(crate) state: Arc<RwLock<Applied<S>>>,
     snapshot: Arc<Mutex<Option<Snapshot>>>,
     snapshot_size: Arc<AtomicU64>,
+    snapshot_retry: watch::Sender<bool>,
     snapshot_limit: u64,
     dir: Arc<Path>,
     disk_open: Arc<SyncMutex<bool>>,
@@ -79,6 +83,7 @@ impl<S> Clone for Store<S> {
             state: self.state.clone(),
             snapshot: self.snapshot.clone(),
             snapshot_size: self.snapshot_size.clone(),
+            snapshot_retry: self.snapshot_retry.clone(),
             snapshot_limit: self.snapshot_limit,
             dir: self.dir.clone(),
             disk_open: self.disk_open.clone(),
@@ -131,6 +136,7 @@ impl<S: StateMachine> Store<S> {
             state: Arc::new(RwLock::new(state)),
             snapshot: Arc::new(Mutex::new(snapshot)),
             snapshot_size: Arc::new(AtomicU64::new(snapshot_size)),
+            snapshot_retry: watch::channel(false).0,
             snapshot_limit: crate::DEFAULT_MAX_SNAPSHOT_SIZE,
             dir: dir.into(),
             disk_open: Arc::new(SyncMutex::new(true)),
@@ -152,8 +158,17 @@ impl<S: StateMachine> Store<S> {
         Ok(())
     }
 
-    pub(crate) fn expire(&self, stamp: Stamp, timeout_ms: u64) -> Vec<crate::lease::LeaseCommand> {
-        self.state.read().unwrap().leases.expired(stamp, timeout_ms)
+    pub(crate) fn expire(
+        &self,
+        stamp: impl FnOnce(Option<Duration>) -> Stamp,
+        timeout_ms: u64,
+    ) -> (Vec<LeaseCommand>, bool) {
+        let state = self.state.read().unwrap();
+        let time = state.app.lease_expiry_time();
+        (
+            state.leases.expired(stamp(time), timeout_ms),
+            time.is_some(),
+        )
     }
 
     pub(crate) fn snapshot_backlog_ready(&self) -> bool {
@@ -166,6 +181,10 @@ impl<S: StateMachine> Store<S> {
         self.state
             .try_read()
             .is_ok_and(|state| state.app_bytes_since_snapshot >= snapshot_backlog_budget(size))
+    }
+
+    pub(crate) fn snapshot_retry_tick(&self) {
+        self.snapshot_retry.send_replace(false);
     }
 
     pub(crate) fn last_applied(&self) -> Option<LogId> {
@@ -248,6 +267,7 @@ impl<S: StateMachine> Store<S> {
     }
 
     pub(crate) async fn close(&self) -> io::Result<()> {
+        self.snapshot_retry.send_replace(true);
         let disk_open = self.disk_open.clone();
         tokio::task::spawn_blocking(move || *disk_open.lock().unwrap() = false)
             .await
@@ -327,11 +347,14 @@ impl<S: StateMachine> Applied<S> {
         app: &[u8],
     ) -> io::Result<()> {
         self.app
-            .restore_versioned(version, app)
+            .restore_versioned_with_retired(version, app, &control.retired)
             .map_err(application_data_error)?;
         self.leases = control.leases;
         self.desired = control.desired;
         self.retired = control.retired;
+        self.leases.retain(|id, status| {
+            status != crate::NodeStatus::Down || meta.last_membership.get_node(&id).is_some()
+        });
         self.last_applied = meta.last_log_id;
         self.app_bytes_since_snapshot = 0;
         self.app_dirty_at = Some(meta.last_log_id.map_or(0, |id| id.index));
@@ -362,6 +385,11 @@ impl<S: StateMachine> Applied<S> {
                     self.app_dirty_at = Some(log_id.index);
                     self.app.on_members_removed(log_id.index, &self.retired);
                 }
+                // A node can be removed while it is still alive. Keep its
+                // lease until Down has run, so its sessions and wills are handled.
+                self.leases.retain(|id, status| {
+                    status != crate::NodeStatus::Down || membership.get_node(&id).is_some()
+                });
                 for (&id, _) in membership.nodes() {
                     self.leases.ensure(id);
                 }
@@ -386,21 +414,44 @@ impl<S: StateMachine> Applied<S> {
                     Ok(None)
                 }
             }
-            EntryPayload::Normal(Command::Lease(command)) => {
-                if let Some(event) = self.leases.apply(log_id, command) {
-                    self.app_dirty_at = Some(log_id.index);
-                    status.send_if_modified(|status| {
-                        if let Some(member) = status.members.get_mut(&event.node_id) {
-                            member.liveness = event.status;
-                            true
-                        } else {
-                            false
+            EntryPayload::Normal(
+                command @ (Command::Lease(_) | Command::LeaseWithoutAppTime(_)),
+            ) => {
+                let (command, has_app_time) = match command {
+                    Command::Lease(command) => (command, true),
+                    Command::LeaseWithoutAppTime(command) => (command, false),
+                    _ => unreachable!(),
+                };
+                match self.leases.apply(log_id, command) {
+                    Ok(Some(event)) => {
+                        self.app_dirty_at = Some(log_id.index);
+                        status.send_if_modified(|status| {
+                            if let Some(member) = status.members.get_mut(&event.node_id) {
+                                member.liveness = event.status;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        self.app.on_node_event_with_time(
+                            event,
+                            has_app_time.then_some(event.occurred_at),
+                        );
+                        let _ = events.send(event);
+                        if event.status == crate::NodeStatus::Down
+                            && self.membership.get_node(&event.node_id).is_none()
+                        {
+                            self.leases.remove(event.node_id);
                         }
-                    });
-                    self.app.on_node_event(event);
-                    let _ = events.send(event);
+                        Ok(None)
+                    }
+                    Err(()) if respond && matches!(command, LeaseCommand::Heartbeat { .. }) => {
+                        // A stale proposal may commit in another term, but it
+                        // did not renew the lease and cannot authorize serving.
+                        Err("lease heartbeat was superseded".into())
+                    }
+                    _ => Ok(None),
                 }
-                Ok(None)
             }
             EntryPayload::Normal(Command::Desired(desired)) => {
                 if format == 1 {
@@ -420,7 +471,7 @@ impl<S: StateMachine> Applied<S> {
 
 impl<S: StateMachine> RaftStateMachine<Types> for Store<S> {
     type SnapshotData = SnapshotData;
-    type SnapshotBuilder = Self;
+    type SnapshotBuilder = SnapshotBuilder<S>;
 
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembership)> {
         let state = self.state.read().unwrap();
@@ -491,15 +542,77 @@ impl<S: StateMachine> RaftStateMachine<Types> for Store<S> {
         Ok(self.snapshot.lock().await.clone())
     }
 
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        Some(SnapshotBuilder {
+            store: self.clone(),
+            retry: !force,
+        })
+    }
+
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        self.clone()
+        SnapshotBuilder {
+            store: self.clone(),
+            retry: false,
+        }
     }
 }
 
-impl<S: StateMachine> RaftSnapshotBuilder<Types> for Store<S> {
+pub(crate) struct SnapshotBuilder<S> {
+    store: Store<S>,
+    retry: bool,
+}
+
+impl<S: StateMachine> RaftSnapshotBuilder<Types> for SnapshotBuilder<S> {
     type SnapshotData = SnapshotData;
 
     async fn build_snapshot(&mut self) -> io::Result<Snapshot> {
+        if !self.retry {
+            return self.store.build_snapshot().await;
+        }
+        retry_snapshot(self.store.snapshot_retry.subscribe(), || {
+            self.store.build_snapshot()
+        })
+        .await
+    }
+}
+
+async fn retry_snapshot<F: Future<Output = io::Result<Snapshot>> + Send>(
+    mut storage_poll: watch::Receiver<bool>,
+    mut build: impl FnMut() -> F,
+) -> io::Result<Snapshot> {
+    let mut warned = false;
+    loop {
+        if *storage_poll.borrow() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match build().await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                if !warned {
+                    warned = true;
+                    tracing::warn!(%error, "Insufficient space for Raft snapshot; will retry compaction");
+                }
+            }
+            result => return result,
+        }
+        // Keep OpenRaft's one-build slot, but no snapshot or state lock.
+        // Wait for storage maintenance to run before another disk attempt.
+        let retry_at = Instant::now() + SNAPSHOT_RETRY_INTERVAL;
+        drop(
+            storage_poll
+                .wait_for(|&stopping| stopping || Instant::now() >= retry_at)
+                .await
+                .map_err(|_| io::ErrorKind::BrokenPipe)?,
+        );
+    }
+}
+
+impl<S: StateMachine> Store<S> {
+    async fn build_snapshot(&self) -> io::Result<Snapshot> {
         // A spawned blocking job can outlive its caller. Keep the publication
         // lock through both the rename and the matching cache update.
         let mut current = self.snapshot.clone().lock_owned().await;
@@ -790,10 +903,48 @@ mod tests {
         assert!(symlink.is_symlink());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn disk_full_snapshot_resumes_after_storage_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let (storage, polls) = watch::channel(false);
+        let mut first = true;
+        let mut result = std::pin::pin!(retry_snapshot(polls, || {
+            let full = std::mem::take(&mut first);
+            async move {
+                if full {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                let meta = SnapshotMeta::default();
+                let snapshot = SnapshotData::build(
+                    path,
+                    SNAPSHOT_FILE,
+                    &meta,
+                    Bytes::new(),
+                    SnapshotBody::Encoded(b"compacted"),
+                    (2, 1),
+                )?;
+                Ok(Snapshot { meta, snapshot })
+            }
+        }));
+        assert!(futures_util::poll!(&mut result).is_pending());
+        assert!(!path.join(SNAPSHOT_FILE).exists());
+        tokio::time::advance(SNAPSHOT_RETRY_INTERVAL).await;
+        assert!(futures_util::poll!(&mut result).is_pending());
+        storage.send_replace(false);
+        assert_eq!(
+            result.await.unwrap().snapshot.application().unwrap(),
+            b"compacted"
+        );
+        let fatal = retry_snapshot(storage.subscribe(), || {
+            std::future::ready(Err(io::ErrorKind::InvalidData.into()))
+        })
+        .await;
+        assert_eq!(fatal.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
     #[tokio::test]
     async fn control_compaction_preserves_application_hooks_and_previous_images() {
-        use crate::lease::LeaseCommand;
-
         #[derive(Default)]
         struct Counts(u8);
         impl StateMachine for Counts {
@@ -817,7 +968,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(Counts::default(), dir.path().into(), 2).unwrap();
+        let store = Store::open(Counts::default(), dir.path().into(), 2).unwrap();
         let initial = store.build_snapshot().await.unwrap();
         let leader = Leadership {
             term: 1,
@@ -837,9 +988,9 @@ mod tests {
                     .collect::<BTreeMap<_, _>>(),
             ))
         };
-        let heartbeat = |millis| {
+        let heartbeat = |node_id, millis| {
             EntryPayload::Normal(Command::Lease(LeaseCommand::Heartbeat {
-                node_id: 1,
+                node_id,
                 stamp: Stamp {
                     leader,
                     millis,
@@ -850,11 +1001,25 @@ mod tests {
         let app = EntryPayload::Normal(Command::App(version::encode(&8u8, 1, true).unwrap()));
         for (index, (payload, expected)) in [
             (membership(&[1, 2]), 0), // only the snapshot header changes
-            (heartbeat(1), 1),        // node became alive
-            (heartbeat(2), 1),        // no liveness transition
-            (membership(&[1]), 3),    // member removal reached the application
-            (app, 11),
-            (EntryPayload::Blank, 11),
+            (heartbeat(1, 1), 1),     // node became alive
+            (heartbeat(1, 2), 1),     // no liveness transition
+            (heartbeat(2, 3), 2),
+            (membership(&[1]), 4), // member removal reached the application
+            (
+                EntryPayload::Normal(Command::Lease(LeaseCommand::Expire {
+                    node_id: 2,
+                    heartbeat_index: Some(3),
+                    stamp: Stamp {
+                        leader,
+                        millis: 10,
+                        occurred_at: Duration::from_millis(10),
+                    },
+                    timeout_ms: 5,
+                })),
+                5, // retirement still delivers Down once, before deleting the lease
+            ),
+            (app, 13),
+            (EntryPayload::Blank, 13),
         ]
         .into_iter()
         .enumerate()
@@ -870,9 +1035,39 @@ mod tests {
             assert_eq!(snapshot.meta.last_log_id, Some(id));
             assert_eq!(snapshot.snapshot.application().unwrap(), [expected]);
         }
+        let stale = store
+            .state
+            .write()
+            .unwrap()
+            .apply_entry(
+                &store.status,
+                &store.events,
+                2,
+                EntryOf::<Types> {
+                    log_id: LogId::new(
+                        Leadership {
+                            term: 2,
+                            node_id: 1,
+                        },
+                        8,
+                    ),
+                    payload: heartbeat(1, 3),
+                },
+                true,
+            )
+            .unwrap();
+        assert!(
+            stale.is_err(),
+            "a heartbeat stamped in the old term cannot renew"
+        );
         assert_eq!(initial.snapshot.application().unwrap(), [0]);
         let restarted = Store::open(Counts::default(), dir.path().into(), 2).unwrap();
-        assert_eq!(restarted.state.read().unwrap().app.0, 11);
+        assert_eq!(restarted.state.read().unwrap().app.0, 13);
+        assert_eq!(restarted.status.borrow().retired, BTreeSet::from([2]));
+        assert_eq!(
+            restarted.state.read().unwrap().leases.statuses(),
+            BTreeMap::from([(1, crate::NodeStatus::Alive)])
+        );
     }
 
     struct PausedEncoder {
@@ -944,7 +1139,7 @@ mod tests {
         });
         disk_locked.notified().await;
 
-        let mut builder = store.clone();
+        let builder = store.clone();
         let job = tokio::spawn(async move { builder.build_snapshot().await });
         // This task must still run on a single worker while encoding is paused.
         entered.notified().await;

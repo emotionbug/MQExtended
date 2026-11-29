@@ -19,12 +19,14 @@ use std::{
 use mqx_broker::{ControlInventory, ControlListener};
 use mqx_proxy::{PROXY_HEADER_TIMEOUT, ProxyOptions};
 use mqx_ws::WsOptions;
-use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+use socket2::SockRef;
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::{
     net::{TcpListener, lookup_host},
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -34,6 +36,23 @@ use crate::{
     tls::{self, ListenerAcceptor},
     transport::{self, PeerAddress, SocketStream},
 };
+
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(100);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct AcceptBackoff(Option<(Instant, Duration)>);
+
+impl AcceptBackoff {
+    fn failed(&mut self) -> bool {
+        let first = self.0.is_none();
+        let delay = self.0.map_or(ACCEPT_RETRY_MIN, |(_, last)| {
+            (last * 2).min(ACCEPT_RETRY_MAX)
+        });
+        self.0 = Some((Instant::now() + delay, delay));
+        first
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CertIdentity {
@@ -82,12 +101,12 @@ pub struct Connection {
 
 pub struct Server {
     listeners: Vec<BoundListener>,
-    certificate_fingerprints: Vec<CertificateFingerprint>,
     global_limit: Option<Arc<Semaphore>>,
     set_tcp_nodelay: bool,
     connection_messages: bool,
     observed_broker: Option<mqx_broker::Broker>,
     watchdog: Option<Duration>,
+    last_iteration: watch::Sender<Instant>,
 }
 
 /// Non-terminating events dispatched by the listener loop.
@@ -105,6 +124,7 @@ pub enum BrokerSignal {
 struct BoundListener {
     sockets: Vec<ListeningSocket>,
     options: Arc<ListenerOptions>,
+    certificate: Option<CertificateFingerprint>,
 }
 
 enum ListeningSocket {
@@ -117,16 +137,33 @@ enum ListeningSocket {
 }
 
 impl ListeningSocket {
-    async fn accept(&self) -> io::Result<(SocketStream, Option<SocketAddr>)> {
+    async fn accept(
+        &self,
+        budget: Option<&Arc<Semaphore>>,
+        retry: Option<Instant>,
+    ) -> io::Result<(
+        SocketStream,
+        Option<SocketAddr>,
+        Option<OwnedSemaphorePermit>,
+    )> {
+        if let Some(retry) = retry {
+            tokio::time::sleep_until(retry).await;
+        }
+        // Reserve capacity before the kernel allocates a client descriptor.
+        // On cancellation, an unused reservation is returned immediately.
+        let permit = match budget {
+            Some(budget) => Some(budget.clone().acquire_owned().await.expect("live budget")),
+            None => None,
+        };
         match self {
             Self::Tcp(socket) => {
                 let (stream, address) = socket.accept().await?;
-                Ok((SocketStream::Tcp(stream), Some(address)))
+                Ok((SocketStream::Tcp(stream), Some(address), permit))
             }
             #[cfg(unix)]
             Self::Unix { socket, .. } => {
                 let (stream, _) = socket.accept().await?;
-                Ok((SocketStream::Unix(stream), None))
+                Ok((SocketStream::Unix(stream), None, permit))
             }
         }
     }
@@ -149,71 +186,138 @@ struct LiveTls {
     proxy: Option<ProxyOptions>,
 }
 
-type CertificateFingerprint = [Option<CertificateFileMetadata>; 5];
+#[derive(PartialEq, Eq)]
+struct CertificateFingerprint {
+    files: [Option<CertificateFileMetadata>; 5],
+    ca_entries: Vec<(u32, u32, Option<CertificateFileMetadata>)>,
+}
 
 #[derive(PartialEq, Eq)]
 struct CertificateFileMetadata {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
-    identity: (u64, u64),
+    identity: (u64, u64, i64, i64),
 }
 
-fn certificate_fingerprint(tls: &crate::TlsConfig) -> CertificateFingerprint {
-    [
-        tls.certfile.as_deref(),
-        tls.keyfile.as_deref(),
-        tls.cafile.as_deref(),
-        tls.capath.as_deref(),
-        tls.crlfile.as_deref(),
-    ]
-    .map(|path| {
-        let metadata = fs::metadata(path?).ok()?;
-        Some(CertificateFileMetadata {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            identity: (metadata.dev(), metadata.ino()),
-        })
+fn certificate_file_metadata(path: &Path) -> Option<CertificateFileMetadata> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(CertificateFileMetadata {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
     })
 }
 
-/// Replaces certificates and per-connection TLS options on bound MQTT
-/// listeners without rebinding sockets.
+fn certificate_fingerprint(tls: &crate::TlsConfig) -> CertificateFingerprint {
+    CertificateFingerprint {
+        files: [
+            tls.certfile.as_deref(),
+            tls.keyfile.as_deref(),
+            tls.cafile.as_deref(),
+            tls.capath.as_deref(),
+            tls.crlfile.as_deref(),
+        ]
+        .map(|path| certificate_file_metadata(path?)),
+        // Follow hashed CA links as well as watching their parent directory:
+        // replacing a target outside capath does not change the directory.
+        ca_entries: tls
+            .capath
+            .as_deref()
+            .and_then(|directory| tls::capath_entries(directory).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(hash, index, path)| (hash, index, certificate_file_metadata(&path)))
+            .collect(),
+    }
+}
+
+/// Replaces certificates and per-connection TLS options on bound listeners
+/// without rebinding sockets.
 pub struct CertificateReloader {
-    listeners: Vec<Arc<ListenerOptions>>,
-    fingerprints: Vec<CertificateFingerprint>,
+    listeners: Vec<CertificateWatch>,
+}
+
+struct CertificateWatch {
+    listener: Arc<ListenerOptions>,
+    desired: Arc<crate::TlsConfig>,
+    proxy: Option<ProxyOptions>,
+    loaded: Option<CertificateFingerprint>,
+    failed: bool,
+}
+
+impl CertificateWatch {
+    fn new(listener: Arc<ListenerOptions>, loaded: Option<CertificateFingerprint>) -> Self {
+        let LiveTls { tls, proxy, .. } = listener.live.borrow().clone();
+        Self {
+            listener,
+            desired: tls,
+            proxy,
+            loaded,
+            failed: false,
+        }
+    }
+
+    fn refresh(&mut self, sampled: Option<CertificateFingerprint>) {
+        // Mosquitto src/listeners.c: listeners__reload_all_certificates
+        // reloads existing TLS contexts; it does not enable TLS on a plain
+        // listener. Keep using the old context until a new one is complete.
+        let acceptor = if sampled.is_some() {
+            let config = &self.listener.config;
+            match tls::acceptor_for(config.port, config.protocol, &self.desired) {
+                Ok(acceptor) => acceptor,
+                Err(error) => {
+                    if !std::mem::replace(&mut self.failed, true) {
+                        tracing::error!("Certificate reload failed: {error}");
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.listener.live.send_replace(LiveTls {
+            acceptor,
+            tls: self.desired.clone(),
+            proxy: self.proxy,
+        });
+        self.loaded = sampled;
+        self.failed = false;
+    }
+
+    fn refresh_changed(&mut self) {
+        if let Some(old) = &self.loaded {
+            let sampled = certificate_fingerprint(&self.desired);
+            if self.failed || old != &sampled {
+                if !self.failed {
+                    tracing::info!("Listener certificate files changed; reloading certificates.");
+                }
+                self.refresh(Some(sampled));
+            }
+        }
+    }
 }
 
 impl CertificateReloader {
-    fn certificate_files_changed(&mut self) -> bool {
-        let mut changed = false;
-        let mut fingerprints = self.fingerprints.iter_mut();
-        for listener in &self.listeners {
-            let live = listener.live.borrow();
-            if live.acceptor.is_some() {
-                let old = fingerprints
-                    .next()
-                    .expect("bound TLS listener has a fingerprint");
-                let new = certificate_fingerprint(&live.tls);
-                if *old != new {
-                    *old = new;
-                    changed = true;
-                }
-            }
+    fn refresh_changed(&mut self) {
+        for listener in &mut self.listeners {
+            listener.refresh_changed();
         }
-        changed
     }
 
     /// Apply listener TLS settings from a successfully parsed configuration.
     /// With no new configuration, reread the most recently selected paths.
     pub fn refresh(&mut self, fresh: Option<&ServerConfig>) {
-        for listener in &self.listeners {
-            let live = listener.live.borrow().clone();
-            let mut tls = (*live.tls).clone();
-            let mut proxy = live.proxy;
+        for watch in &mut self.listeners {
             if let Some(fresh) = fresh {
-                let new = &fresh.listeners[listener.index].tls;
+                let new = &fresh.listeners[watch.listener.index].tls;
+                let tls = Arc::make_mut(&mut watch.desired);
                 // Mosquitto src/conf.c: config__read_file_core keeps a path the
                 // reloaded file omits; listener__set_defaults resets the flags.
                 for (active, next) in [
@@ -229,32 +333,16 @@ impl CertificateReloader {
                 tls.use_identity_as_username = new.use_identity_as_username;
                 tls.use_subject_as_username = new.use_subject_as_username;
                 tls.disable_client_cert_date_checks = new.disable_client_cert_date_checks;
-                if let Some(proxy) = &mut proxy {
+                if let Some(proxy) = &mut watch.proxy {
                     proxy.require_certificate = new.require_certificate;
                     proxy.use_identity_as_username = new.use_identity_as_username;
                 }
             }
-            // Mosquitto src/listeners.c: listeners__reload_all_certificates
-            // reloads only listeners that opened an SSL context at startup,
-            // with the paths read by config__read; src/net.c:
-            // net__load_certificates also reapplies require_certificate and
-            // loads the reread crlfile.
-            let acceptor = if live.acceptor.is_some() {
-                match tls::mqtt_acceptor(listener.config.port, &tls) {
-                    Ok(acceptor) => acceptor,
-                    Err(error) => {
-                        tracing::error!("Certificate reload failed: {error}");
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            listener.live.send_replace(LiveTls {
-                acceptor,
-                tls: Arc::new(tls),
-                proxy,
-            });
+            let sampled = watch
+                .loaded
+                .as_ref()
+                .map(|_| certificate_fingerprint(&watch.desired));
+            watch.refresh(sampled);
         }
     }
 }
@@ -263,7 +351,6 @@ impl Server {
     /// Resolves hosts, builds TLS state, and binds all sockets before serving any clients.
     pub async fn bind(config: &ServerConfig) -> Result<Self, ServerError> {
         let mut listeners = Vec::new();
-        let mut certificate_fingerprints = Vec::new();
         let mut first_failure = None;
         if config.local_only {
             tracing::warn!(
@@ -296,8 +383,9 @@ impl Server {
                 });
             // Sample before loading TLS material, so a renewal during startup
             // is not mistaken for the set already loaded in the acceptor.
-            let certificate_fingerprint = (!http && listener.tls.certfile.is_some())
-                .then(|| certificate_fingerprint(&listener.tls));
+            let certificate = (listener.tls.certfile.is_some()
+                && (!http || listener.tls.keyfile.is_some()))
+            .then(|| certificate_fingerprint(&listener.tls));
             // Mosquitto src/listeners.c: listeners__start ignores
             // http_api__start's result, so an HTTP listener that cannot load
             // its certificate, resolve its host or bind is skipped.
@@ -369,7 +457,6 @@ impl Server {
                 }
             }
             if !sockets.is_empty() {
-                certificate_fingerprints.extend(certificate_fingerprint);
                 let (live, _) = watch::channel(LiveTls {
                     acceptor,
                     tls: Arc::new(listener.tls.clone()),
@@ -377,6 +464,7 @@ impl Server {
                 });
                 listeners.push(BoundListener {
                     sockets,
+                    certificate,
                     options: Arc::new(ListenerOptions {
                         config: Arc::new(listener.clone()),
                         index,
@@ -404,13 +492,13 @@ impl Server {
         }
         Ok(Self {
             listeners,
-            certificate_fingerprints,
             global_limit: (config.limits.global_max_connections > 0)
                 .then(|| Arc::new(Semaphore::new(config.limits.global_max_connections))),
             set_tcp_nodelay: config.set_tcp_nodelay,
             connection_messages: config.log.connection_messages,
             observed_broker: None,
             watchdog: None,
+            last_iteration: watch::Sender::new(Instant::now()),
         })
     }
 
@@ -424,6 +512,10 @@ impl Server {
     pub fn with_broker_observation(mut self, broker: mqx_broker::Broker) -> Self {
         self.observed_broker = Some(broker);
         self
+    }
+
+    pub(crate) fn watch_serve_loop(&self) -> watch::Receiver<Instant> {
+        self.last_iteration.subscribe()
     }
 
     /// Returns the bound TCP addresses; Unix listeners are identified by their paths.
@@ -652,13 +744,14 @@ impl Server {
         let handler = Arc::new(handler);
         let mut certificates = CertificateReloader {
             listeners: Vec::new(),
-            fingerprints: self.certificate_fingerprints,
         };
+        let (mqtt_fds, http_fds) = descriptor_budgets(&self.listeners);
         for listener in self.listeners {
             let mqtt = listener.options.config.protocol != ListenerProtocol::HttpApi;
-            if mqtt {
-                certificates.listeners.push(listener.options.clone());
-            }
+            certificates.listeners.push(CertificateWatch::new(
+                listener.options.clone(),
+                listener.certificate,
+            ));
             for socket in listener.sockets {
                 let worker = SocketWorker {
                     socket,
@@ -667,6 +760,11 @@ impl Server {
                         self.global_limit.clone()
                     } else {
                         None
+                    },
+                    fd_budget: if mqtt {
+                        mqtt_fds.clone()
+                    } else {
+                        http_fds.clone()
                     },
                     set_tcp_nodelay: self.set_tcp_nodelay,
                     connection_messages: mqtt && self.connection_messages,
@@ -688,6 +786,7 @@ impl Server {
 
         tokio::pin!(stop);
         let result = loop {
+            self.last_iteration.send_replace(Instant::now());
             tokio::select! {
                 biased;
                 () = &mut stop => break Ok(()),
@@ -713,13 +812,9 @@ impl Server {
                         // Mosquitto src/signals.c: signal__flag_check stops on security init failure.
                         break Err(ServerError::SecurityReload(error.to_string()));
                     }
-                    certificates.certificate_files_changed();
                 }
                 () = &mut refresh_tick => {
-                    if !certificates.fingerprints.is_empty() && certificates.certificate_files_changed() {
-                        tracing::info!("Listener certificate files changed; reloading certificates.");
-                        certificates.refresh(None);
-                    }
+                    certificates.refresh_changed();
                     auxiliary(BrokerSignal::PolicyCheck).await;
                     // Keep a full interval between policy observations even
                     // when a scheduled check is delayed by another reload.
@@ -746,6 +841,7 @@ struct SocketWorker {
     socket: ListeningSocket,
     options: Arc<ListenerOptions>,
     global_limit: Option<Arc<Semaphore>>,
+    fd_budget: Option<Arc<Semaphore>>,
     set_tcp_nodelay: bool,
     connection_messages: bool,
     observed_broker: Option<mqx_broker::Broker>,
@@ -758,11 +854,13 @@ impl SocketWorker {
         F: Future<Output = ()> + Send + 'static,
     {
         let mut connections = JoinSet::new();
+        let mut retry = AcceptBackoff::default();
         let Self {
             socket,
             options,
             global_limit,
             set_tcp_nodelay,
+            fd_budget,
             connection_messages,
             observed_broker,
         } = self;
@@ -775,12 +873,16 @@ impl SocketWorker {
                         tracing::error!("Connection task failed: {error}");
                     }
                 }
-                accepted = socket.accept() => {
-                    let (stream, peer_addr) = match accepted {
-                        Ok(pair) => pair,
+                accepted = socket.accept(fd_budget.as_ref(), retry.0.map(|(at, _)| at)) => {
+                    let (stream, peer_addr, fd) = match accepted {
+                        Ok(pair) => {
+                            retry.0 = None;
+                            pair
+                        }
                         Err(error) => {
-                            tracing::warn!("Listener accept failed: {error}");
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            if retry.failed() {
+                                tracing::warn!("Listener accept failed: {error}");
+                            }
                             continue;
                         }
                     };
@@ -809,12 +911,18 @@ impl SocketWorker {
                     if set_tcp_nodelay && let Err(error) = stream.set_tcp_nodelay() {
                         tracing::warn!("Unable to set TCP_NODELAY: {error}");
                     }
+                    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                    if let SocketStream::Tcp(socket) = &stream
+                        && let Err(error) = set_tcp_keepalive(&SockRef::from(socket))
+                    {
+                        tracing::debug!("Unable to configure TCP keepalive: {error}");
+                    }
                     let handler = handler.clone();
                     let options = options.clone();
                     let mut cancel = cancel.clone();
                     let observation = observed_broker.as_ref().map(mqx_broker::Broker::track_socket);
                     connections.spawn(async move {
-                        let _permits = (local, global);
+                        let _permits = (local, global, fd);
                         let connection_messages = || observation.as_ref().map_or(
                             connection_messages,
                             mqx_broker::SocketObservation::connection_messages,
@@ -881,6 +989,68 @@ impl SocketWorker {
         drop(socket);
         while connections.join_next().await.is_some() {}
     }
+}
+
+fn set_tcp_keepalive(socket: &Socket) -> io::Result<()> {
+    // MQTT keepalive 0 disables the MQTT timer, not dead transport detection.
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(300));
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(30))
+        .with_retries(3);
+    socket.set_tcp_keepalive(&keepalive)
+}
+
+fn descriptor_budgets(
+    listeners: &[BoundListener],
+) -> (Option<Arc<Semaphore>>, Option<Arc<Semaphore>>) {
+    #[cfg(unix)]
+    {
+        use nix::sys::resource::{RLIM_INFINITY, Resource::RLIMIT_NOFILE, getrlimit};
+
+        if let Ok((soft, _)) = getrlimit(RLIMIT_NOFILE)
+            && soft != RLIM_INFINITY
+        {
+            // Count startup descriptors (including storage and listener
+            // sockets) once, not on every accept. Allow runtime slack for
+            // peer sockets, bridges, log rotation, and snapshot/WAL files.
+            let open = fs::read_dir("/proc/self/fd").map_or_else(
+                |_| 3 + listeners.iter().map(|l| l.sockets.len()).sum::<usize>(),
+                |entries| entries.count().saturating_sub(1),
+            );
+            let available = usize::try_from(soft)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(open);
+            let reserve = (available / 2).min(4096);
+            // Keep the control-plane listener reachable at full MQTT load;
+            // an HTTP static response may also own a second descriptor.
+            let http = if listeners
+                .iter()
+                .any(|l| l.options.config.protocol == ListenerProtocol::HttpApi)
+            {
+                (reserve / 4).min(64)
+            } else {
+                0
+            };
+            let mqtt = available.saturating_sub(reserve + http);
+            let budget =
+                |count: usize| Some(Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS))));
+            return (budget(mqtt), budget(http));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = listeners;
+    (None, None)
 }
 
 async fn listener_addresses(
@@ -1007,6 +1177,12 @@ fn bind_socket(address: SocketAddr, dual_stack: bool) -> io::Result<TcpListener>
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
+    // Linux inherits these options on accept. Set them once per listener
+    // rather than adding four socket syscalls on every new connection.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if let Err(error) = set_tcp_keepalive(&socket) {
+        tracing::debug!("Unable to configure TCP keepalive: {error}");
+    }
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     if address.is_ipv6() {
@@ -1115,5 +1291,190 @@ impl Drop for UnixSocketPath {
     fn drop(&mut self) {
         // A replacement listener may already be serving at our former pathname.
         let _ = unlink_same_socket(&self.path, self.dev, self.ino);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::poll_fn, pin::pin, task::Poll};
+    use tokio::{io::duplex, net::TcpStream};
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_accept_backs_off_until_a_successful_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = ListeningSocket::Tcp(listener);
+        let _client = TcpStream::connect(address).await.unwrap();
+        let mut retry = AcceptBackoff::default();
+        assert!(retry.failed());
+        for _ in 0..10 {
+            assert!(!retry.failed(), "warn only once during a streak");
+        }
+        let started = Instant::now();
+        listener
+            .accept(None, retry.0.map(|(at, _)| at))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        retry.0 = None;
+        assert!(retry.failed(), "a new error streak must warn again");
+        let _client = TcpStream::connect(address).await.unwrap();
+        let started = Instant::now();
+        listener
+            .accept(None, retry.0.map(|(at, _)| at))
+            .await
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn client_descriptor_budget_waits_before_accept_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = ListeningSocket::Tcp(listener);
+        let budget = Arc::new(Semaphore::new(1));
+        let _first = TcpStream::connect(address).await.unwrap();
+        let first = listener.accept(Some(&budget), None).await.unwrap();
+        let second = TcpStream::connect(address).await.unwrap();
+        let mut serving = pin!(listener.accept(Some(&budget), None));
+        assert!(poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx).is_pending())).await);
+        drop(first);
+        assert_eq!(serving.await.unwrap().1, Some(second.local_addr().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn https_keeps_the_old_certificate_until_the_requested_files_arrive() {
+        use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+        use rcgen::{CertifiedKey, generate_simple_self_signed};
+        use tokio_openssl::SslStream;
+
+        async fn peer_certificate(listener: &ListenerOptions) -> Vec<u8> {
+            let acceptor = listener.live.borrow().acceptor.clone().unwrap();
+            let ListenerAcceptor::Rustls(acceptor) = acceptor else {
+                unreachable!("HTTPS uses the rustls acceptor");
+            };
+            let (client, server) = duplex(32_768);
+            let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+            // The test compares the exact peer certificate rather than relying on wall time.
+            connector.set_verify(SslVerifyMode::NONE);
+            let ssl = connector
+                .build()
+                .configure()
+                .unwrap()
+                .into_ssl("localhost")
+                .unwrap();
+            let mut client = SslStream::new(ssl, client).unwrap();
+            let (client_result, server_result) = tokio::join!(
+                std::pin::Pin::new(&mut client).connect(),
+                acceptor.accept(server)
+            );
+            client_result.unwrap();
+            server_result.unwrap();
+            client.ssl().peer_certificate().unwrap().to_der().unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("old.pem");
+        let key_path = dir.path().join("old.key");
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        fs::write(&cert_path, cert.pem()).unwrap();
+        fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+        let mut config = ServerConfig::parse(
+            "listener 1883 127.0.0.1\nlistener 9883 127.0.0.1\nprotocol http_api\n",
+        )
+        .unwrap();
+        for listener in &mut config.listeners {
+            listener.port = 0;
+        }
+        config.listeners[1].tls.certfile = Some(cert_path);
+        config.listeners[1].tls.keyfile = Some(key_path);
+        let mut server = Server::bind(&config).await.unwrap();
+        let bound = server.listeners.pop().unwrap();
+        let mut reload = CertificateReloader {
+            listeners: vec![CertificateWatch::new(
+                bound.options.clone(),
+                bound.certificate,
+            )],
+        };
+        assert_eq!(peer_certificate(&bound.options).await, cert.der().as_ref());
+
+        let cert_path = dir.path().join("new.pem");
+        let key_path = dir.path().join("new.key");
+        config.listeners[1].tls.certfile = Some(cert_path.clone());
+        config.listeners[1].tls.keyfile = Some(key_path.clone());
+        #[cfg(unix)]
+        nix::unistd::mkfifo(&cert_path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        reload.refresh(Some(&config));
+        assert_eq!(peer_certificate(&bound.options).await, cert.der().as_ref());
+        #[cfg(unix)]
+        fs::remove_file(&cert_path).unwrap();
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        fs::write(cert_path, cert.pem()).unwrap();
+        fs::write(key_path, signing_key.serialize_pem()).unwrap();
+        reload.refresh_changed();
+        assert_eq!(peer_certificate(&bound.options).await, cert.der().as_ref());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_liveness_fails_when_the_control_loop_stops() {
+        use mqx_broker::{Broker, BrokerConfig, SecurityHandle};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::Notify,
+        };
+
+        async fn probe(address: SocketAddr) -> String {
+            let mut http = TcpStream::connect(address).await.unwrap();
+            http.write_all(
+                b"GET /api/v1/mqx/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut response = String::new();
+            http.read_to_string(&mut response).await.unwrap();
+            response
+        }
+
+        let mut config = ServerConfig::parse(
+            "allow_anonymous true\nlistener 1883 127.0.0.1\nlistener 9883 127.0.0.1\nprotocol http_api\n",
+        )
+        .unwrap();
+        for listener in &mut config.listeners {
+            listener.port = 0;
+        }
+        let server = Server::bind(&config).await.unwrap();
+        let address = server.local_addrs().last().unwrap().unwrap();
+        let broker = Broker::new(BrokerConfig::default());
+        let http = Arc::new(crate::HttpApi::new(&config, &server));
+        let entered = Arc::new(Notify::new());
+        let stall = entered.clone();
+        let serving = tokio::spawn(server.serve(
+            move |connection| {
+                let http = http.clone();
+                let broker = broker.clone();
+                async move {
+                    http.serve(connection, &broker, &SecurityHandle::default(), &|| true)
+                        .await
+                        .unwrap();
+                }
+            },
+            async |_: &mut CertificateReloader| Ok::<_, io::Error>(()),
+            async || pending().await,
+            async move |_| {
+                stall.notify_one();
+                pending::<()>().await;
+            },
+            pending(),
+            || {},
+        ));
+        assert!(probe(address).await.starts_with("HTTP/1.1 200 "));
+        entered.notified().await;
+        tokio::time::advance(Duration::from_secs(121)).await;
+        assert!(probe(address).await.starts_with("HTTP/1.1 503 "));
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
     }
 }

@@ -140,6 +140,11 @@ mod children {
     }
 }
 
+pub(crate) enum RetainedVisit<'a> {
+    SourceExists(&'a str),
+    Replay(&'a Arc<Message>),
+}
+
 impl Retained {
     #[cfg(test)]
     pub(crate) fn for_each(&self, mut visit: impl FnMut(&Arc<Message>)) {
@@ -180,9 +185,13 @@ impl Retained {
         }
     }
 
-    // retain.c: retain__store creates hierarchy entries before processing a
-    // tombstone. Only clearing an existing retained message prunes its path.
     pub(crate) fn store(&mut self, message: &Arc<Message>, stored_at: Option<Duration>) {
+        if message.payload.is_empty() {
+            // retain.c: retain__store creates a hierarchy even for an absent
+            // tombstone. Only live messages should keep a topic path here.
+            self.clear_existing(message);
+            return;
+        }
         // New messages already carry their publish time in the hard deadline.
         // Keep a side timestamp only if it contributes older legacy information.
         let stored_at = stored_at.filter(|at| {
@@ -190,33 +199,27 @@ impl Retained {
                 .broker_expires
                 .is_none_or(|deadline| at.saturating_add(MAX_MESSAGE_AGE) < deadline)
         });
-        self.store_inner(message, stored_at, true);
-    }
-
-    pub(crate) fn clear_existing(&mut self, message: &Arc<Message>) {
-        debug_assert!(message.payload.is_empty());
-        self.store_inner(message, None, false);
-    }
-
-    fn store_inner(
-        &mut self,
-        message: &Arc<Message>,
-        stored_at: Option<Duration>,
-        create_path: bool,
-    ) {
         let topic = &message.topic;
         let root = if topic.starts_with('$') {
             &mut self.dollar
         } else {
             &mut self.ordinary
         };
-        root.store(
-            topic.split('/'),
-            message,
-            stored_at,
-            create_path,
-            &mut self.totals,
-        );
+        root.store(topic.split('/'), message, stored_at, &mut self.totals);
+    }
+
+    pub(crate) fn clear_existing(&mut self, message: &Arc<Message>) {
+        debug_assert!(message.payload.is_empty());
+        self.clear_topic(&message.topic);
+    }
+
+    fn clear_topic(&mut self, topic: &str) {
+        let root = if topic.starts_with('$') {
+            &mut self.dollar
+        } else {
+            &mut self.ordinary
+        };
+        root.clear(topic.split('/'), &mut self.totals);
     }
 
     pub(crate) fn visit(
@@ -225,31 +228,37 @@ impl Retained {
         now: Duration,
         dollar_root: bool,
         max_age: Option<Duration>,
-        mut visit: impl FnMut(&Arc<Message>) -> bool,
+        mut visit: impl FnMut(RetainedVisit<'_>) -> bool,
     ) -> bool {
         self.seed_legacy_age(now);
-        let mut expired = Vec::new();
-        let complete = self.search(filter, dollar_root, |message, stored_at| {
-            if Self::expired(message, stored_at, now, max_age) {
-                expired.push(message.clone());
-                true
-            } else {
-                visit(message)
+        let totals = &mut self.totals;
+        let mut handle = |branch: &mut Branch| {
+            let message = branch.message.as_mut().unwrap();
+            if Self::expired(message, branch.stored_at, now, max_age) {
+                if Self::renewable(message, |id| visit(RetainedVisit::SourceExists(id))) {
+                    Self::renew(message, &mut branch.stored_at, now);
+                } else {
+                    // retain.c: retain__delete_expired_msg keeps the branch.
+                    // The traversal will unlink it if no descendants remain.
+                    branch.clear_message(totals);
+                    return true;
+                }
             }
-        });
-        // retain.c: retain__delete_expired_msg removes the message, not the branch.
-        for message in expired {
-            let mut root = if message.topic.starts_with('$') {
-                &mut self.dollar
-            } else {
-                &mut self.ordinary
-            };
-            for level in message.topic.split('/') {
-                root = root.children.as_mut().unwrap().get_mut(level).unwrap();
-            }
-            root.clear_message(&mut self.totals);
+            visit(RetainedVisit::Replay(message))
+        };
+        let mut levels = filter.split('/');
+        let root = if filter.starts_with('$') {
+            &mut self.dollar
+        } else {
+            &mut self.ordinary
+        };
+        if dollar_root && filter.starts_with('$') {
+            root.visit_child_mut(levels.next().unwrap(), |child| {
+                child.search_mut(levels, false, &mut handle)
+            })
+        } else {
+            root.search_mut(levels, true, &mut handle)
         }
-        complete
     }
 
     pub(crate) fn inspect(
@@ -258,10 +267,17 @@ impl Retained {
         now: Duration,
         dollar_root: bool,
         max_age: Option<Duration>,
+        mut source_exists: impl FnMut(&str) -> bool,
         mut visit: impl FnMut(&Arc<Message>) -> bool,
     ) -> bool {
         self.search(filter, dollar_root, |message, stored_at| {
-            Self::expired(message, stored_at, now, max_age) || visit(message)
+            if !Self::expired(message, stored_at, now, max_age)
+                || Self::renewable(message, &mut source_exists)
+            {
+                visit(message)
+            } else {
+                true
+            }
         })
     }
 
@@ -302,6 +318,20 @@ impl Retained {
             || now >= Self::published_at(message, stored_at.unwrap_or(now)).saturating_add(max_age)
     }
 
+    fn renewable(message: &Message, source_exists: impl FnOnce(&str) -> bool) -> bool {
+        message.expires.is_none()
+            && message.topic.starts_with("$SYS/")
+            && (message.source.id.is_empty() || source_exists(&message.source.id))
+    }
+
+    fn renew(message: &mut Arc<Message>, stored_at: &mut Option<Duration>, now: Duration) {
+        // A current system value can legitimately go unchanged for years.
+        // Refresh only the retained copy: an already queued delivery keeps
+        // its original deadline and never receives an unsolicited update.
+        Arc::make_mut(message).broker_expires = Some(now.saturating_add(MAX_MESSAGE_AGE));
+        *stored_at = None;
+    }
+
     pub(crate) fn has_messages(&self) -> bool {
         self.count() != 0
     }
@@ -323,13 +353,26 @@ impl Retained {
         now: Duration,
         max_age: Option<Duration>,
         persistence_changes: &mut u64,
+        mut source_exists: impl FnMut(&str) -> bool,
     ) -> bool {
         self.seed_legacy_age(now);
-        self.ordinary
-            .expire(now, max_age, persistence_changes, &mut self.totals)
-            | self
-                .dollar
-                .expire(now, max_age, persistence_changes, &mut self.totals)
+        let mut expired = |message: &mut Arc<Message>, stored_at: &mut Option<Duration>| {
+            if !Self::expired(message, *stored_at, now, max_age) {
+                return false;
+            }
+            if Self::renewable(message, &mut source_exists) {
+                Self::renew(message, stored_at, now);
+                return false;
+            }
+            // Native persistence omits $SYS, but the expiry policy includes it.
+            *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
+            true
+        };
+        // retain.c: retain__expire leaves empty branches. Unlink them here,
+        // without changing the order of the surviving sibling branches.
+        self.ordinary.prune(&mut self.totals, &mut expired);
+        self.dollar.prune(&mut self.totals, &mut expired);
+        self.has_messages()
     }
 }
 
@@ -356,7 +399,7 @@ impl Branch {
     }
 
     fn summarize(
-        &self,
+        &mut self,
         path: Option<&TopicPath<'_>>,
         dollar: bool,
         totals: &mut Totals,
@@ -370,8 +413,8 @@ impl Branch {
                 && (message.topic.starts_with('$') != dollar
                     || !TopicPath::matches(path, &message.topic));
         }
-        if let Some(children) = &self.children {
-            for (level, child) in children.iter() {
+        if let Some(children) = &mut self.children {
+            children.retain_with_order(|level, child| {
                 child.summarize(
                     Some(&TopicPath {
                         parent: path,
@@ -381,17 +424,17 @@ impl Branch {
                     totals,
                     noncanonical_paths,
                 );
-            }
+                !child.is_empty()
+            });
+            self.trim_children();
         }
     }
 
-    fn clear_message(&mut self, totals: &mut Totals) -> bool {
+    fn clear_message(&mut self, totals: &mut Totals) {
         self.stored_at = None;
-        let Some(message) = self.message.take() else {
-            return false;
-        };
-        totals.remove(&message);
-        true
+        if let Some(message) = self.message.take() {
+            totals.remove(&message);
+        }
     }
 
     fn store(
@@ -399,46 +442,64 @@ impl Branch {
         mut levels: Split<'_, char>,
         message: &Arc<Message>,
         stored_at: Option<Duration>,
-        create_path: bool,
         totals: &mut Totals,
-    ) -> bool {
+    ) {
         let Some(level) = levels.next() else {
-            if message.payload.is_empty() {
-                return self.clear_message(totals) && self.children.is_none();
-            }
             self.stored_at = stored_at;
             if let Some(previous) = self.message.replace(message.clone()) {
                 totals.bytes += message.payload.len() as i64 - previous.payload.len() as i64;
             } else {
                 totals.add(message);
             }
-            return false;
+            return;
         };
-        let children = if create_path {
-            self.children.get_or_insert_with(Box::default)
-        } else if let Some(children) = &mut self.children {
-            children
-        } else {
-            return false;
-        };
+        let children = self.children.get_or_insert_with(Box::default);
         let child = match children.raw_entry_mut().from_key(level) {
             RawEntryMut::Occupied(entry) => entry.into_key_value().1,
-            RawEntryMut::Vacant(entry) if create_path => {
-                entry.insert(level.into(), Self::default()).1
-            }
-            RawEntryMut::Vacant(_) => return false,
+            RawEntryMut::Vacant(entry) => entry.insert(level.into(), Self::default()).1,
         };
-        if child.store(levels, message, stored_at, create_path, totals) {
-            children.remove(level);
+        child.store(levels, message, stored_at, totals);
+    }
+
+    fn clear(&mut self, mut levels: Split<'_, char>, totals: &mut Totals) {
+        let Some(level) = levels.next() else {
+            self.clear_message(totals);
+            return;
+        };
+        self.visit_child_mut(level, |child| {
+            child.clear(levels, totals);
+            true
+        });
+    }
+
+    fn visit_child_mut(&mut self, level: &str, visit: impl FnOnce(&mut Self) -> bool) -> bool {
+        if let Some(children) = &mut self.children
+            && let RawEntryMut::Occupied(mut entry) = children.raw_entry_mut().from_key(level)
+        {
+            let child = entry.get_mut();
+            let complete = visit(child);
+            if child.is_empty() {
+                entry.remove();
+                self.trim_children();
+            }
+            complete
+        } else {
+            true
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.message.is_none() && self.children.is_none()
+    }
+
+    fn trim_children(&mut self) {
+        if let Some(children) = &mut self.children {
             if children.is_empty() {
                 self.children = None;
-                return self.message.is_none();
-            }
-            if children.len() < children.capacity() / 4 {
+            } else if children.len() < children.capacity() / 4 {
                 children.shrink_to_fit();
             }
         }
-        false
     }
 
     // retain.c: retain__search visits children in insertion order, and `#`
@@ -478,6 +539,51 @@ impl Branch {
         self.visit_message(visit) && self.children().all(|child| child.visit_tree(visit))
     }
 
+    // As in `search`, the presence of children at the start of a bare-dollar
+    // wildcard determines whether this replay includes the parent itself.
+    fn search_mut(
+        &mut self,
+        mut levels: Split<'_, char>,
+        include_leaf_for_hash: bool,
+        visit: &mut impl FnMut(&mut Self) -> bool,
+    ) -> bool {
+        match levels.next() {
+            None => self.visit_message_mut(visit),
+            Some("#") => {
+                let include_message = include_leaf_for_hash || self.children.is_some();
+                self.visit_children_mut(|child| child.visit_tree_mut(visit))
+                    && (!include_message || self.visit_message_mut(visit))
+            }
+            Some("+") => {
+                self.visit_children_mut(|child| child.search_mut(levels.clone(), true, visit))
+            }
+            Some(level) => {
+                self.visit_child_mut(level, |child| child.search_mut(levels, true, visit))
+            }
+        }
+    }
+
+    fn visit_message_mut(&mut self, visit: &mut impl FnMut(&mut Self) -> bool) -> bool {
+        self.message.is_none() || visit(self)
+    }
+
+    fn visit_tree_mut(&mut self, visit: &mut impl FnMut(&mut Self) -> bool) -> bool {
+        self.visit_message_mut(visit)
+            && self.visit_children_mut(|child| child.visit_tree_mut(visit))
+    }
+
+    fn visit_children_mut(&mut self, mut visit: impl FnMut(&mut Self) -> bool) -> bool {
+        let mut complete = true;
+        if let Some(children) = &mut self.children {
+            children.retain_with_order(|_, child| {
+                complete = complete && visit(child);
+                !child.is_empty()
+            });
+            self.trim_children();
+        }
+        complete
+    }
+
     fn initialize_age(&mut self, now: Option<Duration>) -> bool {
         let mut undated = false;
         if let Some(message) = &mut self.message
@@ -496,29 +602,25 @@ impl Branch {
         undated
     }
 
-    fn expire(
+    fn prune(
         &mut self,
-        now: Duration,
-        max_age: Option<Duration>,
-        persistence_changes: &mut u64,
         totals: &mut Totals,
-    ) -> bool {
-        let mut pending = false;
-        for child in self.children_mut() {
-            pending |= child.expire(now, max_age, persistence_changes, totals);
+        expired: &mut impl FnMut(&mut Arc<Message>, &mut Option<Duration>) -> bool,
+    ) {
+        if let Some(children) = &mut self.children {
+            children.retain_with_order(|_, child| {
+                child.prune(totals, expired);
+                !child.is_empty()
+            });
+            self.trim_children();
         }
-        let Some(message) = &self.message else {
-            return pending;
-        };
-        // retain.c: retain__expire drops the message and keeps the branch.
-        if Retained::expired(message, self.stored_at, now, max_age) {
-            // Native persistence omits $SYS, but the expiry policy includes it.
-            *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
+        if self
+            .message
+            .as_mut()
+            .is_some_and(|message| expired(message, &mut self.stored_at))
+        {
             self.clear_message(totals);
-        } else {
-            pending = true;
         }
-        pending
     }
 }
 
@@ -564,10 +666,17 @@ mod tests {
         assert_eq!((restored.count(), restored.bytes()), (5, 35));
         assert!(restored.has_canonical_paths());
         let mut order = Vec::new();
-        restored.inspect("#", Duration::ZERO, false, None, |m| {
-            order.push((m.topic.clone(), m.payload.clone()));
-            true
-        });
+        restored.inspect(
+            "#",
+            Duration::ZERO,
+            false,
+            None,
+            |_| false,
+            |m| {
+                order.push((m.topic.clone(), m.payload.clone()));
+                true
+            },
+        );
         assert_eq!(
             order,
             [
@@ -613,10 +722,61 @@ mod tests {
         assert_eq!((tree.count(), tree.bytes()), (2, 10));
 
         let mut persistence_changes = 0;
-        assert!(!tree.expire(now, None, &mut persistence_changes));
+        assert!(!tree.expire(now, None, &mut persistence_changes, |_| false));
         assert_eq!(persistence_changes, 1);
         assert_eq!((tree.count(), tree.bytes()), (0, 0));
         assert!(!tree.has_messages());
+        assert_eq!(tree, Retained::default());
+    }
+
+    #[test]
+    fn expired_paths_do_not_reserve_replay_positions_or_dollar_children() {
+        let now = Duration::from_secs(1);
+        for sweep in [false, true] {
+            let mut tree = Retained::default();
+            for (topic, expiry) in [
+                ("events/first/leaf", Some(now)),
+                ("events/second", None),
+                ("$custom", None),
+                ("$custom/child", Some(now)),
+            ] {
+                tree.store(&message(topic, b"retained", expiry), None);
+            }
+            tree.store(&message("events/missing", b"", None), None);
+            if sweep {
+                let mut changes = 0;
+                assert!(tree.expire(now, None, &mut changes, |_| false));
+                assert_eq!(changes, 2);
+            } else {
+                assert!(tree.visit("events/#", now, false, None, |_| true));
+                assert!(tree.visit("$custom/+", now, false, None, |_| {
+                    panic!("expired child replayed")
+                }));
+            }
+
+            assert!(
+                tree.ordinary
+                    .child("events")
+                    .unwrap()
+                    .child("missing")
+                    .is_none()
+            );
+            tree.store(&message("events/first/leaf", b"replacement", None), None);
+            let mut replayed = Vec::new();
+            let mut replay = |step: RetainedVisit<'_>| {
+                let RetainedVisit::Replay(message) = step else {
+                    return false;
+                };
+                replayed.push(message.topic.clone());
+                true
+            };
+            assert!(tree.visit("events/#", now, false, None, &mut replay));
+            assert!(tree.visit("$custom/#", now, true, None, &mut replay));
+            assert_eq!(
+                replayed,
+                ["events/second", "events/first/leaf"].map(Box::from)
+            );
+        }
     }
 
     #[test]

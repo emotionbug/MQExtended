@@ -11,7 +11,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 ## Linux broker build
 
-Install a native Rust toolchain, a C compiler and linker, `pkg-config`, OpenSSL 3.x development headers and CA certificates. For Debian or Ubuntu the build packages are `build-essential`, `pkg-config`, `libssl-dev` and `ca-certificates`. The broker does not need CMake or a Mosquitto build.
+Install a native Rust toolchain, a C compiler and linker, `make`, `pkg-config`, OpenSSL 3.x development headers and CA certificates. The Linux broker builds jemalloc from C via `tikv-jemallocator`. For Debian or Ubuntu the build packages are `build-essential`, `pkg-config`, `libssl-dev` and `ca-certificates`. The broker does not need CMake or a Mosquitto build.
 
 ```sh
 cargo build --locked --release -p mqx-server --bin mqextended

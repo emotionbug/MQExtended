@@ -24,13 +24,19 @@ use mqx_cluster::{ClusterError, SurvivorReason};
 use mqx_codec::QoS;
 use mqx_server::{
     BrokerSignal, CertificateReloader, HttpApi, ListenerConfig, ListenerProtocol, LogConfig,
-    LogTopics, Logging, SecurityConfig, Server, ServerConfig, ServerError, connect_bridge_tls,
-    init_logging, parse_command_line_port, run_kubernetes_rollout, startup_log,
+    LogTopics, Logging, SecurityConfig, Server, ServerConfig, ServerError, broker_is_live,
+    connect_bridge_tls, init_logging, parse_command_line_port, run_kubernetes_rollout, startup_log,
 };
 
 use file_security::{PolicyWatch, SecurityHandles};
 use persistence::Persistence;
 use process::{PidFile, StartupError, TERMINATING};
+
+// glibc malloc keeps the peak of a burst mapped for the life of the process;
+// jemalloc returns freed pages to the kernel.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const USAGE: &str = "Usage: mqextended [-c <mosquitto.conf>] [-d] [-p <port>]... [-q] [-v] [--test-config] [--version] [-h]";
 
@@ -111,6 +117,7 @@ impl Cli {
 }
 
 fn main() -> ExitCode {
+    process::install_panic_hook();
     let result = start();
     match result {
         Ok(code) => code,
@@ -185,12 +192,19 @@ fn start() -> Result<ExitCode, StartupError> {
         }
     };
 
+    #[cfg(unix)]
+    let file_limit_error = process::raise_file_limit().err();
     let log_error = |error: &dyn std::fmt::Display| StartupError::invalid(error.to_string());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| log_error(&error))?;
     let (logging, log_topics) = init_logging(&config.log).map_err(|error| log_error(&error))?;
+    #[cfg(unix)]
+    if let Some(error) = file_limit_error {
+        tracing::trace!(%error, "Unable to raise broker file-descriptor limit");
+    }
+    process::report_file_limit();
     report_startup(cli.file.as_deref());
     let mut shutdown = ShutdownLog::default();
     let result = runtime.block_on(run_broker(
@@ -539,6 +553,8 @@ async fn serve_broker(
             .iter()
             .any(|listener| listener.security.file_plugins.paths() != (None, None));
     let policy_watch = std::cell::RefCell::new(PolicyWatch::new(&config));
+    let policy_registration = std::cell::Cell::new(false);
+    let policy_registration_warned = std::cell::Cell::new(false);
     let security = Arc::new(SecurityHandles::new(&config, external)?);
     let listener_policies = |config: &ServerConfig| -> Vec<Arc<ListenerPolicy>> {
         config
@@ -754,6 +770,8 @@ async fn serve_broker(
             && registered.load(Ordering::Acquire)
         {
             security.register(&broker).await?;
+            policy_registration.set(false);
+            policy_registration_warned.set(false);
         }
         Ok::<_, ServerError>(())
     };
@@ -823,6 +841,7 @@ async fn serve_broker(
                             let watch = PolicyWatch::new(&fresh);
                             reload_security(&fresh)?;
                             policy_watch.replace(watch);
+                            policy_registration.set(true);
                             register_security().await?;
                             cli.override_log_types(&mut fresh.log);
                             broker.set_connection_messages(fresh.log.connection_messages);
@@ -869,6 +888,7 @@ async fn serve_broker(
                                 has_plugin_files
                             };
                             if reload {
+                                policy_registration.set(true);
                                 register_security().await?;
                             }
                         }
@@ -901,9 +921,14 @@ async fn serve_broker(
                     let live = live_config.borrow();
                     logging.reload(&live.as_ref().unwrap_or(&config).log);
                 }
-                BrokerSignal::Watchdog => process::notify_watchdog(),
+                BrokerSignal::Watchdog => {
+                    if broker_is_live(&broker).await {
+                        process::notify_watchdog();
+                    }
+                }
                 BrokerSignal::PolicyCheck => {
-                    if policy_watch.borrow_mut().stable_change() {
+                    let changed = policy_watch.borrow_mut().stable_change();
+                    if changed {
                         tracing::info!("Password or ACL file changed; reloading policies.");
                         let result = {
                             let live = live_config.borrow();
@@ -911,18 +936,25 @@ async fn serve_broker(
                         };
                         // Unlike an explicit SIGHUP, a bad replacement must
                         // not shut down the broker or displace a working policy.
-                        if let Err(error) = result {
-                            tracing::error!("Automatic policy reload failed: {error}");
-                        } else if let Err(error) = register_security().await {
-                            tracing::error!("Unable to register reloaded policies: {error}");
+                        match result {
+                            Ok(()) => policy_registration.set(true),
+                            Err(error) => tracing::error!("Automatic policy reload failed: {error}"),
                         }
+                    }
+                    // An ACL read during quorum loss is valid locally but
+                    // must still be committed when a leader is reachable.
+                    if policy_registration.get()
+                        && membership.as_ref().is_none_or(|m| m.lease_valid_until().is_some())
+                        && let Err(error) = register_security().await
+                        && !policy_registration_warned.replace(true)
+                    {
+                        tracing::error!("Unable to register reloaded policies: {error}");
                     }
                 }
                 BrokerSignal::Reload => unreachable!("handled by the listener"),
             },
             || broker.shutdown(),
-        )
-        ;
+        );
     let result = tokio::select! {
         result = serve => result,
         // The node stopped itself: report its failure, or the recovery switch

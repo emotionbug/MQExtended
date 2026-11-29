@@ -143,23 +143,21 @@ impl State {
     ) {
         let Tick {
             wall,
+            predecessor,
             now,
             startup,
             nodes,
             cluster_store,
         } = tick;
-        // A new Raft leader can race a committed tick from the previous
-        // leader. No replica may publish a tick twice or roll it back.
-        if self
-            .sys
-            .wall
-            .is_some_and(|last| last == wall || cluster_store.is_some() && last > wall)
-        {
+        // A leader can race a tick from its predecessor. Match the sample
+        // generation, not the wall clock, which can legitimately go backward.
+        if predecessor != self.sys.generation || self.sys.wall == Some(wall) {
             return;
         }
         let startup = startup && self.sys.wall.is_none();
-        // Standalone `now` is boot time for uptime metrics, not a publication timestamp.
-        let time = Duration::from_secs(wall);
+        // Keep sampling and uptime on wall time. Only the MQTT publications'
+        // routing and age use the committed logical clock where available.
+        let time = self.clock.unwrap_or_else(|| Duration::from_secs(wall));
         let mut sampler = std::mem::take(&mut self.sys);
         if startup {
             self.publish_system(
@@ -344,6 +342,7 @@ mod tests {
         state.sample_sys(
             Tick {
                 wall: 1,
+                predecessor: 0,
                 now: 1,
                 startup: false,
                 nodes: BTreeMap::new(),
@@ -363,6 +362,31 @@ mod tests {
         };
         assert_eq!(sample("$SYS/broker/messages/stored"), Some(4));
         assert_eq!(sample("$SYS/broker/store/messages/bytes"), Some(20));
+    }
+
+    #[test]
+    fn systree_resumes_after_clock_rollback_without_replaying_a_stale_tick() {
+        let mut state = State::default();
+        let mut sample = |predecessor, wall, startup| {
+            state.sample_sys(
+                Tick {
+                    predecessor,
+                    wall,
+                    now: wall,
+                    startup,
+                    nodes: BTreeMap::new(),
+                    cluster_store: Some((0, 0)),
+                },
+                &mut Vec::new(),
+                |_| {},
+            );
+            state.retained.get(UPTIME_TOPIC).unwrap().payload.clone()
+        };
+        assert_eq!(sample(0, 100, true), "0 seconds");
+        assert_eq!(sample(1, 120, false), "20 seconds");
+        assert_eq!(sample(2, 1, false), "20 seconds");
+        assert_eq!(sample(2, 121, false), "20 seconds");
+        assert_eq!(sample(3, 6, false), "25 seconds");
     }
 
     #[test]

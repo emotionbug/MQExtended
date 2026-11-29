@@ -36,12 +36,8 @@ pub use transport::Mesh;
 pub use wal::WalMetrics;
 
 /// Largest configurable snapshot transfer, including the encoded metadata.
-/// The wire length is a u32; restore also needs to address the application bytes.
-pub const MAX_SNAPSHOT_SIZE: u64 = if usize::BITS <= 32 {
-    isize::MAX as u64
-} else {
-    u32::MAX as u64
-};
+/// Restore needs to address the application bytes in a single allocation.
+pub const MAX_SNAPSHOT_SIZE: u64 = isize::MAX as u64;
 /// Default maximum snapshot transfer size.
 pub const DEFAULT_MAX_SNAPSHOT_SIZE: u64 = MAX_SNAPSHOT_SIZE;
 /// Largest fixed emergency storage reserve, in bytes.
@@ -128,6 +124,18 @@ pub trait StateMachine: Send + Sync + 'static {
     /// and delivery fencing or idempotency for effects outside Raft.
     fn on_node_event(&mut self, _event: NodeEvent) {}
 
+    /// Timestamp for a lease-expiry event proposed by this leader. Read only
+    /// local state; this callback must not block or affect the lease deadline.
+    fn lease_expiry_time(&self) -> Option<Duration> {
+        Some(node::wall_now())
+    }
+
+    /// Apply the ordered lease transition, with `None` when the proposer
+    /// did not have an estimate in the application's time domain.
+    fn on_node_event_with_time(&mut self, event: NodeEvent, _app_time: Option<Duration>) {
+        self.on_node_event(event);
+    }
+
     fn snapshot(&self) -> Vec<u8>;
 
     /// Replace replicated state with this snapshot. Do not replay historical effects.
@@ -136,6 +144,17 @@ pub trait StateMachine: Send + Sync + 'static {
     /// Override when older snapshot schemas need a migration on restore.
     fn restore_versioned(&mut self, _version: u16, bytes: &[u8]) -> Result<(), ClusterError> {
         self.restore(bytes)
+    }
+
+    /// Restore snapshot data with its committed retirements; do not replay
+    /// removal events or other historical effects while pruning old state.
+    fn restore_versioned_with_retired(
+        &mut self,
+        version: u16,
+        bytes: &[u8],
+        _retired: &BTreeSet<u64>,
+    ) -> Result<(), ClusterError> {
+        self.restore_versioned(version, bytes)
     }
 }
 

@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{inbox::Message, state::State};
 
-const MAGIC: &[u8] = b"MQXB\x02";
+const MAGIC: &[u8] = b"MQXB\x03";
 
 #[derive(Default)]
 struct Encoder {
@@ -60,10 +60,12 @@ pub(crate) fn encode(state: &State) -> Vec<u8> {
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<State, ClusterError> {
-    let bytes = bytes.strip_prefix(MAGIC).ok_or_else(|| std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "unsupported broker snapshot format; use a matching binary or a fresh cluster data directory",
-    ))?;
+    let bytes = bytes
+        .strip_prefix(MAGIC)
+        .ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported broker snapshot format; use a matching binary or a fresh cluster data directory",
+        ))?;
     let (body, trailer) = bytes
         .split_last_chunk::<8>()
         .ok_or_else(|| ClusterError::Restore("truncated broker snapshot".into()))?;
@@ -79,6 +81,31 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<State, ClusterError> {
     });
     scoped(&READER, table, || rmp_serde::from_slice(body))
         .map_err(|e| ClusterError::Restore(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{BrokerConfig, state::Command};
+
+    #[test]
+    fn restored_clock_rejects_an_older_snapshot_without_rewinding() {
+        let mut state = State::new(Arc::new(BrokerConfig::default()));
+        let before_first_tick = state.snapshot();
+
+        let now = Duration::from_secs(123);
+        state.apply(Command::AdvanceClock {
+            previous: None,
+            now,
+        });
+        let bytes = state.snapshot();
+        assert!(bytes.starts_with(MAGIC));
+        assert_eq!(decode(&bytes).unwrap().clock, Some(now));
+        assert!(state.restore(&before_first_tick).is_err());
+        assert_eq!(state.clock, Some(now));
+    }
 }
 
 pub(crate) fn serialize<S: Serializer>(

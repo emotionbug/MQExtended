@@ -16,7 +16,7 @@ Cluster settings live in `mosquitto.conf`. The `cluster_*` directives are MQExte
 | `cluster_certfile <path>` | This node's certificate; its Common Name must be `mqx-node-<id>` | required unless plaintext |
 | `cluster_keyfile <path>` | Key for `cluster_certfile` | required unless plaintext |
 | `cluster_insecure_plaintext true` | Run peer traffic without TLS; refused together with a wildcard `cluster_bind` | false |
-| `cluster_max_snapshot_size <bytes>` | Largest snapshot this node can send or receive; see [storage](#storage-and-state-growth) | 4294967295 (2147483647 on 32-bit) |
+| `cluster_max_snapshot_size <bytes>` | Largest snapshot this node can send or receive; see [storage](#storage-and-state-growth) | 9223372036854775807 on 64-bit, 2147483647 on 32-bit (also the maximum) |
 | `cluster_storage_reserve <bytes>` | Space this node holds back on its data volume for low-space recovery, at most 1 GiB; `0` turns it off; see [storage](#storage-and-state-growth) | 5% of the volume, 64 MiB to 1 GiB |
 | `cluster_heartbeat_interval <ms>` | Raft leader heartbeat | 100 |
 | `cluster_election_timeout <min> <max>` | Raft election timeout range | 400 800 |
@@ -58,8 +58,9 @@ To renew a certificate, replace the files in place (write a new file and rename 
 ## Network
 
 - Keep `cluster_bind` on a private network even with TLS. With `cluster_insecure_plaintext true` peer traffic is neither authenticated nor encrypted, and anyone who can reach the port can rewrite broker state; use it only on an isolated network or for tests.
+- Peer TCP connections use keepalive. On Linux, after 60 seconds idle the kernel sends up to three probes 10 seconds apart. An idle half-open connection is detected in about 90 seconds and can be replaced on the next dial.
 - The MQTT listeners sit behind your load balancer. Any node can serve any client, so the balancer needs no stickiness; least-connections spreads reconnect storms best.
-- Probe `GET /api/v1/mqx/ready` on an HTTP API listener, with credentials and a read ACL for just that path. It checks the same gate as MQTT admission: security registration and an unexpired quorum-backed voter lease. A partition may remain ready until that lease expires. A TCP connect or a successful cluster-status query only proves the process is up.
+- Probe `GET /api/v1/mqx/ready` on an HTTP API listener, with credentials and a read ACL for that path. It checks the same gate as MQTT admission: security registration and an unexpired quorum-backed voter lease. A partition may remain ready until that lease expires. Use [local liveness](monitoring.md#http-api) to decide whether to restart a node, not to route MQTT traffic.
 - One voter can serve and persist data on its own, but has no failover. Two voters require both for a majority. Use three voters to keep serving through one failure, or enable [automatic recovery](#automatic-recovery) if you accept losing writes to keep serving. Without it, never turn an isolated member of a larger cluster into a new single-voter cluster.
 
 ## Quick start on EKS
@@ -136,6 +137,8 @@ service:
 
 Each voter gets a numbered StatefulSet, a stable peer Service IP, a PVC and its own `mqx-node-<id>` certificate. cert-manager issues peer certificates from a release-specific CA; no Pod receives the CA signing key or another voter's private key. The peer Services publish addresses before readiness so the voters can form a quorum. Only Ready serving Pods enter the MQTT Service.
 
+The chart probes `/api/v1/mqx/live` on loopback every 10 seconds. The startup probe gives WAL replay up to 30 minutes (180 failures); after startup, the liveness probe restarts the container after 18 consecutive failures (about three minutes). Neither probe requires quorum. MQTT routing still uses `/api/v1/mqx/ready`.
+
 Keep the namespace, release name, peer Services, CA and PVCs. Restart a Pod, **not** its Service: a numeric peer IP is part of committed membership. `helm uninstall` removes Services; retained PVCs alone do not make a new install a safe restore. Use the [cold restore procedure](#cold-backup-and-restore) for a lost installation.
 
 Do not use an HPA, `kubectl scale`, or a change to Helm replica counts to resize an existing cluster. The chart rejects topology-changing upgrades. When upgrading an installation made with the old singleton default, keep `replicaCount=1` in the release values. To resize, plan a [membership change](#changing-membership) separately.
@@ -156,6 +159,12 @@ With automatic recovery off, the first voter waits for quorum even if its peers 
 
 After a restart or loss of its lease, a follower only admits MQTT clients after renewing its lease and applying through a fresh quorum-confirmed read index. Keep it out of the load balancer until `/api/v1/mqx/ready` returns `200`; an open TCP port or an `Alive` membership entry alone is not sufficient.
 
+### MQTT expiry clock
+
+Session expiry, message expiry and delayed wills use a clock committed through Raft. The first leader sets it from its wall clock. Check the nodes' clocks before bootstrapping: there is no prior cluster time to check the first reading against.
+
+After that, a wall-clock step on one node does not move all MQTT deadlines by the size of the step. The leader steers committed time toward its wall clock at between half and twice elapsed time. It refreshes the clock about every 10 seconds when idle; replicas estimate time between commits from local elapsed time. The committed value survives snapshots and cannot go backward. After a full-cluster outage, expiration can be late while the clock catches up. This clock does not set system time or change certificate validity checks. See [clock offset](monitoring.md#prometheus-metrics).
+
 ### Cold backup and restore
 
 1. Drain client traffic and stop **all** nodes. Confirm each process has exited successfully before taking the first copy. Independent copies of live WALs are not a cluster backup.
@@ -173,25 +182,27 @@ On Unix each node preallocates `reserve.mqx` in `cluster_data_dir`: 5% of the vo
 
 A node signals storage pressure when free space falls below its headroom. While any member reports pressure, retained publishes still reach live subscribers but do not replace stored messages; empty retained publishes still clear them. The broker drops new offline deliveries as it does for a full queue and refuses new persistent sessions with Server unavailable (MQTT 3) or Quota exceeded (MQTT 5). Existing sessions can reconnect, clean sessions still connect, and online delivery continues. Pressure clears at twice the headroom, even before the reserve can be restored. Use a dedicated volume: reserve release and compaction cannot protect free space from unrelated writers. See [storage metrics](monitoring.md#prometheus-metrics).
 
-A failed WAL or snapshot write (a full or read-only volume, an I/O error) stops the node in every mode: the process logs `Raft node failed: …` and exits with status 3, so systemd or Kubernetes restarts it. A low-space restart releases the reserve before opening the WAL. If the live state alone fills the volume, expand it before restarting.
+If a local compaction snapshot cannot be staged for lack of disk space or quota, the node removes the incomplete file and keeps running on the previous snapshot and WAL. The storage monitor drives the retry. WAL write or sync failures and fatal snapshot errors still stop the node with status 3 (`Raft node failed: …`). This includes a directory sync failure after publishing a snapshot or an error applying an invalid snapshot in Raft. An invalid transfer rejected before installation does not stop the node. A low-space restart releases the reserve before opening the WAL. If the live state alone fills the volume, expand it before restarting.
 
-The snapshot holds the replicated broker state, so its size follows client behaviour. A node that is new, replaced, or too far behind catches up from the leader's snapshot. `cluster_max_snapshot_size` limits the snapshots this node sends and receives; the default is the largest size the wire format carries. Keep snapshots within every member's limit so a lagging node can catch up. A node warns when it builds or installs a snapshot above its own limit, and `mqx_raft_snapshot_size_bytes` reports the current size ([monitoring](monitoring.md#prometheus-metrics)). Budget memory for at least twice the snapshot size while a node builds one and three times while it installs one. A transfer must finish within the snapshot timeout (90 s on the sender, 120 s on the receiver), so a 4 GiB snapshot needs over 45 MiB/s between nodes.
+The snapshot holds the replicated broker state, so its size follows client behaviour. A node that is new, replaced, or too far behind catches up from the leader's snapshot. `cluster_max_snapshot_size` limits the snapshots this node sends and receives. The transfer length is 64 bits; see [configuration](#configuration) for the default and maximum size on each platform. Keep snapshots within every member's limit so a lagging node can catch up. A node warns when it builds or installs a snapshot above its own limit, and `mqx_raft_snapshot_size_bytes` reports the current size ([monitoring](monitoring.md#prometheus-metrics)). Budget memory for at least twice the snapshot size while a node builds one and three times while it installs one. Size your peer links so the transfer finishes within the snapshot deadlines (90 seconds on the sender, 120 on the receiver).
 
 A broker Raft snapshot stores each distinct shared publication once. Queued and in-flight deliveries, deliveries waiting for an ACL verdict, and retained entries reference it within that snapshot. Delivery flags and queue order are preserved. Separate publications remain separate even when their contents match, so plan for both unique publications and per-delivery state.
 
-If only Raft metadata changed since the last locally built snapshot (for example, routine lease renewals), the node reuses its encoded broker state. On supported Linux filesystems it can share the old file's data blocks when the header stays the same length; otherwise it copies the body. This happens outside the state lock. An application command, including a `$SYS` tick, or a liveness or removal callback requires a fresh encoding. Large changing snapshots can therefore still cost more I/O per compacted byte above the 256 MiB backlog ceiling.
+If only Raft metadata changed since the last locally built snapshot, the node can reuse its encoded broker state. On supported Linux filesystems it can share the old file's data blocks when the header stays the same length; otherwise it copies the body. This happens outside the state lock. A committed MQTT clock update changes the snapshot even without client traffic, so do not budget for metadata-only compactions on an idle cluster. Clock updates do not themselves trigger a snapshot.
 
 The broker bounds that state by default, unlike Mosquitto ([defaults](mosquitto-compatibility.md#defaults)):
 
 - A persistent session whose client stays away for 30 days is removed (`persistent_client_expiration`). Until then its offline queue holds at most 1,000 messages and 16 MiB (`max_queued_messages`, `max_queued_bytes`); later messages are dropped as for any full queue.
 - With `queue_qos0_messages true`, queued QoS 0 messages count against the same limits.
-- The [90-day message lifetime](mosquitto-compatibility.md#defaults) applies whether a publisher or subscriber has a session or not. You can shorten retained replay with `retain_max_age`.
+- The [message lifetime](mosquitto-compatibility.md#defaults) is independent of session expiry. You can shorten retained replay with `retain_max_age`.
 
 Set configurable limits in `mosquitto.conf`, or with `brokerOptions` in the Helm chart.
 
-With automatic recovery, `discarded/` keeps the most recently discarded state, including `discarded/interrupted-switch/`. The node expires it after 7 days even with the reserve disabled; delete it sooner if you don't need it.
+After a large packet, idle connection read and write buffers return to a small size, and session queue storage shrinks as its backlog drains. On Linux the broker uses jemalloc so freed pages from a burst can return to the kernel instead of keeping resident memory at the burst peak.
 
-`log_dest file` rotates at 64 MiB: the broker renames the file to `<file>.<UTC time>` and keeps the 4 newest such files. The broker user needs write access to the log directory; if a rename fails, the broker keeps writing to the open file, warns and retries. `log_file_max_size <bytes>` changes the size and `0` leaves rotation to an external tool, as in Mosquitto. External rotation (rename and SIGHUP, or copy and truncate) still works and uses names the broker never deletes. The shipped systemd unit and the Helm chart log to the journal and stdout, which journald and the kubelet rotate.
+With automatic recovery, `discarded/` keeps the most recently discarded state, including `discarded/interrupted-switch/`. The node expires it after 7 days even with the reserve disabled. Age starts from the directory's modification time relative to startup and advances with elapsed time; clock changes while the broker runs do not alter that age. Delete the archive sooner if you don't need it.
+
+For [file log rotation and failure handling](mosquitto-compatibility.md#deliberate-deviations), give the broker user write access to the log directory. The shipped systemd unit and Helm chart send logs to the journal and container stdout, which journald and the kubelet drain and rotate.
 
 ## Changing membership
 
@@ -205,6 +216,8 @@ To add a node:
 4. Wait until the new node shows as a voter in the cluster status before routing clients to it.
 
 To remove a node, delete its `cluster_peer` line on every remaining voter, raise `cluster_membership_generation`, and send SIGHUP. The removed node disconnects its MQTT clients (they reconnect through the load balancer) but keeps answering the HTTP status endpoints; stop it once the cluster lists its id as retired.
+
+Applying removal clears the retired node's broker state, including its storage-pressure report and telemetry sample. Its accumulated counters remain in the cluster totals. If the node was already down, its lease is removed at the same point. Otherwise the cluster keeps the lease until the `Down` event handles the node's sessions and wills, then removes it.
 
 To replace a node that died for good, do both in one change: a new id joins as above, and the desired peer list leaves out the dead id. A retired id stays retired across restarts; a node started with a retired id or with the data directory of a removed node is refused. If a majority is lost, bring the missing voters back, or let [automatic recovery](#automatic-recovery) continue without them. Re-bootstrapping a cluster that still has data discards it.
 
@@ -220,15 +233,17 @@ When every desired voter is live and the local quorum lease has been renewed rec
 - **Unusable local state.** A node that detects a damaged WAL or snapshot, a mismatched node identity or an unknown cluster storage version moves the data to `discarded/` and rejoins as an empty node. If no peer answers within six times `auto_recover_timeout`, it starts serving with empty state. An unsupported **broker snapshot** encoding instead stops startup without replacing the data directory; see [upgrades](#upgrades).
 - **Storage errors.** Put the whole `cluster_data_dir` on the intended volume. `wal/` must be a real directory with a UTF-8 path; the node identity and snapshot must be regular files, not symlinks. A bad path, a disk I/O failure or lack of space during Raft replay stops startup instead of replacing the live data with an empty node. Fix the storage and restart.
 - **Crashes during recovery.** A crash before the switch is published leaves the old state in place. The next start completes a published switch. If files needed to finish the journal are missing, automatic recovery starts an empty learner instead of mixing old and new state. `discarded/interrupted-switch/` keeps the damaged journal and remaining live files alongside the previous archive. Each archive slot is replaced, not appended to. Unwritable storage or conflicting journals still stop startup.
-- **Process failures.** A runtime failure the broker cannot repair in place exits non-zero. The shipped systemd unit (`Restart=on-failure`, `RestartSec=5s`) and Kubernetes restart it. Configuration errors still stop the broker, because a restart can't fix them.
+- **Process failures.** A panic anywhere in the broker process, including a background task, is fatal. The panic hook attempts to log `Fatal broker panic: …` and exits with status 1, or aborts if it cannot finish reporting. The shipped systemd unit (`Restart=on-failure`, `RestartSec=5s`) and Kubernetes restart it. On restart the node recovers committed state from its durable snapshot and WAL without a clean shutdown.
 
 Give every node the same `auto_recover` settings; a node logs a warning when a peer's differ. A retired node id stays retired: removing a node is a deliberate operator decision. `/api/v1/mqx/cluster` reports `auto_recover`, the branch `incarnation` and `last_survivor_event`, and Prometheus exports `mqx_cluster_auto_recover`, `mqx_cluster_incarnation` and `mqx_cluster_last_recovery_timestamp_seconds{reason=…}`, where the reason is `peer_unreachable`, `peer_won` or `unusable_state`.
 
 ## Upgrades
 
-Broker Raft snapshots from builds that wrote each delivery inline are not readable by the current broker, and those builds cannot read the current snapshots. `cluster_state_format` does not select the broker snapshot encoding. Do not mix builds across this boundary, even if no snapshot currently exists. For pre-release development clusters, stop the old cluster and start all nodes on fresh data directories or volumes. Keep the old directories intact if you need the old state; a cold backup requires a matching binary. This restriction does not change Mosquitto import, standalone `.mqx` files, or the command and WAL formats.
+The current broker uses `MQXB` version 3 Raft snapshots, a replicated [MQTT expiry clock](#mqtt-expiry-clock), and a 64-bit snapshot transfer length. It does not migrate data from earlier development builds that use different snapshot, command or transfer formats. `cluster_state_format` does not select these formats.
 
-For builds with compatible broker snapshots, use a rolling upgrade only if every running binary can replay every command that traffic can produce. A node refuses log entries, snapshots and node identity files whose format version it does not know. For a compatible rolling upgrade:
+When crossing this boundary, drain traffic, stop **all** voters and learners, and take a [cold backup](#cold-backup-and-restore). Start the new build on **fresh data directories or volumes**. This starts an empty cluster; it does not carry over sessions, queues or retained messages. Keep the old volumes intact if you need to run them with their matching binary. Do not mix the builds or reuse an old WAL just because no snapshot exists. This restriction concerns Raft data, not standalone `.mqx` files or Mosquitto import.
+
+For builds with compatible broker snapshots and snapshot transfers, use a rolling upgrade only if every running binary can replay every command that traffic can produce. A node refuses log entries, snapshots and node identity files whose format version it does not know. For a compatible rolling upgrade:
 
 1. Roll the new binary out to every node while it keeps writing the old format (`cluster_state_format 1` when coming from a release before format 2).
 2. Once every node runs the new binary, roll the setting to the new format, again one node at a time.

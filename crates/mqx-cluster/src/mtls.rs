@@ -2,13 +2,14 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
+use rustls::time_provider::TimeProvider;
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
     SignatureScheme,
@@ -23,6 +24,23 @@ use crate::{ClusterError, ClusterSecurity};
 
 const NODE_PREFIX: &str = "mqx-node-";
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+struct CertificateClock;
+
+impl TimeProvider for CertificateClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        certificate_time(SystemTime::now())
+    }
+}
+
+fn certificate_time(wall: SystemTime) -> Option<UnixTime> {
+    // A bad RTC can boot before 1970. The default rustls provider would
+    // panic on that negative timestamp rather than rejecting authentication.
+    wall.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(UnixTime::since_unix_epoch)
+}
 
 pub(crate) struct Tls(Arc<Mutex<Current>>);
 
@@ -174,7 +192,10 @@ impl Configs {
                 .map_err(invalid_data)?;
         // A CA update and a leaf/key update need not reach disk together.
         // Don't publish either config unless the whole bundle is usable.
-        let now = UnixTime::now();
+        let time = Arc::new(CertificateClock);
+        let now = time
+            .current_time()
+            .ok_or_else(|| invalid_data("cluster certificate validation requires a valid clock"))?;
         client_auth
             .verify_client_cert(leaf, intermediates, now)
             .map_err(invalid_data)?;
@@ -186,7 +207,7 @@ impl Configs {
             provider.signature_verification_algorithms.all,
         )
         .map_err(invalid_data)?;
-        let mut server = ServerConfig::builder_with_provider(provider.clone())
+        let mut server = ServerConfig::builder_with_details(provider.clone(), time.clone())
             .with_safe_default_protocol_versions()
             .map_err(invalid_data)?
             .with_client_cert_verifier(client_auth)
@@ -198,7 +219,7 @@ impl Configs {
             roots,
             algorithms: provider.signature_verification_algorithms,
         };
-        let mut client = ClientConfig::builder_with_provider(provider)
+        let mut client = ClientConfig::builder_with_details(provider, time)
             .with_safe_default_protocol_versions()
             .map_err(invalid_data)?
             .dangerous()
@@ -295,6 +316,17 @@ impl ServerCertVerifier for NodeVerifier {
 mod tests {
     use super::*;
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+
+    #[test]
+    fn pre_epoch_wall_clock_makes_certificate_time_unavailable() {
+        assert!(certificate_time(UNIX_EPOCH - Duration::from_secs(1)).is_none());
+        assert_eq!(
+            certificate_time(UNIX_EPOCH + Duration::from_secs(2_144_000_000))
+                .unwrap()
+                .as_secs(),
+            2_144_000_000
+        );
+    }
 
     #[test]
     fn trusted_ca_is_not_enough_without_the_expected_node_identity() {

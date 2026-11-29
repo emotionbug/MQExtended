@@ -18,7 +18,6 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use mqx_auth::AclFile;
 use mqx_cluster::{Cluster, ClusterConfig, ClusterError, NodeEvent, NodeStatus, StateMachine};
 use mqx_codec::{PacketId, QoS};
 use serde::{Deserialize, Serialize};
@@ -103,6 +102,7 @@ struct ReplicatedLog {
     cluster: Cluster<Machine>,
     owner: Owner,
     applied: watch::Receiver<u64>,
+    clock: watch::Receiver<Option<ClockAnchor>>,
     boot: OnceCell<()>,
     timeout: Duration,
     fence_timeout: Duration,
@@ -112,9 +112,31 @@ struct ReplicatedLog {
     proposal_latency: Box<ProposalLatency>,
 }
 
+const CLOCK_REFRESH: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClockAnchor {
+    time: Duration,
+    at: Instant,
+}
+
+impl ClockAnchor {
+    fn now(self) -> Duration {
+        self.time.saturating_add(self.at.elapsed())
+    }
+}
+
+fn steer_clock(clock: Option<Duration>, elapsed: Duration, wall: Duration) -> Duration {
+    let Some(clock) = clock else { return wall };
+    wall.clamp(
+        clock.saturating_add(elapsed / 2),
+        clock.saturating_add(elapsed.saturating_mul(2)),
+    )
+}
+
 struct LocalLog {
     state: State,
-    security: HashMap<u64, (SecurityHandle, Arc<Security>)>,
+    security: HashMap<u64, watch::Receiver<Arc<Security>>>,
     security_revision: u64,
     expiry_running: bool,
     persistence_changed: Option<watch::Sender<u64>>,
@@ -128,19 +150,35 @@ struct Runtime {
     local: Option<LocalLog>,
     live: HashMap<Epoch, Arc<Live>>,
     pending: HashMap<ClaimToken, Pending>,
+    cleanup: BTreeMap<Epoch, Disconnect>,
+    cleanup_changed: Option<watch::Sender<()>>,
     connections: usize,
     listeners: HashMap<usize, usize>,
     transient_drops: i64,
     dynamic_security_path: Option<std::path::PathBuf>,
+    dynamic_security_dirty: bool,
     verdict_resolver: Option<external::Resolver>,
     queue_expiry_running: bool,
 }
 
 struct Pending {
     transient: bool,
+    client_id: Arc<str>,
+    bridge: bool,
     receive_maximum: Option<u16>,
     peer_address: Option<Arc<str>>,
     live: Option<Arc<Live>>,
+}
+
+#[derive(Clone)]
+struct Disconnect {
+    lease: Lease,
+    graceful: bool,
+    expiry: Option<u32>,
+    now: Duration,
+    // The live task gets the first attempt; its drop guard hands off retries.
+    retry: bool,
+    from_snapshot: bool,
 }
 
 pub(super) struct Live {
@@ -233,8 +271,15 @@ impl Live {
     fn interrupt_outbound(&self) {
         // A snapshot can restore the cursor without the committed send
         // effects. Reconnecting recovers those packets from the inbox.
-        self.outbox.lock().unwrap().interrupted = true;
+        let mut outbox = self.outbox.lock().unwrap();
+        outbox.packets = VecDeque::new();
+        outbox.interrupted = true;
+        drop(outbox);
         self.ready.notify_one();
+    }
+
+    pub(super) fn check_outbound(&self) -> Result<(), BrokerError> {
+        self.reserved_outbox().map(drop)
     }
 
     fn pop_reserved(&self) -> Result<Option<Outbound>, BrokerError> {
@@ -255,7 +300,12 @@ impl Live {
     ) -> Result<Option<Outbound>, BrokerError> {
         let mut outbox = self.reserved_outbox()?;
         if !self.taken.load(Ordering::Acquire) && outbox.packets.front().is_some_and(fits) {
-            Ok(outbox.packets.pop_front())
+            let packet = outbox.packets.pop_front();
+            let len = outbox.packets.len();
+            if outbox.packets.capacity() > 256 && len <= outbox.packets.capacity() / 8 {
+                outbox.packets.shrink_to((len * 2).max(64));
+            }
+            Ok(packet)
         } else {
             Ok(None)
         }
@@ -339,13 +389,23 @@ impl Broker {
         };
         let config = Arc::new(config);
         let config_cell = Arc::new(ConfigCell::new(config.clone()));
-        let runtime = Arc::new(Mutex::new(Runtime::default()));
+        let (cleanup_changed, cleanup) = watch::channel(());
+        let runtime = Arc::new(Mutex::new(Runtime {
+            cleanup_changed: Some(cleanup_changed),
+            ..Runtime::default()
+        }));
         let (applied_tx, applied) = watch::channel(0);
-        let (abandoned, cleanup) = mpsc::unbounded_channel();
+        let (clock_tx, clock) = watch::channel(None);
         let (proposals, proposal_rx) = mpsc::channel(128);
         let tick = cluster.heartbeat_interval;
         let timeout = cluster.request_timeout;
         let fence_timeout = timeout.saturating_add(cluster.lease_timeout);
+        if Instant::now().checked_add(fence_timeout).is_none() {
+            return Err(ClusterError::InvalidConfig(
+                "cluster routing fence timeout is too large".into(),
+            )
+            .into());
+        }
         let max_command_size = cluster.max_command_size;
         let batch_limits =
             proposals::Limits::new(cluster.max_command_size, cluster.max_append_size);
@@ -363,7 +423,7 @@ impl Broker {
                 owner,
                 runtime: runtime.clone(),
                 applied: applied_tx,
-                abandoned,
+                clock: clock_tx,
             },
         )
         .await?;
@@ -381,6 +441,7 @@ impl Broker {
                 cluster,
                 owner,
                 applied,
+                clock,
                 boot: OnceCell::new(),
                 timeout,
                 fence_timeout,
@@ -405,10 +466,15 @@ impl Broker {
             broker.start_verdict_resolver();
         }
         tokio::spawn(proposals::run(Arc::downgrade(&broker.0), proposal_rx));
-        tokio::spawn(cluster_maintenance(
+        tokio::spawn(cleanup_connections(
             Arc::downgrade(&broker.0),
             tick,
             cleanup,
+            broker.0.shutdown.subscribe(),
+        ));
+        tokio::spawn(cluster_maintenance(
+            Arc::downgrade(&broker.0),
+            tick,
             broker.0.shutdown.subscribe(),
         ));
         Ok(broker)
@@ -586,14 +652,20 @@ impl Broker {
         {
             transient_acks.fetch_add(1, Ordering::SeqCst);
             if watching_changes.load(Ordering::SeqCst) {
-                self.0
-                    .runtime
-                    .lock()
-                    .unwrap()
-                    .local
-                    .as_mut()
-                    .unwrap()
-                    .flush_transient_acks(transient_acks);
+                let mut runtime = self.0.runtime.lock().unwrap();
+                let local = runtime.local.as_mut().unwrap();
+                if local
+                    .persistence_changed
+                    .as_ref()
+                    .is_some_and(|sender| sender.receiver_count() != 0)
+                {
+                    local.flush_transient_acks(transient_acks);
+                } else {
+                    // A reload can turn off change-based autosave. Keep
+                    // recording ACKs without taking this lock every time.
+                    local.persistence_changed = None;
+                    watching_changes.store(false, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -610,7 +682,7 @@ impl Broker {
         if shutdown {
             let mut effects = Vec::new();
             local.state.flush_shutdown_wills(now, &mut effects);
-            runtime.dispatch(effects, &self.0.config.load(), Owner::LOCAL, None);
+            runtime.dispatch(effects, &self.0.config.load(), Owner::LOCAL, || None);
         }
         let state = &runtime.local.as_ref().unwrap().state;
         Some((state.persistence_changes, state.persistent_snapshot(now)))
@@ -641,6 +713,25 @@ impl Broker {
         match &self.0.log {
             Log::Local { .. } => None,
             Log::Replicated(log) => Some(log.cluster.membership_control()),
+        }
+    }
+
+    /// Probe local broker progress without waiting for a quorum or routing lease.
+    /// The caller sets the deadline for both the runtime and the Raft mailbox.
+    pub async fn check_local_liveness(&self) -> bool {
+        loop {
+            match self.0.runtime.try_lock() {
+                Ok(_) => break,
+                Err(std::sync::TryLockError::Poisoned(_)) => return false,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            // A publish holding the runtime lock is progress, not a failed
+            // watchdog check. Yield without blocking an executor thread.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        match &self.0.log {
+            Log::Local { .. } => true,
+            Log::Replicated(log) => log.cluster.check_local_liveness().await.is_ok(),
         }
     }
 
@@ -684,7 +775,8 @@ impl Broker {
         }
         Some(Permit {
             inner: &self.0,
-            listener,
+            listener: listener.map(|_| info.listener.clone()),
+            security: info.listener.security.0.id,
         })
     }
 
@@ -716,14 +808,7 @@ impl Broker {
                 claim.verdicts = self.resolve_claim(&claim).await;
                 let mut runtime = self.0.runtime.lock().unwrap();
                 claim.now = self.now();
-                if runtime
-                    .local
-                    .as_ref()
-                    .unwrap()
-                    .state
-                    .next_expiry()
-                    .is_some_and(|time| time <= claim.now)
-                {
+                if runtime.local.as_ref().unwrap().state.expiry_due(claim.now) {
                     runtime.apply_local(Command::Expire(claim.now), &self.0.config, None);
                 }
                 let reply = runtime.apply_local(
@@ -765,6 +850,8 @@ impl Broker {
                         token,
                         Pending {
                             transient,
+                            client_id: claim.publisher.id.clone(),
+                            bridge: claim.internal_bridge.is_some(),
                             receive_maximum,
                             peer_address: peer_address.clone(),
                             live: None,
@@ -787,29 +874,11 @@ impl Broker {
                 let mut reply = log.propose_one(proposal(claim), false).await?;
                 if reply == Reply::Full
                     && let Some(mut request) = retry
+                    && log.wait_for_session_capacity(&request.publisher.id).await
                 {
-                    // The failed claim is applied locally now. A due offline
-                    // session can fill the limit until the next maintenance
-                    // tick. Commit an ordinary expiry before retrying this
-                    // definitive refusal, without changing Claim replay.
-                    let now = self.now();
-                    let (has_capacity, expiry_due) = log.cluster.read(|machine| {
-                        (
-                            machine.state.has_capacity_for(&request.publisher.id),
-                            machine
-                                .state
-                                .next_session_expiry()
-                                .is_some_and(|at| at <= now),
-                        )
-                    });
-                    if has_capacity || expiry_due {
-                        if expiry_due {
-                            log.submit(Command::Expire(now)).await?;
-                        }
-                        request.verdicts = self.resolve_claim(&request).await;
-                        request.now = self.now();
-                        reply = log.propose_one(proposal(request), false).await?;
-                    }
+                    request.verdicts = self.resolve_claim(&request).await;
+                    request.now = self.now();
+                    reply = log.propose_one(proposal(request), false).await?;
                 }
                 let (lease, present) = match reply {
                     Reply::Claimed { lease, present } => (lease, present),
@@ -836,7 +905,7 @@ impl Broker {
                 // replay attachments; reconcile that case against current state.
                 let live = log.cluster.read(|machine| {
                     let mut runtime = self.0.runtime.lock().unwrap();
-                    let pending = runtime.pending.remove(&token).unwrap();
+                    let pending = runtime.remove_pending(token).unwrap();
                     pending.live.or_else(|| {
                         if !machine.state.owns(log.owner, &lease) {
                             return None;
@@ -850,6 +919,7 @@ impl Broker {
                         if machine.state.has_reserved_outbound(&live.lease) {
                             live.interrupt_outbound();
                         }
+                        runtime.cleanup.remove(&live.lease.epoch);
                         runtime.live.insert(live.lease.epoch, live.clone());
                         Some(live)
                     })
@@ -873,7 +943,7 @@ impl Broker {
                 wall_origin,
                 ..
             } => wall_origin.saturating_add(started.elapsed()),
-            Log::Replicated(_) => wall_now(),
+            Log::Replicated(log) => log.clock_now().unwrap_or_else(wall_now),
         }
     }
 
@@ -1418,17 +1488,30 @@ impl Broker {
                 Ok(())
             }
             Log::Replicated(log) => {
-                let removed = self
-                    .0
-                    .runtime
-                    .lock()
-                    .unwrap()
-                    .live
-                    .remove(&lease.epoch)
-                    .is_some();
-                if removed && log.cluster.metrics().running {
-                    self.disconnect(lease, graceful, expiry).await?;
+                let epoch = lease.epoch;
+                let disconnect = Disconnect {
+                    lease,
+                    graceful,
+                    expiry,
+                    now: self.now(),
+                    retry: false,
+                    from_snapshot: false,
+                };
+                let running = log.cluster.metrics().running;
+                {
+                    let mut runtime = self.0.runtime.lock().unwrap();
+                    if runtime.remove_live(epoch).is_none() || !running {
+                        return Ok(());
+                    }
+                    runtime.cleanup.insert(epoch, disconnect.clone());
                 }
+                let mut attempt = DisconnectAttempt {
+                    broker: self,
+                    epoch,
+                    done: false,
+                };
+                self.disconnect(disconnect).await?;
+                attempt.done = true;
                 Ok(())
             }
         }
@@ -1437,30 +1520,27 @@ impl Broker {
     pub(super) fn detach_cancelled(&self, lease: Lease, graceful: bool, expiry: Option<u32>) {
         if let Log::Local { .. } = self.0.log {
             self.detach_local(lease, graceful, expiry);
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            self.0.runtime.lock().unwrap().live.remove(&lease.epoch);
-            let broker = self.clone();
-            handle.spawn(async move {
-                // DISCONNECT is fenced by epoch, so cancellation cannot
-                // disconnect a successor or publish the old will twice.
-                if let Err(error) = broker.disconnect(lease, graceful, expiry).await {
-                    tracing::debug!(%error, "could not clean up cancelled connection");
-                }
-            });
+        } else {
+            let mut runtime = self.0.runtime.lock().unwrap();
+            if runtime.remove_live(lease.epoch).is_some() {
+                runtime.queue_disconnect(lease, graceful, expiry, self.now(), false);
+            }
         }
     }
 
-    async fn disconnect(
-        &self,
-        lease: Lease,
-        graceful: bool,
-        expiry: Option<u32>,
-    ) -> Result<(), BrokerError> {
+    async fn disconnect(&self, disconnect: Disconnect) -> Result<(), BrokerError> {
+        let Disconnect {
+            lease,
+            graceful,
+            expiry,
+            now,
+            ..
+        } = disconnect;
         self.submit(Command::Act(
             lease,
             Operation::Disconnect {
                 graceful,
-                now: wall_now(),
+                now,
                 expiry,
             },
         ))
@@ -1470,7 +1550,7 @@ impl Broker {
 
     fn detach_local(&self, lease: Lease, graceful: bool, expiry: Option<u32>) {
         let mut runtime = self.0.runtime.lock().unwrap();
-        if runtime.live.remove(&lease.epoch).is_none() {
+        if runtime.remove_live(lease.epoch).is_none() {
             return;
         }
         runtime.apply_local(
@@ -1508,6 +1588,96 @@ impl Broker {
 }
 
 impl ReplicatedLog {
+    fn clock_anchor(&self) -> Option<ClockAnchor> {
+        *self.clock.borrow()
+    }
+
+    fn clock_now(&self) -> Option<Duration> {
+        self.clock_anchor().map(ClockAnchor::now)
+    }
+
+    async fn wait_clock(&self) -> Result<ClockAnchor, ClusterError> {
+        if let Some(anchor) = self.clock_anchor() {
+            return Ok(anchor);
+        }
+        let mut clock = self.clock.clone();
+        let anchor = tokio::time::timeout(self.timeout, clock.wait_for(Option::is_some))
+            .await
+            .map_err(|_| ClusterError::Deadline)?
+            .map_err(|_| ClusterError::Shutdown)?;
+        Ok(anchor.expect("waited for an applied clock anchor"))
+    }
+
+    async fn tick_clock(&self) -> Result<(), ClusterError> {
+        if self.cluster.leader() != Some(self.owner.node) {
+            return Ok(());
+        }
+        let tick = self.cluster.read(|machine| {
+            let anchor = *machine.clock.borrow();
+            let elapsed = anchor.map_or(Duration::ZERO, |anchor| anchor.at.elapsed());
+            let previous = machine.state.clock;
+            if previous.is_some()
+                && elapsed < CLOCK_REFRESH
+                && machine.state.next_expiry().is_none()
+            {
+                return None;
+            }
+            let now = steer_clock(previous, elapsed, wall_now());
+            (previous.is_none()
+                || previous.is_some_and(|clock| {
+                    now > clock && (elapsed >= CLOCK_REFRESH || machine.state.expiry_due(now))
+                }))
+            .then_some(Command::AdvanceClock { previous, now })
+        });
+        if let Some(tick) = tick {
+            // Never forward a precomputed tick to a successor. If an earlier
+            // tick (including bootstrap) is still replaying, the predecessor
+            // check rejects this candidate when it reaches the state machine.
+            self.cluster.submit_if_leader(tick).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_session_capacity(&self, client: &str) -> bool {
+        let mut applied = self.applied.clone();
+        let check = || {
+            self.cluster.read(|machine| {
+                (
+                    machine.state.has_capacity_for(client),
+                    self.clock_now().is_some_and(|now| {
+                        machine
+                            .state
+                            .next_session_expiry()
+                            .is_some_and(|at| at <= now)
+                    }),
+                )
+            })
+        };
+        // A Full claim can race maintenance. Only a leader computes a tick;
+        // a follower waits for the already-due maintenance instead of sending time.
+        tokio::time::timeout(self.timeout, async {
+            drop(applied.borrow_and_update());
+            let (has_capacity, due) = check();
+            if has_capacity || !due {
+                return has_capacity;
+            }
+            if let Err(error) = self.tick_clock().await {
+                tracing::debug!(%error, "session-expiry tick did not complete");
+            }
+            loop {
+                let (has_capacity, due) = check();
+                if has_capacity || !due {
+                    return has_capacity;
+                }
+                if applied.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     fn plan(
         &self,
         live: &Live,
@@ -1590,12 +1760,14 @@ impl ReplicatedLog {
         .map_err(std::io::Error::other)??;
         for offset in (0..image.len()).step_by(size) {
             let end = (offset + size).min(image.len());
-            let finish = (end == image.len()).then(wall_now);
+            let now = self.wait_clock().await?.now();
+            let finish = (end == image.len()).then_some(now);
             match self
                 .submit(Command::ImportPersistence {
                     offset,
                     bytes: image.slice(offset..end),
                     finish,
+                    now,
                 })
                 .await?
             {
@@ -1760,7 +1932,11 @@ impl ReplicatedLog {
         // visible to any existing publisher's local routing replica. A down
         // node cannot host an active session until its next committed Boot.
         const MAX_IN_FLIGHT: usize = 8;
-        let deadline = Instant::now() + self.fence_timeout;
+        let deadline = Instant::now()
+            .checked_add(self.fence_timeout)
+            .ok_or_else(|| {
+                ClusterError::InvalidConfig("cluster routing fence timeout is too large".into())
+            })?;
         let mut peers = self
             .cluster
             .voter_ids()
@@ -1826,7 +2002,7 @@ impl ReplicatedLog {
                         .submit(Command::Boot {
                             owner: self.owner,
                             previous,
-                            now: wall_now(),
+                            now: self.wait_clock().await?.now(),
                         })
                         .await?;
                     if reply != Reply::Stale {
@@ -1883,7 +2059,7 @@ struct Machine {
     owner: Owner,
     runtime: Arc<Mutex<Runtime>>,
     applied: watch::Sender<u64>,
-    abandoned: mpsc::UnboundedSender<Lease>,
+    clock: watch::Sender<Option<ClockAnchor>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1893,18 +2069,30 @@ struct Applied {
 }
 
 impl Machine {
+    fn clock_now(&self) -> Option<Duration> {
+        let anchor = *self.clock.borrow();
+        anchor.map(ClockAnchor::now)
+    }
+
+    fn refresh_clock(&self, previous: Option<Duration>) {
+        if self.state.clock != previous {
+            self.clock
+                .send_replace(self.state.clock.map(|time| ClockAnchor {
+                    time,
+                    at: Instant::now(),
+                }));
+        }
+    }
+
     fn emit(&self, effects: Vec<Effect>, save_dynamic_security: bool) {
         if !effects.is_empty() || save_dynamic_security {
             let mut runtime = self.runtime.lock().unwrap();
             if save_dynamic_security {
                 runtime.save_dynamic_security(&self.state);
             }
-            runtime.dispatch(
-                effects,
-                self.state.config(),
-                self.owner,
-                Some(&self.abandoned),
-            );
+            runtime.dispatch(effects, self.state.config(), self.owner, || {
+                self.clock_now()
+            });
         }
         self.applied.send_replace(self.state.applied);
     }
@@ -1916,7 +2104,9 @@ impl StateMachine for Machine {
 
     fn apply(&mut self, index: u64, command: Command) -> Applied {
         let reload = matches!(&command, Command::ReloadLimits(_));
+        let previous_clock = self.state.clock;
         let outcome = self.state.apply(command);
+        self.refresh_clock(previous_clock);
         if reload {
             self.config.update(self.state.config());
         }
@@ -1940,6 +2130,18 @@ impl StateMachine for Machine {
                 node,
                 active: active && !retired.contains(&node),
             },
+            Command::Boot { owner, .. } if retired.contains(&owner.node) => {
+                self.state.applied = index;
+                self.applied.send_replace(index);
+                return Applied {
+                    index,
+                    reply: Reply::Stale,
+                };
+            }
+            Command::Sys(mut tick) => {
+                tick.nodes.retain(|id, _| !retired.contains(id));
+                Command::Sys(tick)
+            }
             command => command,
         };
         self.apply(index, command)
@@ -1952,9 +2154,13 @@ impl StateMachine for Machine {
         }
     }
 
-    fn on_node_event(&mut self, event: NodeEvent) {
-        let effects = self.state.node_event(event);
+    fn on_node_event_with_time(&mut self, event: NodeEvent, app_time: Option<Duration>) {
+        let effects = self.state.node_event(event, app_time);
         self.emit(effects, false);
+    }
+
+    fn lease_expiry_time(&self) -> Option<Duration> {
+        self.clock_now()
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -1963,6 +2169,7 @@ impl StateMachine for Machine {
 
     fn restore(&mut self, bytes: &[u8]) -> Result<(), ClusterError> {
         let previous = self.state.restore(bytes)?;
+        self.refresh_clock(previous.clock);
         if previous.storage_pressure.is_empty() && !self.state.storage_pressure.is_empty() {
             tracing::warn!(nodes = ?self.state.storage_pressure, "Cluster storage pressure is active");
         } else if !previous.storage_pressure.is_empty() && self.state.storage_pressure.is_empty() {
@@ -1997,17 +2204,89 @@ impl StateMachine for Machine {
                 false
             }
         });
-        if runtime.verdict_resolver.is_some() {
-            for (target, keys) in self.state.pending_verdicts(wall_now()) {
-                runtime.request_verdicts(self.owner, target, keys);
+        shrink_registry(&mut runtime.live);
+        runtime
+            .cleanup
+            .retain(|_, disconnect| self.state.owns(self.owner, &disconnect.lease));
+        if skipped
+            && runtime.cleanup_changed.is_some()
+            && let Some(now) = self.clock_now()
+        {
+            for (id, epoch) in self.state.owned_leases(self.owner) {
+                if !runtime.live.contains_key(&epoch) && !runtime.cleanup.contains_key(&epoch) {
+                    runtime.queue_disconnect(
+                        Lease {
+                            id: id.clone(),
+                            epoch,
+                        },
+                        false,
+                        None,
+                        now,
+                        true,
+                    );
+                }
             }
         }
+        if let Some(resolver) = &mut runtime.verdict_resolver
+            && let Some(now) = self.clock_now()
+        {
+            resolver.redrive(&self.state, now, |target| {
+                target.owner().is_none_or(|owner| owner == self.owner)
+            });
+        }
         self.applied.send_replace(self.state.applied);
+        Ok(())
+    }
+
+    fn restore_versioned_with_retired(
+        &mut self,
+        version: u16,
+        bytes: &[u8],
+        retired: &BTreeSet<u64>,
+    ) -> Result<(), ClusterError> {
+        self.restore_versioned(version, bytes)?;
+        self.state.remove_retired_storage_pressure(retired);
         Ok(())
     }
 }
 
 impl Runtime {
+    fn remove_live(&mut self, epoch: Epoch) -> Option<Arc<Live>> {
+        let live = self.live.remove(&epoch);
+        shrink_registry(&mut self.live);
+        live
+    }
+
+    fn remove_pending(&mut self, token: ClaimToken) -> Option<Pending> {
+        let pending = self.pending.remove(&token);
+        shrink_registry(&mut self.pending);
+        pending
+    }
+
+    fn queue_disconnect(
+        &mut self,
+        lease: Lease,
+        graceful: bool,
+        expiry: Option<u32>,
+        now: Duration,
+        from_snapshot: bool,
+    ) {
+        self.cleanup.insert(
+            lease.epoch,
+            Disconnect {
+                lease,
+                graceful,
+                expiry,
+                now,
+                retry: true,
+                from_snapshot,
+            },
+        );
+        if let Some(changed) = &self.cleanup_changed {
+            changed.send_replace(());
+        }
+    }
+
     fn apply_local(
         &mut self,
         command: Command,
@@ -2023,13 +2302,14 @@ impl Runtime {
             config.update(local.state.config());
         }
         if reply.dynamic_security_mutated() {
-            self.save_dynamic_security(&self.local.as_ref().unwrap().state);
+            self.dynamic_security_dirty =
+                self.write_registered_dynamic_security(&self.local.as_ref().unwrap().state);
         }
         let local = self.local.as_mut().unwrap();
         if !local.effects.is_empty() {
             let mut effects = std::mem::take(&mut local.effects);
             let effective = local.state.config().clone();
-            self.dispatch(effects.drain(..), &effective, Owner::LOCAL, None);
+            self.dispatch(effects.drain(..), &effective, Owner::LOCAL, || None);
             // Keep the normal one-consumer buffer, not a broad fan-out's
             // high-water mark.
             if effects.capacity() <= 64 {
@@ -2048,7 +2328,7 @@ impl Runtime {
         effects: impl IntoIterator<Item = Effect>,
         config: &BrokerConfig,
         here: Owner,
-        abandoned: Option<&mpsc::UnboundedSender<Lease>>,
+        now: impl Fn() -> Option<Duration>,
     ) {
         for effect in effects {
             match effect {
@@ -2066,10 +2346,12 @@ impl Runtime {
                         ));
                         self.live.insert(live.lease.epoch, live.clone());
                         pending.live = Some(live);
-                    } else if let Some(abandoned) = abandoned {
+                    } else if self.cleanup_changed.is_some()
+                        && let Some(now) = now()
+                    {
                         // A Claim reported uncertain may still commit. No
                         // socket owns this epoch, so clean it up as a lost one.
-                        let _ = abandoned.send(lease);
+                        self.queue_disconnect(lease, false, None, now, false);
                     }
                 }
                 Effect::Attach { .. } => {}
@@ -2094,6 +2376,9 @@ impl Runtime {
                 Effect::ReservedOutbound { owner, packet } => {
                     if let Some(live) = self.live.get(&owner) {
                         let mut outbox = live.outbox.lock().unwrap();
+                        if outbox.interrupted {
+                            continue;
+                        }
                         let first = outbox.packets.is_empty();
                         outbox.packets.push_back(packet);
                         drop(outbox);
@@ -2103,12 +2388,14 @@ impl Runtime {
                     }
                 }
                 Effect::Takeover(owner) => {
-                    if let Some(live) = self.live.remove(&owner) {
+                    self.cleanup.remove(&owner);
+                    if let Some(live) = self.remove_live(owner) {
                         live.close();
                     }
                 }
                 Effect::Kick(owner) => {
-                    if let Some(live) = self.live.remove(&owner) {
+                    self.cleanup.remove(&owner);
+                    if let Some(live) = self.remove_live(owner) {
                         live.kicked.store(true, Ordering::Release);
                         live.close();
                     }
@@ -2183,32 +2470,30 @@ impl LocalLog {
         let revision = SECURITY_REVISION.load(Ordering::Acquire);
         if self.security_revision != revision {
             self.security_revision = revision;
-            for (&id, (handle, previous)) in &mut self.security {
-                let current = handle.0.snapshots.borrow();
-                if !Arc::ptr_eq(&current, previous) {
-                    if !same_acl(&current.acl, &previous.acl) {
-                        self.state.install_local_acl(id, current.acl.clone());
-                    }
-                    *previous = current.clone();
-                }
-            }
+            self.prune_security_watches(true);
         }
         if let Some(handle) = new {
             self.security.entry(handle.0.id).or_insert_with(|| {
-                let current = handle.0.snapshots.borrow().clone();
+                let snapshots = handle.0.snapshots.subscribe();
                 self.state
-                    .install_local_acl(handle.0.id, current.acl.clone());
-                (handle.clone(), current)
+                    .install_local_acl(handle.0.id, snapshots.borrow().acl.clone());
+                snapshots
             });
         }
     }
-}
 
-fn same_acl(current: &Option<Arc<AclFile>>, previous: &Option<Arc<AclFile>>) -> bool {
-    match (current, previous) {
-        (None, None) => true,
-        (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
-        _ => false,
+    fn prune_security_watches(&mut self, update: bool) {
+        self.security.retain(|&id, snapshots| {
+            let changed = snapshots.has_changed();
+            if changed.is_err() || update && matches!(changed, Ok(true)) {
+                // Keep the last ACL for any offline sessions and retained
+                // sources, but not the password file or the listener handle.
+                self.state
+                    .install_local_acl(id, snapshots.borrow_and_update().acl.clone());
+            }
+            changed.is_ok()
+        });
+        shrink_registry(&mut self.security);
     }
 }
 
@@ -2242,8 +2527,7 @@ impl PendingClaim<'_> {
             .runtime
             .lock()
             .unwrap()
-            .pending
-            .remove(&self.token)
+            .remove_pending(self.token)
     }
 }
 
@@ -2258,21 +2542,61 @@ impl Drop for PendingClaim<'_> {
     }
 }
 
+fn shrink_registry<K: std::hash::Hash + Eq, V>(registry: &mut HashMap<K, V>) {
+    let len = registry.len();
+    if registry.capacity() > 256 && len <= registry.capacity() / 8 {
+        registry.shrink_to((len * 2).max(64));
+    }
+}
+
+struct DisconnectAttempt<'a> {
+    broker: &'a Broker,
+    epoch: Epoch,
+    done: bool,
+}
+
+impl Drop for DisconnectAttempt<'_> {
+    fn drop(&mut self) {
+        let mut runtime = self.broker.0.runtime.lock().unwrap();
+        if self.done {
+            runtime.cleanup.remove(&self.epoch);
+        } else if let Some(disconnect) = runtime.cleanup.get_mut(&self.epoch) {
+            disconnect.retry = true;
+            runtime.cleanup_changed.as_ref().unwrap().send_replace(());
+        }
+    }
+}
+
 struct Permit<'a> {
     inner: &'a Inner,
-    listener: Option<usize>,
+    listener: Option<Arc<crate::ListenerPolicy>>,
+    security: u64,
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         let mut runtime = self.inner.runtime.lock().unwrap();
         runtime.connections -= 1;
-        if let Some(key) = self.listener {
+        if let Some(listener) = self.listener.take() {
+            let key = Arc::as_ptr(&listener) as usize;
             let count = runtime.listeners.get_mut(&key).unwrap();
             *count -= 1;
             if *count == 0 {
                 runtime.listeners.remove(&key);
+                shrink_registry(&mut runtime.listeners);
             }
+        }
+        if let Some(local) = &mut runtime.local
+            && local
+                .security
+                .get(&self.security)
+                .is_some_and(|watch| watch.has_changed().is_err())
+        {
+            let watch = local.security.remove(&self.security).unwrap();
+            local
+                .state
+                .install_local_acl(self.security, watch.borrow().acl.clone());
+            shrink_registry(&mut local.security);
         }
     }
 }
@@ -2290,7 +2614,10 @@ async fn expire_live_queues(inner: Weak<Inner>, mut shutdown: watch::Receiver<bo
         };
         let broker = Broker(inner);
         let now = broker.now();
-        let runtime = broker.0.runtime.lock().unwrap();
+        let mut runtime = broker.0.runtime.lock().unwrap();
+        if let Some(local) = &mut runtime.local {
+            local.prune_security_watches(false);
+        }
         let config = broker.0.config.startup();
         for live in runtime.live.values() {
             if let Some(inbox) = &live.inbox {
@@ -2327,14 +2654,7 @@ async fn expire_local(inner: Weak<Inner>, mut changed: watch::Receiver<()>) {
             };
             let mut runtime = inner.runtime.lock().unwrap();
             let now = wall_origin.saturating_add(started.elapsed());
-            if runtime
-                .local
-                .as_ref()
-                .unwrap()
-                .state
-                .next_expiry()
-                .is_some_and(|time| time <= now)
-            {
+            if runtime.local.as_ref().unwrap().state.expiry_due(now) {
                 runtime.apply_local(Command::Expire(now), &inner.config, None);
             }
             let local = runtime.local.as_mut().unwrap();
@@ -2343,7 +2663,9 @@ async fn expire_local(inner: Weak<Inner>, mut changed: watch::Receiver<()>) {
                 .next_expiry()
                 .filter(|_| !*inner.shutdown.borrow())
             {
-                *started + time.saturating_sub(*wall_origin)
+                started
+                    .checked_add(time.saturating_sub(*wall_origin))
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400))
             } else {
                 local.expiry_running = false;
                 return;
@@ -2356,10 +2678,110 @@ async fn expire_local(inner: Weak<Inner>, mut changed: watch::Receiver<()>) {
     }
 }
 
+async fn cleanup_connections(
+    inner: Weak<Inner>,
+    tick: Duration,
+    mut changed: watch::Receiver<()>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    const BATCH: usize = 64;
+    let mut interval = tokio::time::interval(tick);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut cursor = 0;
+    let mut more = false;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            result = changed.changed() => if result.is_err() { return; },
+            _ = interval.tick() => {},
+            _ = std::future::ready(()), if more => {},
+        }
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let Log::Replicated(log) = &inner.log else {
+            unreachable!()
+        };
+        let broker = Broker(inner.clone());
+        more = false;
+        if log.cluster.leader().is_none() {
+            continue;
+        }
+        let batch: Vec<_> = log.cluster.read(|machine| {
+            let runtime = inner.runtime.lock().unwrap();
+            use std::ops::Bound::{Excluded, Unbounded};
+            let mut batch = Vec::new();
+            let mut pending = None;
+            let start = cursor;
+            for (&epoch, disconnect) in runtime
+                .cleanup
+                .range((Excluded(start), Unbounded))
+                .chain(runtime.cleanup.range(..=start))
+            {
+                cursor = epoch;
+                if !disconnect.retry {
+                    continue;
+                }
+                if disconnect.from_snapshot {
+                    let (ids, bridge) = pending.get_or_insert_with(|| {
+                        let mut ids = BTreeSet::new();
+                        let mut bridge = false;
+                        for claim in runtime.pending.values() {
+                            ids.insert(claim.client_id.as_ref());
+                            bridge |= claim.bridge;
+                        }
+                        (ids, bridge)
+                    });
+                    if ids.contains(disconnect.lease.id.as_ref())
+                        || *bridge && machine.state.bridge_remote_id(&disconnect.lease).is_some()
+                    {
+                        continue;
+                    }
+                }
+                batch.push((
+                    disconnect.clone(),
+                    machine.state.owns(log.owner, &disconnect.lease),
+                ));
+                if batch.len() == BATCH {
+                    break;
+                }
+            }
+            batch
+        });
+        more = batch.len() == BATCH;
+        let mut attempts = stream::iter(batch)
+            .map(|(disconnect, owns)| {
+                let broker = &broker;
+                async move {
+                    let epoch = disconnect.lease.epoch;
+                    // This retry is safe after an uncertain write: epoch checks
+                    // cannot disconnect a successor or publish the old Will twice.
+                    let result = if owns {
+                        broker.disconnect(disconnect).await
+                    } else {
+                        Ok(())
+                    };
+                    (epoch, result)
+                }
+            })
+            .buffer_unordered(BATCH);
+        while let Some((epoch, result)) = attempts.next().await {
+            if let Err(error) = result {
+                more = false;
+                tracing::debug!(%error, "could not clean up closed connection");
+            } else {
+                inner.runtime.lock().unwrap().cleanup.remove(&epoch);
+            }
+        }
+    }
+}
+
 async fn cluster_maintenance(
     inner: Weak<Inner>,
     tick: Duration,
-    mut cleanup: mpsc::UnboundedReceiver<Lease>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut interval = tokio::time::interval(tick);
@@ -2368,12 +2790,6 @@ async fn cluster_maintenance(
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
-            abandoned = cleanup.recv() => {
-                let (Some(lease), Some(inner)) = (abandoned, inner.upgrade()) else { return; };
-                if let Err(error) = Broker(inner).disconnect(lease, false, None).await {
-                    tracing::debug!(%error, "could not clean up abandoned claim");
-                }
-            }
             _ = interval.tick() => {
                 let Some(inner) = inner.upgrade() else { return; };
                 let Log::Replicated(log) = &inner.log else { unreachable!() };
@@ -2385,7 +2801,12 @@ async fn cluster_maintenance(
                         tracing::info!(leader_id, node_id = log.owner.node, "cluster raft leader");
                     }
                 }
-                if leader.is_some() && log.boot.get().is_none() {
+                if leader == Some(log.owner.node)
+                    && let Err(error) = log.tick_clock().await
+                {
+                    tracing::debug!(%error, "session-expiry tick did not complete");
+                }
+                if leader.is_some() && log.boot.get().is_none() && log.clock_anchor().is_some() {
                     // Replicated node incarnation fences sessions from an old
                     // process even if it restarted before the lease expired.
                     if let Err(error) = log.ensure_boot().await {
@@ -2401,14 +2822,6 @@ async fn cluster_maintenance(
                 {
                     tracing::debug!(%error, node, active, "could not commit local storage pressure");
                 }
-                if leader == Some(log.owner.node) {
-                    let now = wall_now();
-                    if log.cluster.read(|machine| machine.state.next_expiry().is_some_and(|expiry| expiry <= now))
-                        && let Err(error) = log.cluster.submit_if_leader(Command::Expire(now)).await
-                    {
-                        tracing::debug!(%error, "session-expiry tick did not complete");
-                    }
-                }
                 if inner.external_enabled.load(Ordering::Acquire) {
                     Broker(inner).redrive_verdicts();
                 }
@@ -2423,6 +2836,392 @@ mod tests {
 
     use super::*;
     use crate::{inbox::Publisher, state::SessionSettings};
+
+    async fn wait_for_cluster_ready<const N: usize>(brokers: [&Broker; N]) {
+        let logs = brokers.map(|broker| match &broker.0.log {
+            Log::Replicated(log) => log,
+            Log::Local { .. } => unreachable!(),
+        });
+        let members = logs.map(|log| log.cluster.membership_control());
+        // Startup returns before election, lease renewal, and the first clock
+        // commit. Keep that work outside the tests' claim and cleanup deadlines.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut checks = tokio::time::interval(Duration::from_millis(10));
+            checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                for member in &members {
+                    member.wait_serving().await.unwrap();
+                }
+                if logs.iter().zip(&members).all(|(log, member)| {
+                    member.lease_valid_until().is_some()
+                        && log.clock_anchor().is_some()
+                        && log.boot.get().is_some()
+                }) {
+                    break;
+                }
+                checks.tick().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let status = std::array::from_fn::<_, N, _>(|i| {
+                (
+                    logs[i].cluster.metrics(),
+                    members[i].lease_valid_until(),
+                    logs[i].clock_anchor(),
+                    logs[i].boot.get().is_some(),
+                )
+            });
+            panic!("cluster did not become ready (Raft, lease, clock, boot): {status:?}");
+        });
+    }
+
+    #[test]
+    fn steering_absorbs_small_corrections_but_bounds_a_bad_wall_clock() {
+        let seconds = Duration::from_secs;
+        let base = Some(seconds(1_000));
+        let elapsed = seconds(10);
+        let future = seconds(365 * 24 * 3600);
+        assert_eq!(steer_clock(base, elapsed, future), seconds(1_020));
+        assert_eq!(steer_clock(base, elapsed, Duration::ZERO), seconds(1_005));
+        assert_eq!(steer_clock(base, elapsed, seconds(1_011)), seconds(1_011));
+        assert_eq!(steer_clock(None, elapsed, future), future);
+        assert_eq!(steer_clock(base, Duration::ZERO, future), seconds(1_000));
+        assert_eq!(
+            steer_clock(Some(Duration::MAX), elapsed, Duration::ZERO),
+            Duration::MAX
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_and_restore_anchor_only_when_the_committed_clock_advances() {
+        let config = Arc::new(BrokerConfig::default());
+        let machine = || Machine {
+            state: State::new(config.clone()),
+            config: Arc::new(ConfigCell::new(config.clone())),
+            owner: Owner {
+                node: 1,
+                incarnation: [0; 16],
+            },
+            runtime: Arc::default(),
+            applied: watch::Sender::new(0),
+            clock: watch::Sender::new(None),
+        };
+        let mut follower = machine();
+        let time = Duration::from_secs(1_000);
+        let first = Command::AdvanceClock {
+            previous: None,
+            now: time,
+        };
+        assert_eq!(follower.clock_now(), None);
+        follower.apply(1, first.clone());
+        let original = *follower.clock.borrow();
+        let elapsed = Duration::from_secs(4);
+        tokio::time::advance(elapsed).await;
+        follower.apply(2, first);
+        follower.apply(
+            3,
+            Command::AdvanceClock {
+                previous: Some(time),
+                now: time,
+            },
+        );
+        assert_eq!(*follower.clock.borrow(), original);
+        assert_eq!(follower.clock_now(), Some(time + elapsed));
+        let unchanged = follower.snapshot();
+        follower.restore(&unchanged).unwrap();
+        assert_eq!(*follower.clock.borrow(), original);
+
+        let now = time + elapsed * 2;
+        follower.apply(
+            4,
+            Command::AdvanceClock {
+                previous: Some(time),
+                now,
+            },
+        );
+        assert_eq!(follower.clock_now(), Some(now));
+        let mut restarted = machine();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        restarted.restore(&follower.snapshot()).unwrap();
+        assert_eq!(restarted.clock_now(), Some(now));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watchdog_accepts_progress_after_runtime_contention() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut probe = std::pin::pin!(broker.check_local_liveness());
+        {
+            let _active = broker.0.runtime.lock().unwrap();
+            let mut cx = std::task::Context::from_waker(futures_util::task::noop_waker_ref());
+            assert!(probe.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(probe.await);
+    }
+
+    #[test]
+    fn a_drained_outbox_releases_burst_capacity_without_reordering() {
+        let live = Live::new(
+            Lease {
+                id: "sink".into(),
+                epoch: 1,
+            },
+            false,
+            None,
+            None,
+        );
+        let ids = (1..=1024).map(|id| PacketId::new(id).unwrap());
+        live.outbox
+            .lock()
+            .unwrap()
+            .packets
+            .extend(ids.clone().map(Outbound::Release));
+        for id in ids {
+            assert_eq!(live.pop_reserved().unwrap(), Some(Outbound::Release(id)));
+        }
+        assert!(live.outbox.lock().unwrap().packets.capacity() <= 256);
+    }
+
+    #[tokio::test]
+    async fn an_unrepresentable_routing_fence_timeout_is_rejected_before_start() {
+        let storage = tempfile::tempdir().unwrap();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let mut cluster = ClusterConfig::new(
+            1,
+            address,
+            BTreeMap::from([(1, address)]),
+            storage.path().join("node"),
+            mqx_cluster::ClusterSecurity::InsecurePlaintext,
+        );
+        cluster.lease_timeout = Duration::MAX;
+        assert!(matches!(
+            Broker::clustered(BrokerConfig::default(), cluster).await,
+            Err(BrokerError::Cluster(ClusterError::InvalidConfig(message)))
+                if message == "cluster routing fence timeout is too large"
+        ));
+    }
+
+    #[tokio::test]
+    async fn temporary_listener_security_does_not_outlive_the_socket() {
+        use mqx_codec::{Connect, Packet, ProtocolVersion, encode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let broker = Broker::new(BrokerConfig {
+            allow_anonymous: true,
+            ..BrokerConfig::default()
+        });
+        let mut frame = bytes::BytesMut::new();
+        encode(
+            &Packet::Connect(Connect {
+                protocol: ProtocolVersion::V311,
+                is_bridge: false,
+                clean_session: true,
+                keep_alive: 0,
+                client_id: "client".into(),
+                will: None,
+                username: None,
+                password: None,
+            }),
+            &mut frame,
+        )
+        .unwrap();
+        for _ in 0..64 {
+            let listener = Arc::new(crate::ListenerPolicy {
+                max_connections: 1,
+                ..crate::ListenerPolicy::default()
+            });
+            let security = Arc::downgrade(&listener.security.0);
+            let serving = broker.clone();
+            let (mut peer, server) = tokio::io::duplex(128);
+            let task = tokio::spawn(async move {
+                serving
+                    .serve(
+                        server,
+                        ConnectionInfo {
+                            listener,
+                            ..ConnectionInfo::default()
+                        },
+                    )
+                    .await
+            });
+            peer.write_all(&frame).await.unwrap();
+            let mut connack = [0; 4];
+            peer.read_exact(&mut connack).await.unwrap();
+            assert_eq!(connack, [0x20, 2, 0, 0]);
+            drop(peer);
+            task.await.unwrap().unwrap();
+            assert!(security.upgrade().is_none());
+        }
+        let runtime = broker.0.runtime.lock().unwrap();
+        assert!(runtime.live.is_empty());
+        assert!(runtime.pending.is_empty());
+        assert!(runtime.listeners.is_empty());
+        assert!(runtime.local.as_ref().unwrap().security.is_empty());
+        assert_eq!(runtime.connections, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_reservations_close_a_backpressured_socket_without_keepalive() {
+        use mqx_codec::{Connect, Packet, ProtocolVersion, encode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let broker = Broker::new(BrokerConfig {
+            allow_anonymous: true,
+            ..BrokerConfig::default()
+        });
+        let (mut peer, server) = tokio::io::duplex(8);
+        let serving = broker.clone();
+        let task =
+            tokio::spawn(async move { serving.serve(server, ConnectionInfo::default()).await });
+        let mut frame = bytes::BytesMut::new();
+        encode(
+            &Packet::Connect(Connect {
+                protocol: ProtocolVersion::V311,
+                is_bridge: false,
+                clean_session: true,
+                keep_alive: 0,
+                client_id: "sink".into(),
+                will: None,
+                username: None,
+                password: None,
+            }),
+            &mut frame,
+        )
+        .unwrap();
+        peer.write_all(&frame).await.unwrap();
+        let mut connack = [0; 4];
+        peer.read_exact(&mut connack).await.unwrap();
+        assert_eq!(connack, [0x20, 2, 0, 0]);
+        let live = broker
+            .0
+            .runtime
+            .lock()
+            .unwrap()
+            .live
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let message = Publication::legacy(
+            mqx_codec::Publish {
+                topic: "large".into(),
+                payload: Bytes::from(vec![1; 512]),
+                qos: QoS::AtMostOnce,
+                packet_id: None,
+                dup: false,
+                retain: false,
+            },
+            broker.now(),
+        )
+        .into_message(Publisher {
+            id: "source".into(),
+            username: None,
+            security: 0,
+            dynamic_security: None,
+            external: None,
+        });
+        broker.0.runtime.lock().unwrap().deliver(
+            live.lease.epoch,
+            Delivery {
+                message,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                dedup_id: None,
+                subscription_identifier: 0,
+            },
+            broker.0.config.startup(),
+        );
+        let mut header = [0; 1];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header, [0x30]);
+        live.interrupt_outbound();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(BrokerError::Cluster(ClusterError::WriteUncertain(_)))
+        ));
+        assert_eq!(broker.metrics().connections, 0);
+    }
+
+    #[tokio::test]
+    async fn cluster_detach_without_a_tokio_handle_releases_session_admission() {
+        let storage = tempfile::tempdir().unwrap();
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut cluster = ClusterConfig::new(
+            1,
+            address,
+            BTreeMap::from([(1, address)]),
+            storage.path().join("node"),
+            mqx_cluster::ClusterSecurity::InsecurePlaintext,
+        );
+        cluster.storage_reserve = Some(0);
+        let broker = Broker::clustered(
+            BrokerConfig {
+                global_max_clients: 1,
+                ..BrokerConfig::default()
+            },
+            cluster,
+        )
+        .await
+        .unwrap();
+        wait_for_cluster_ready([&broker]).await;
+        let Log::Replicated(log) = &broker.0.log else {
+            unreachable!()
+        };
+        let security = SecurityHandle::default();
+        let claim = |id: &str| Claim {
+            publisher: Publisher {
+                id: id.into(),
+                username: None,
+                security: 0,
+                dynamic_security: None,
+                external: None,
+            },
+            clean_start: true,
+            bridge: false,
+            max_qos: QoS::ExactlyOnce,
+            will: None,
+            v5: None,
+            now: Duration::ZERO,
+            internal_bridge: None,
+            dynamic_security_revision: None,
+            verdicts: Vec::new(),
+        };
+        let ClaimResult::Accepted(live, false) =
+            broker.claim(&security, claim("old"), None).await.unwrap()
+        else {
+            panic!("original claim");
+        };
+        let lease = live.lease.clone();
+        let closing = broker.clone();
+        std::thread::spawn(move || closing.detach_cancelled(lease, false, None))
+            .join()
+            .unwrap();
+
+        let mut applied = log.applied.clone();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                drop(applied.borrow_and_update());
+                if broker.metrics().sessions == 0 {
+                    break;
+                }
+                applied.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("cancelled connection did not release its replicated session");
+        assert!(matches!(
+            broker.claim(&security, claim("new"), None).await.unwrap(),
+            ClaimResult::Accepted(_, false)
+        ));
+        broker.shutdown_cluster().await.unwrap();
+    }
 
     #[test]
     fn reserved_send_effect_releases_payload_but_preserves_its_reply_slot() {
@@ -2478,6 +3277,30 @@ mod tests {
         assert!(changes.has_changed().unwrap());
         assert_eq!(*changes.borrow_and_update(), 3);
         assert_eq!(broker.persistence_snapshot(false).unwrap().0, 3);
+    }
+
+    #[test]
+    fn dropping_the_last_autosave_watch_restores_lock_free_ack_accounting() {
+        use crate::inbox::Ack;
+
+        let broker = Broker::new(BrokerConfig::default());
+        let mut first = broker.watch_persistence_changes().unwrap();
+        broker.count_transient_ack(Ack::Acknowledged);
+        assert_eq!(*first.borrow_and_update(), 1);
+        drop(first);
+        broker.count_transient_ack(Ack::Acknowledged);
+        let Log::Local { transient_acks, .. } = &broker.0.log else {
+            unreachable!()
+        };
+        broker.count_transient_ack(Ack::Acknowledged);
+        // The mutation watermark is no longer flushed per ACK, but the
+        // pending count is included when a watcher returns.
+        assert_eq!(transient_acks.load(Ordering::SeqCst), 2);
+
+        let mut resumed = broker.watch_persistence_changes().unwrap();
+        assert_eq!(*resumed.borrow_and_update(), 3);
+        broker.count_transient_ack(Ack::Acknowledged);
+        assert_eq!(*resumed.borrow_and_update(), 4);
     }
 
     #[tokio::test]
@@ -2765,6 +3588,7 @@ mod tests {
             Broker::clustered(BrokerConfig::default(), config(2)),
         );
         let (origin, remote) = (origin.unwrap(), remote.unwrap());
+        wait_for_cluster_ready([&origin, &remote]).await;
         origin.register_control_api(crate::ControlInventory::new(Vec::new(), &[]));
 
         let security = SecurityHandle::default();
@@ -2796,6 +3620,8 @@ mod tests {
         else {
             panic!("subscriber claim failed");
         };
+        // Both replicas estimate time from the leader's replicated anchor.
+        assert!(origin.now().abs_diff(remote.now()) < CLOCK_REFRESH);
         let filters = ["order", RESPONSE_TOPIC]
             .into_iter()
             .map(|topic| {
@@ -2912,7 +3738,7 @@ mod tests {
                 },
                 runtime: Arc::default(),
                 applied: watch::Sender::new(0),
-                abandoned: mpsc::unbounded_channel().0,
+                clock: watch::Sender::new(None),
             }
         };
         drop(sockets);
@@ -3061,12 +3887,14 @@ mod tests {
             old.lease.clone(),
             Operation::Disconnect {
                 graceful: true,
-                now: wall_now().saturating_sub(Duration::from_secs(3)),
+                now: broker.now().saturating_sub(Duration::from_secs(3)),
                 expiry: None,
             },
         ))
         .await
         .unwrap();
+        log.submit(Command::Expire(Duration::MAX)).await.unwrap();
+        assert_eq!(broker.metrics().sessions, 1);
         assert!(matches!(
             broker.claim(&security, claim("new"), None).await.unwrap(),
             ClaimResult::Accepted(_, false)

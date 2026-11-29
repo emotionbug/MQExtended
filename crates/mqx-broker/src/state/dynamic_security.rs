@@ -183,6 +183,7 @@ impl State {
                         &mut self.normal,
                         &mut self.shared,
                         &mut self.groups,
+                        &mut self.dollar_roots,
                         id,
                         filter,
                     );

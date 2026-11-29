@@ -86,9 +86,21 @@ pub struct PersistenceCounts {
 pub(crate) struct PendingImport {
     pub(crate) length: usize,
     pub(crate) parts: Vec<Bytes>,
+    #[serde(default)]
+    pub(crate) received_at: Duration,
 }
 
 impl PendingImport {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+
+    pub(crate) fn deadline(&self) -> Duration {
+        self.received_at.saturating_add(Self::IDLE_TIMEOUT)
+    }
+
+    pub(crate) fn expired(&self, now: Duration) -> bool {
+        self.deadline() <= now || self.received_at > now.saturating_add(Self::IDLE_TIMEOUT)
+    }
+
     pub(crate) fn decode(self) -> io::Result<PersistentState> {
         let mut reader = ImportReader {
             parts: self.parts.into_iter(),

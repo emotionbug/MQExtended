@@ -104,6 +104,44 @@ async fn listener_limit_refuses_extra_tcp_connections_before_dispatch() {
     serving.await.unwrap().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn accepted_tcp_connections_use_kernel_keepalive_without_mqtt_traffic() {
+    use socket2::SockRef;
+
+    let server = Server::bind(&local_config("")).await.unwrap();
+    let address = server.local_addrs().next().unwrap().unwrap();
+    let (stop, stop_rx) = oneshot::channel();
+    let (sent, mut recv) = mpsc::channel(1);
+    let serving = tokio::spawn(server.run_until(
+        move |connection| {
+            let sent = sent.clone();
+            async move {
+                let socket = SockRef::from(connection.stream.as_tcp_stream().unwrap());
+                assert!(socket.keepalive().unwrap());
+                assert_eq!(
+                    socket.tcp_keepalive_time().unwrap(),
+                    Duration::from_secs(300)
+                );
+                assert_eq!(
+                    socket.tcp_keepalive_interval().unwrap(),
+                    Duration::from_secs(30)
+                );
+                assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+                sent.send(()).await.unwrap();
+            }
+        },
+        async {
+            stop_rx.await.unwrap();
+        },
+        || {},
+    ));
+    let _client = TcpStream::connect(address).await.unwrap();
+    assert_eq!(timeout(DEADLINE, recv.recv()).await.unwrap(), Some(()));
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn local_only_http_cannot_substitute_for_an_unavailable_mqtt_listener() {
     use mqx_server::{ListenerConfig, ListenerProtocol, ServerError};
@@ -755,6 +793,60 @@ async fn capath_requires_the_issuing_certificate_under_its_openssl_subject_hash(
             .unwrap(),
         42
     );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn capath_symlink_target_replacement_updates_client_trust() {
+    use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
+    use std::os::unix::fs::symlink;
+
+    #[derive(Debug)]
+    struct TestClock;
+    impl TimeProvider for TestClock {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(UnixTime::since_unix_epoch(Duration::from_secs(
+                1_800_000_000,
+            )))
+        }
+    }
+
+    let original = TestPki::new();
+    let rotated = TestPki::new();
+    let ca_file = original.dir.path().join("ca.pem");
+    let capath = original.dir.path().join("hashed");
+    fs::create_dir(&capath).unwrap();
+    symlink(&ca_file, capath.join("3b291c1d.0")).unwrap();
+    let mut config =
+        original.server_config("require_certificate true\ndisable_client_cert_date_checks true");
+    config.listeners[0].tls.cafile = None;
+    config.listeners[0].tls.capath = Some(capath);
+    let client = |pki: &TestPki| {
+        let mut roots = RootCertStore::empty();
+        roots.add(original.ca.der().clone()).unwrap();
+        ClientConfig::builder_with_details(Arc::new(ring::default_provider()), Arc::new(TestClock))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![pki.client.der().clone()],
+                pki.client_key.serialize_der().try_into().unwrap(),
+            )
+            .unwrap()
+    };
+    let (addr, _identities, stop, serving) = serve_tls(&config).await;
+    assert_eq!(dial(addr, client(&original)).await.unwrap(), 42);
+    assert!(dial(addr, client(&rotated)).await.is_err());
+
+    let new_ca = original.dir.path().join("new.pem");
+    fs::write(&new_ca, rotated.ca.pem()).unwrap();
+    fs::rename(new_ca, ca_file).unwrap();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(dial(addr, client(&rotated)).await.unwrap(), 42);
+    assert!(dial(addr, client(&original)).await.is_err());
     stop.send(()).unwrap();
     serving.await.unwrap();
 }

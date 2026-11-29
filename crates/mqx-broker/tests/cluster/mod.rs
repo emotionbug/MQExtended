@@ -6,18 +6,45 @@ use super::*;
 
 mod external_security;
 
-// A fixture drops its reservations before Raft takes ownership of the ports.
-// Do not let another fixture reserve those same ports during the handoff.
-static STARTUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Every voter fsyncs to the same test disk. With several clusters live in one
+// parallel test run, voters miss heartbeats and lease renewals: leadership
+// moves and survivors refuse CONNECTs while the scripts assume neither.
+static LIVE_CLUSTERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 struct ClusterFixture {
     brokers: [Broker; 3],
     _storage: tempfile::TempDir,
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// Admission needs a quorum-backed lease, which a survivor renews after an
+/// election. A load balancer waits for the same condition on `/api/v1/mqx/ready`.
+async fn ready(broker: &Broker) {
+    let node = broker.cluster_membership().unwrap();
+    timeout(WAIT, async {
+        loop {
+            node.wait_serving().await.unwrap();
+            if node.lease_valid_until().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("survivor did not renew its lease");
 }
 
 impl ClusterFixture {
     async fn new(config: BrokerConfig) -> Self {
-        let startup = STARTUP_LOCK.lock().await;
+        Self::start(config, false).await
+    }
+
+    async fn with_fast_expiry(config: BrokerConfig) -> Self {
+        Self::start(config, true).await
+    }
+
+    async fn start(config: BrokerConfig, fast_expiry: bool) -> Self {
+        let slot = LIVE_CLUSTERS.acquire().await.unwrap();
         let sockets: Vec<_> = (0..3)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -36,14 +63,18 @@ impl ClusterFixture {
             );
             config.storage_reserve = Some(0);
             config.set_packet_limit(packet_limit).unwrap();
-            // Leave room for parallel WAL syncs and for survivors to renew
-            // their leases after an election, while keeping failover bounded.
-            config.heartbeat_interval = Duration::from_millis(35);
-            config.election_timeout_min = Duration::from_millis(140);
-            config.election_timeout_max = Duration::from_millis(260);
-            config.lease_interval = Duration::from_millis(70);
-            config.lease_timeout = Duration::from_millis(700);
-            config.request_timeout = Duration::from_secs(2);
+            // Protocol scripts use production timings. Only node-loss scripts
+            // need to see expiry within the packet wait.
+            if fast_expiry {
+                // Leave time for a new election before the leader's expiry scan.
+                // The renewal interval also budgets the entire first lease:
+                // a WAL commit, a fresh quorum read and local follower apply.
+                config.heartbeat_interval = Duration::from_millis(75);
+                config.election_timeout_min = Duration::from_millis(250);
+                config.election_timeout_max = Duration::from_millis(400);
+                config.lease_interval = Duration::from_millis(250);
+                config.lease_timeout = Duration::from_millis(1_300);
+            }
             config
         };
         let configs = [make(1), make(2), make(3)];
@@ -59,31 +90,39 @@ impl ClusterFixture {
             Broker::clustered(config, c),
         )
         .unwrap();
-        drop(startup);
         let brokers = [a, b, c];
-        let [a, b, c] = brokers
+        let voters = brokers
             .each_ref()
             .map(|broker| broker.cluster_membership().unwrap());
+        let [a, b, c] = &voters;
         // Like the server, start with a valid quorum-backed lease on every
         // voter. The first voter to become ready may lapse before the last.
         timeout(Duration::from_secs(6), async {
             loop {
                 tokio::try_join!(a.wait_serving(), b.wait_serving(), c.wait_serving())?;
-                if [&a, &b, &c]
-                    .iter()
-                    .all(|node| node.lease_valid_until().is_some())
-                {
+                if voters.iter().all(|node| node.lease_valid_until().is_some()) {
                     return Ok::<_, mqx_cluster::ClusterError>(());
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("cluster voters did not become ready")
+        .unwrap_or_else(|_| {
+            let status = std::array::from_fn::<_, 3, _>(|i| {
+                let node = &voters[i];
+                (
+                    brokers[i].raft_metrics(),
+                    node.is_serving(),
+                    node.lease_valid_until(),
+                )
+            });
+            panic!("cluster voters did not become ready (Raft, serving, lease): {status:?}");
+        })
         .expect("cluster voter stopped before becoming ready");
         Self {
             brokers,
             _storage: storage,
+            _slot: slot,
         }
     }
 
@@ -106,32 +145,47 @@ async fn committed_limits_reach_existing_mesh_clients_and_new_connects() {
     let mut sink = connected(c, "sink", true, false).await;
     sink.subscribe(&[("route/#", Q1), ("route/exact", Q1)], &[Q1, Q1])
         .await;
-    source
-        .send(Packet::Publish(publish("route/exact", b"old", Q0, 0)))
-        .await;
+    // Send one ordered mesh burst to C, not isolated best-effort sends.
+    // The wildcard-only delivery proves which exact-topic copies preceded it.
+    let probe = |payload: &'static [u8]| {
+        let mut input = BytesMut::new();
+        for packet in [
+            publish("route/exact", payload, Q0, 0),
+            publish("route/barrier", b"ok", Q0, 0),
+        ] {
+            encode(&Packet::Publish(packet), &mut input).unwrap();
+        }
+        input
+    };
+    source.io.write_all(&probe(b"old")).await.unwrap();
     for _ in 0..2 {
         sink.expect(Packet::Publish(publish("route/exact", b"old", Q0, 0)))
             .await;
     }
+    sink.expect(Packet::Publish(publish("route/barrier", b"ok", Q0, 0)))
+        .await;
 
     let mut limits = b.reloadable_limits();
     limits.message_size_limit = 2;
     limits.upgrade_outgoing_qos = true;
     limits.allow_duplicate_messages = false;
     limits.clientid_prefixes = Some("new-".into());
-    b.reload_limits(limits).await.unwrap();
+    b.reload_limits(limits.clone()).await.unwrap();
+    for broker in &cluster.brokers {
+        assert_eq!(broker.reloadable_limits(), limits);
+    }
 
     source
         .send(Packet::Publish(publish("route/exact", b"large", Q1, 11)))
         .await;
     source.expect(Packet::PubAck(mid(11))).await;
-    source
-        .send(Packet::Publish(publish("route/exact", b"ok", Q0, 0)))
-        .await;
-    source.ping().await;
+    source.io.write_all(&probe(b"ok")).await.unwrap();
     sink.expect(Packet::Publish(publish("route/exact", b"ok", Q1, 1)))
         .await;
-    sink.ping().await;
+    // The suppressed duplicate still consumes MID 2. Unlike PINGRESP, this
+    // delivery cannot pass an unexpected oversized or duplicate PUBLISH.
+    sink.expect(Packet::Publish(publish("route/barrier", b"ok", Q1, 3)))
+        .await;
     let (mut rejected, _) = Client::spawn(c, ConnectionInfo::default());
     rejected
         .connect(request("no-prefix", true), Code::NotAuthorized, false)
@@ -346,7 +400,7 @@ async fn cross_node_claim_fences_old_socket_and_preserves_mosquitto_will_rules()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_loss_publishes_wills_and_preserves_retention_and_inbox_for_another_owner() {
-    let cluster = ClusterFixture::new(BrokerConfig {
+    let cluster = ClusterFixture::with_fast_expiry(BrokerConfig {
         max_inflight_messages: 1,
         ..BrokerConfig::default()
     })
@@ -399,6 +453,7 @@ async fn node_loss_publishes_wills_and_preserves_retention_and_inbox_for_another
         .await;
     publisher.expect(Packet::PubAck(mid(3))).await;
 
+    ready(b).await;
     let mut resumed = connected(b, "persistent", false, true).await;
     resumed
         .expect(Packet::Publish(Publish {
@@ -411,6 +466,7 @@ async fn node_loss_publishes_wills_and_preserves_retention_and_inbox_for_another
         .expect(Packet::Publish(publish("data", b"offline", Q1, 2)))
         .await;
     resumed.send(Packet::PubAck(mid(2))).await;
+    ready(c).await;
     let mut history = connected(c, "history-reader", true, false).await;
     history
         .subscribe(&[("history", Q1), ("status", Q0)], &[Q1, Q0])

@@ -14,17 +14,16 @@ impl Broker {
     /// interval on reload. The HTTP control plane is not counted as MQTT traffic.
     pub fn start_sys_tree(&self, interval: u16) {
         let initial = self.0.sys_interval.send_replace(Some(interval));
+        if interval != 0 && initial.unwrap_or(0) == 0 && !self.is_clustered() {
+            self.sample_local(true);
+        }
         if initial.is_some() {
             return;
-        }
-        if interval != 0 && !self.is_clustered() {
-            self.sample_local(wall_now().as_secs(), true);
         }
         tokio::spawn(run(
             Arc::downgrade(&self.0),
             self.0.sys_interval.subscribe(),
             self.0.shutdown.subscribe(),
-            interval != 0,
         ));
     }
 
@@ -44,10 +43,14 @@ impl Broker {
         topic: &'static str,
         payload: Vec<u8>,
     ) -> Result<(), BrokerError> {
+        let now = match &self.0.log {
+            Log::Local { .. } => self.now(),
+            Log::Replicated(log) => log.wait_clock().await?.now(),
+        };
         self.submit(Command::SysLog {
             topic: topic.into(),
             payload: Bytes::from(payload),
-            now: self.now(),
+            now,
         })
         .await?;
         Ok(())
@@ -68,6 +71,21 @@ impl Broker {
             Log::Local { .. } => None,
             Log::Replicated(log) => Some(log.cluster.metrics()),
         }
+    }
+
+    /// Local wall time minus the MQTT cluster-time estimate, in seconds.
+    /// Absent until a cluster anchor has applied, and in standalone mode.
+    pub fn cluster_clock_offset_seconds(&self) -> Option<f64> {
+        let Log::Replicated(log) = &self.0.log else {
+            return None;
+        };
+        let now = log.clock_now()?;
+        let wall = wall_now();
+        Some(if wall >= now {
+            (wall - now).as_secs_f64()
+        } else {
+            -(now - wall).as_secs_f64()
+        })
     }
 
     /// Local WAL diagnostics, absent in standalone mode or after the WAL closes.
@@ -118,19 +136,23 @@ impl Broker {
         wall_now().as_secs()
     }
 
-    fn sample_local(&self, wall: u64, startup: bool) {
+    fn sample_local(&self, initial: bool) {
         let mut runtime = self.0.runtime.lock().unwrap();
         let traffic = runtime.transport_sample(self.0.traffic.snapshot());
         let Runtime { local, live, .. } = &mut *runtime;
         let local = local.as_mut().unwrap();
+        if initial && local.state.sys.wall.is_some() {
+            return;
+        }
         local.update_security(None);
         let mut effects = Vec::new();
         let old_expiry = local.state.next_expiry();
         local.state.sample_sys(
             Tick {
-                wall,
+                wall: self.now().as_secs(),
+                predecessor: local.state.sys.generation,
                 now: self.sys_clock(),
-                startup,
+                startup: local.state.sys.wall.is_none(),
                 nodes: BTreeMap::from([(
                     0,
                     NodeSample {
@@ -144,7 +166,7 @@ impl Broker {
             |store| collect_transient(live, store),
         );
         let reschedule = old_expiry != local.state.next_expiry();
-        runtime.dispatch(effects, &self.0.config.load(), Owner::LOCAL, None);
+        runtime.dispatch(effects, &self.0.config.load(), Owner::LOCAL, || None);
         if reschedule {
             self.schedule_local_expiry(&mut runtime);
         }
@@ -163,14 +185,13 @@ impl Broker {
         }
     }
 
-    async fn sample_cluster(&self, log: &ReplicatedLog, wall: u64, startup: bool, interval: u64) {
-        if log.cluster.leader() != Some(log.owner.node) {
+    async fn sample_cluster(&self, log: &ReplicatedLog, wall: u64, interval: u64) {
+        if log.cluster.leader() != Some(log.owner.node) || log.clock_anchor().is_none() {
             return;
         }
-        let last = self.read_state(|state| state.sys.wall);
-        if last.is_some_and(|last| last >= wall)
-            || !(startup && last.is_none() || wall.is_multiple_of(interval))
-        {
+        let (last, predecessor) = self.read_state(|state| (state.sys.wall, state.sys.generation));
+        let startup = last.is_none();
+        if last == Some(wall) || !(startup || wall.is_multiple_of(interval)) {
             return;
         }
         let mut nodes = BTreeMap::from([(log.owner.node, self.sample_node(log.owner))]);
@@ -209,6 +230,7 @@ impl Broker {
             .cluster
             .submit_if_leader(Command::Sys(Tick {
                 wall,
+                predecessor,
                 now: wall,
                 startup,
                 nodes,
@@ -257,7 +279,6 @@ async fn run(
     inner: Weak<Inner>,
     mut interval: watch::Receiver<Option<u16>>,
     mut shutdown: watch::Receiver<bool>,
-    startup: bool,
 ) {
     loop {
         let seconds = u64::from(interval.borrow_and_update().unwrap());
@@ -274,13 +295,11 @@ async fn run(
             match &broker.0.log {
                 Log::Local { .. } => {
                     if wall.as_secs().is_multiple_of(seconds) {
-                        broker.sample_local(wall.as_secs(), false);
+                        broker.sample_local(false);
                     }
                 }
                 Log::Replicated(log) => {
-                    broker
-                        .sample_cluster(log, wall.as_secs(), startup, seconds)
-                        .await
+                    broker.sample_cluster(log, wall.as_secs(), seconds).await;
                 }
             }
             drop(broker);

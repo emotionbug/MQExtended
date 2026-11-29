@@ -13,7 +13,7 @@ pub use config::{
     ListenerProtocol, LogConfig, LogDestination, LogType, PersistenceConfig, ProxyProtocol,
     SecurityConfig, ServerConfig, SocketDomain, TlsConfig, TlsVersion, parse_command_line_port,
 };
-pub use http_api::HttpApi;
+pub use http_api::{HttpApi, broker_is_live};
 pub use kubernetes::run_kubernetes_rollout;
 pub use listener::{BrokerSignal, CertIdentity, CertificateReloader, Connection, Server};
 pub use logging::{LogTopics, Logging, init_logging, startup_log};

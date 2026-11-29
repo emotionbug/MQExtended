@@ -796,6 +796,7 @@ impl State {
                 now,
                 dollar_root,
                 self.config.retain_max_age,
+                |source| self.sessions.contains_key(source),
                 |message| {
                     if read || source && message.source.external.is_some() {
                         topics.push(message.topic.clone());
@@ -847,6 +848,7 @@ impl State {
             will.published_at.get_or_insert(now);
             !will.expired(now)
         });
+        trim_queue(&mut self.pending_wills);
         self.pending_will_expiry = self.pending_wills.iter().map(PendingWill::deadline).min();
         if advance && let Some(next) = self.pending_wills.front() {
             effects.push(Effect::NeedVerdicts {
@@ -856,22 +858,43 @@ impl State {
         }
     }
 
-    pub(crate) fn pending_verdicts(&self, now: Duration) -> Vec<(VerdictTarget, Vec<VerdictKey>)> {
+    pub(crate) fn visit_pending_verdicts(
+        &self,
+        now: Duration,
+        after: Option<&str>,
+        budget: usize,
+        mut visit: impl FnMut(VerdictTarget, Vec<VerdictKey>),
+    ) -> Option<Arc<str>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
         let acl = self.acl_at(VerdictContext::new(now));
-        let mut requests = Vec::with_capacity(
-            self.pending_sessions.sessions.len() + usize::from(!self.pending_wills.is_empty()),
-        );
-        for id in self.pending_sessions.sessions.keys() {
+        let will = self.pending_wills.front();
+        let mut sessions = self
+            .pending_sessions
+            .sessions
+            .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded));
+        let mut cursor = None;
+        for (id, _) in sessions.by_ref().take(budget - usize::from(will.is_some())) {
             let session = &self.sessions[id];
             let pending = session.pending.front().unwrap();
-            requests.push((
+            visit(
                 VerdictTarget::Session(session.owner),
                 pending.needed(acl, session, &self.config),
-            ));
+            );
+            cursor = Some(id);
         }
-        if let Some(will) = self.pending_wills.front() {
-            requests.push((VerdictTarget::Will, needed(will.check(acl))));
+        if let Some(will) = will {
+            visit(VerdictTarget::Will, needed(will.check(acl)));
         }
+        sessions.next().and(cursor).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_verdicts(&self, now: Duration) -> Vec<(VerdictTarget, Vec<VerdictKey>)> {
+        let mut requests = Vec::new();
+        self.visit_pending_verdicts(now, None, usize::MAX, |target, keys| {
+            requests.push((target, keys));
+        });
         requests
     }
 
@@ -998,9 +1021,11 @@ impl State {
                         self.pending_sessions
                             .index(&id, destination, &pending.packet.message, key);
                     }
+                    trim_queue(&mut session.pending);
                     continue 'sessions;
                 }
                 let pending = session.pending.pop_front().unwrap();
+                session.pending_bytes -= pending.packet.message.payload.len();
                 advanced = true;
                 if decision == AclDecision::Allow {
                     deliver(
@@ -1014,6 +1039,7 @@ impl State {
                     );
                 }
             }
+            trim_queue(&mut session.pending);
             self.queue_expiry.update(session);
             self.pending_sessions.remove(&id);
         }
@@ -1040,6 +1066,7 @@ impl State {
                 );
             }
         }
+        trim_queue(&mut self.pending_wills);
         if self.pending_wills.is_empty() {
             self.pending_will_expiry = None;
         }

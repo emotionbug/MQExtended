@@ -88,6 +88,38 @@ fn config(address: SocketAddr) -> String {
     )
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn broker_raises_nofile_soft_limit_to_the_inherited_hard_limit() {
+    use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit, rlim_t};
+
+    let (_, inherited_hard) = getrlimit(RLIMIT_NOFILE).unwrap();
+    let hard = inherited_hard.min(256);
+    assert!(hard > 32);
+    let dir = tempfile::tempdir().unwrap();
+    let notify_path = dir.path().join("notify");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    fs::write(dir.path().join("broker.conf"), config(listen_address())).unwrap();
+    let mut child = command("/bin/sh", dir.path())
+        .arg("-c")
+        .arg(format!("ulimit -Sn 32 && ulimit -Hn {hard} && exec \"$@\""))
+        .args(["sh", BIN, "-c", "broker.conf"])
+        .env("NOTIFY_SOCKET", &notify_path)
+        .spawn()
+        .unwrap();
+    ready(&notify).await;
+    let pid = child.id().unwrap();
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+    let limits = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))
+        .unwrap();
+    let mut limits = limits.split_whitespace();
+    assert_eq!(limits.next().unwrap().parse::<rlim_t>().unwrap(), hard);
+    assert_eq!(limits.next().unwrap().parse::<rlim_t>().unwrap(), hard);
+    stop(&mut child).await;
+}
+
 #[tokio::test]
 async fn ready_follows_pid_file_and_listeners_and_no_stopping_packet_is_sent() {
     let dir = tempfile::tempdir().unwrap();

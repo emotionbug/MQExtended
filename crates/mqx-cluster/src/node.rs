@@ -62,18 +62,26 @@ pub(crate) type Leadership = LeaderIdOf<Types>;
 pub(crate) type LogId = LogIdOf<Types>;
 type WriteResponse = Result<Option<Bytes>, String>;
 
+pub(crate) fn wall_now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Command {
     App(Bytes),
     Lease(LeaseCommand),
     Desired(Desired),
+    // Lease liveness still applies immediately; application time is not ready.
+    LeaseWithoutAppTime(LeaseCommand),
 }
 
 impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::App(body) => write!(f, "application command ({} bytes)", body.len()),
-            Self::Lease(_) => f.write_str("node lease command"),
+            Self::Lease(_) | Self::LeaseWithoutAppTime(_) => f.write_str("node lease command"),
             Self::Desired(desired) => {
                 write!(f, "desired membership generation {}", desired.generation)
             }
@@ -795,6 +803,27 @@ impl<S: StateMachine> Cluster<S> {
         }
     }
 
+    /// Acknowledge one read-only message on the local Raft core. This does
+    /// not wait for a leader, lease, quorum, or state machine. A caller-side
+    /// timeout can also mean mailbox backpressure, not that Raft has stopped.
+    /// A retired node intentionally serves only administrative requests.
+    pub async fn check_local_liveness(&self) -> Result<(), ClusterError> {
+        let core = &self.0.core;
+        if *core.restart.borrow() {
+            return Err(ClusterError::Shutdown);
+        }
+        if *core.serving.borrow() == Serving::Removed {
+            return Ok(());
+        }
+        if *core.mesh.stop.borrow() {
+            return Err(ClusterError::Shutdown);
+        }
+        core.raft
+            .with_raft_state(|_| ())
+            .await
+            .map_err(|error| ClusterError::Raft(error.to_string()))
+    }
+
     pub fn mesh(&self) -> &Mesh {
         &self.0.core.mesh
     }
@@ -943,7 +972,7 @@ impl<S: StateMachine> Core<S> {
         })
     }
 
-    fn stamp(&self, leader: Leadership) -> Stamp {
+    fn stamp(&self, leader: Leadership, occurred_at: Duration) -> Stamp {
         Stamp {
             leader,
             millis: self
@@ -952,9 +981,7 @@ impl<S: StateMachine> Core<S> {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
-            occurred_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default(),
+            occurred_at,
         }
     }
 
@@ -965,7 +992,7 @@ impl<S: StateMachine> Core<S> {
         let Some(leader) = self.leadership() else {
             return Route::Redirect(self.current_leader());
         };
-        let stamp = self.stamp(leader);
+        let stamp = self.stamp(leader, wall_now());
         self.write(Command::Lease(LeaseCommand::Heartbeat { node_id, stamp }))
             .await
     }
@@ -1896,7 +1923,10 @@ impl<S: StateMachine> Core<S> {
     }
 
     async fn expire_leases_once(&self, leader: Leadership, timeout_ms: u64) {
-        let expired = self.store.expire(self.stamp(leader), timeout_ms);
+        let (expired, has_app_time) = self.store.expire(
+            |time| self.stamp(leader, time.unwrap_or_else(wall_now)),
+            timeout_ms,
+        );
         // Keep each expiry as its own Raft entry (with its own event index and
         // heartbeat check), but don't wait for a fresh quorum write per peer.
         for batch in expired.chunks(MAX_APPEND_ENTRIES as usize) {
@@ -1904,7 +1934,13 @@ impl<S: StateMachine> Core<S> {
                 if let Ok(mut results) = self
                     .raft
                     .client_write_many(
-                        batch.iter().copied().map(Command::Lease),
+                        batch.iter().copied().map(|command| {
+                            if has_app_time {
+                                Command::Lease(command)
+                            } else {
+                                Command::LeaseWithoutAppTime(command)
+                            }
+                        }),
                         WriteOption::expect_leader(leader),
                     )
                     .await
@@ -1927,9 +1963,13 @@ impl<S: StateMachine> Core<S> {
         let mut stop = self.mesh.stop.subscribe();
         let recover = self.mesh.endpoint.recovery_timeout().is_some();
         let recovery_timeout = self.mesh.endpoint.recovery_timeout();
-        let (_, _, change) = tokio::join!(
+        let (_, storage_result, change) = tokio::join!(
             self.serve(listener),
-            self.monitor_storage(storage),
+            async {
+                self.monitor_storage(storage).await.inspect_err(|_| {
+                    self.mesh.stop.send_replace(true);
+                })
+            },
             async {
                 let result = tokio::select! {
                     _ = stop.wait_for(|stopped| *stopped) => Ok(None),
@@ -1955,7 +1995,7 @@ impl<S: StateMachine> Core<S> {
                 self.store.seal();
             }
             self.store.close().await?;
-            let switch = match change {
+            let switch = match storage_result.and(change) {
                 Ok(Some(change)) => Some(self.prepare_switch(change, &mut wal).await?),
                 Ok(None) => None,
                 Err(error) => {
@@ -1986,7 +2026,7 @@ impl<S: StateMachine> Core<S> {
     async fn monitor_storage(
         &self,
         mut storage: Storage<impl Fn(&Path) -> io::Result<Space> + Send + 'static>,
-    ) {
+    ) -> Result<(), ClusterError> {
         const POLL: Duration = Duration::from_secs(2);
         const ARCHIVE_SWEEP: Duration = Duration::from_secs(60 * 60);
         let mut stop = self.mesh.stop.subscribe();
@@ -2006,7 +2046,7 @@ impl<S: StateMachine> Core<S> {
                 )
             };
             if *stop.borrow() {
-                return;
+                return Ok(());
             }
             if compact && let Some(index) = applied.max(committed).map(|id| id.index) {
                 compact_through = Some(index);
@@ -2017,18 +2057,22 @@ impl<S: StateMachine> Core<S> {
                 if let Some(snapshot) = snapshot.filter(|id| id.index >= index) {
                     // Don't keep the normal catch-up tail during a space
                     // emergency; lagging replicas can use the snapshot.
-                    let _ = trigger.purge_log(snapshot.index).await;
-                    compact_through = None;
+                    if timeout(self.request_timeout, trigger.purge_log(snapshot.index))
+                        .await
+                        .is_ok_and(|result| result.is_ok())
+                    {
+                        compact_through = None;
+                    }
                 } else if applied.is_some_and(|id| id.index >= index) {
-                    let _ = trigger.snapshot().await;
+                    let _ = timeout(self.request_timeout, trigger.snapshot()).await;
                 }
             } else if self.adaptive_snapshots && self.store.snapshot_backlog_ready() {
                 // Normal compaction keeps the configured catch-up tail.
-                let _ = self.raft.trigger().snapshot().await;
+                let _ = timeout(self.request_timeout, self.raft.trigger().snapshot()).await;
             }
             tokio::select! {
                 biased;
-                _ = stop.wait_for(|stopped| *stopped) => return,
+                _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
                 _ = poll.tick() => {}
             }
             let now = Instant::now();
@@ -2037,6 +2081,7 @@ impl<S: StateMachine> Core<S> {
                 next_sweep = now + ARCHIVE_SWEEP;
             }
             let snapshot_size = self.store.snapshot_size();
+            self.mesh.endpoint.prune_peers();
             match tokio::task::spawn_blocking(move || {
                 let request_compaction = storage.check(sweep, snapshot_size);
                 (storage, request_compaction)
@@ -2046,10 +2091,12 @@ impl<S: StateMachine> Core<S> {
                 Ok((new_storage, request_compaction)) => {
                     storage = new_storage;
                     compact |= request_compaction;
+                    self.store.snapshot_retry_tick();
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "Cluster storage monitor stopped");
-                    return;
+                    return Err(ClusterError::Raft(format!(
+                        "storage monitor stopped: {error}"
+                    )));
                 }
             }
         }
@@ -2820,6 +2867,74 @@ mod tests {
             self.0 = decode(bytes)?;
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn local_liveness_checks_raft_without_a_leader() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterConfig::new(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            BTreeMap::from([
+                (1, "127.0.0.1:1".parse().unwrap()),
+                (2, "127.0.0.1:2".parse().unwrap()),
+            ]),
+            root.path().join("data"),
+            ClusterSecurity::InsecurePlaintext,
+        );
+        config.join = true;
+        config.storage_reserve = Some(0);
+        let node = Cluster::start(config, Counter::default()).await.unwrap();
+        assert_eq!(node.leader(), None);
+        assert!(node.membership_control().lease_valid_until().is_none());
+        node.check_local_liveness().await.unwrap();
+        node.shutdown().await.unwrap();
+        assert!(node.check_local_liveness().await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_storage_monitor_is_not_left_unobserved() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterConfig::new(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            BTreeMap::from([
+                (1, "127.0.0.1:1".parse().unwrap()),
+                (2, "127.0.0.1:2".parse().unwrap()),
+            ]),
+            root.path().join("data"),
+            ClusterSecurity::InsecurePlaintext,
+        );
+        config.join = true;
+        config.storage_reserve = Some(0);
+        let fail = Arc::new(AtomicBool::new(false));
+        let node = Cluster::start_with_storage(config, Counter::default(), {
+            let fail = fail.clone();
+            move |_| {
+                assert!(
+                    !fail.load(Ordering::Relaxed),
+                    "injected storage worker panic"
+                );
+                Ok(Space {
+                    available: 4096,
+                    target: 0,
+                })
+            }
+        })
+        .await
+        .unwrap();
+        fail.store(true, Ordering::Relaxed);
+        timeout(
+            Duration::from_secs(30),
+            node.membership_control().wait_restart(),
+        )
+        .await
+        .unwrap();
+        assert!(node.check_local_liveness().await.is_err());
+        assert!(matches!(
+            node.shutdown().await,
+            Err(ClusterError::Raft(message)) if message.contains("storage monitor stopped")
+        ));
     }
 
     #[tokio::test(start_paused = true)]

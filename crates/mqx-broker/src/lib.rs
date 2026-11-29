@@ -38,6 +38,16 @@ use runtime::Live;
 pub use runtime::{BridgeAck, BridgeIdentity, BridgeSession, Broker, SocketObservation};
 pub use sys::{BrokerMetrics, MOSQUITTO_VERSION, ProposalHistogram, SysTree};
 
+// Some compatible backends only time out dialing, not an established request.
+const EXTERNAL_CALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn remaining_wire_expiry(expires: Duration, now: Duration) -> Option<u32> {
+    // send_publish.c: send__real_publish reserves u32::MAX for infinity;
+    // clock skew must not wrap a finite expiry into it.
+    let seconds = expires.as_secs().checked_sub(now.as_secs())?;
+    (seconds != 0).then(|| seconds.min(u64::from(u32::MAX - 1)) as u32)
+}
+
 /// An IP address as Mosquitto prints it: lib/net_mosq.c uses inet_ntop, so
 /// IPv4-compatible and IPv4-mapped IPv6 addresses keep a dotted suffix.
 pub fn inet_ntop(ip: std::net::IpAddr) -> String {
@@ -235,7 +245,12 @@ impl Security {
                 && password
                     .and_then(|bytes| bytes.first())
                     .is_some_and(|&byte| byte != 0);
-            let verdict = plugin.authenticate(client_id, username, password).await;
+            let verdict = tokio::time::timeout(
+                EXTERNAL_CALLBACK_TIMEOUT,
+                plugin.authenticate(client_id, username, password),
+            )
+            .await
+            .unwrap_or(Verdict::Error);
             if verdict != Verdict::Defer {
                 return (verdict, credentials);
             }

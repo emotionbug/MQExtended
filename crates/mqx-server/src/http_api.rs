@@ -1,4 +1,13 @@
-use std::{convert::Infallible, fmt::Write as _, path::Path, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    fmt::Write as _,
+    io,
+    path::Path,
+    pin::{Pin, pin},
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -14,13 +23,27 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use mqx_broker::{Broker, MOSQUITTO_VERSION, SecurityHandle};
 use percent_encoding::percent_decode_str;
 use serde_json::json;
-use tokio::{fs::File, io::AsyncReadExt};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    time::{Instant, Sleep, timeout},
+};
 use tokio_util::io::ReaderStream;
 
 use crate::{Connection, ListenerProtocol, Server, ServerConfig};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, Error>;
+
+const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const SERVE_LOOP_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Keep liveness local so a surviving minority is not restarted for quorum loss.
+pub async fn broker_is_live(broker: &Broker) -> bool {
+    timeout(Duration::from_secs(1), broker.check_local_liveness())
+        .await
+        .unwrap_or(false)
+}
 
 /// The HTTP API shares the listener's reloadable security handle, but does not
 /// create MQTT sessions or increment counters when serving HTTP requests.
@@ -29,6 +52,7 @@ pub struct HttpApi {
     listeners: tokio::sync::watch::Sender<Bytes>,
     copies: Arc<[usize]>,
     anonymous: Arc<[bool]>,
+    serve_loop: tokio::sync::watch::Receiver<Instant>,
 }
 
 impl HttpApi {
@@ -56,6 +80,7 @@ impl HttpApi {
             listeners,
             anonymous,
             copies,
+            serve_loop: server.watch_serve_loop(),
         }
     }
 
@@ -114,16 +139,26 @@ impl HttpApi {
     ) -> Result<(), hyper::Error> {
         let root = connection.listener.http_dir.as_deref();
         let anonymous = self.anonymous[connection.listener_index];
+        let write_timer = pin!(tokio::time::sleep(Duration::ZERO));
         http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(20))
+            .header_read_timeout(HTTP_IDLE_TIMEOUT)
             .serve_connection(
-                TokioIo::new(connection.stream),
+                TokioIo::new(HttpIo {
+                    inner: connection.stream,
+                    write_timer,
+                    write_pending: false,
+                }),
                 service_fn(|request| async move {
-                    Ok::<_, Infallible>(
-                        self.request(request, broker, security, anonymous, root, ready)
-                            .await,
+                    let response = timeout(
+                        HTTP_IDLE_TIMEOUT,
+                        self.request(request, broker, security, anonymous, root, ready),
                     )
+                    .await
+                    .unwrap_or_else(|_| {
+                        respond(StatusCode::GATEWAY_TIMEOUT, "Request timed out\n")
+                    });
+                    Ok::<_, Infallible>(response)
                 }),
             )
             .await
@@ -183,17 +218,16 @@ impl HttpApi {
                 data.push_str("\n}");
                 api_response(data)
             }
-            "/api/v1/mqx/ready" => {
-                let mut response = if ready() {
-                    respond(StatusCode::OK, "ready\n")
-                } else {
-                    respond(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
-                };
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    header::HeaderValue::from_static("no-store"),
-                );
-                response
+            "/api/v1/mqx/ready" => health_response(ready(), "ready\n", "not ready\n"),
+            "/api/v1/mqx/live" => {
+                // The accept tasks could still reply while the signal/reload
+                // loop is wedged. Require progress on both paths.
+                let progressing = self.serve_loop.borrow().elapsed() < SERVE_LOOP_DEADLINE;
+                health_response(
+                    progressing && broker_is_live(broker).await,
+                    "live\n",
+                    "not live\n",
+                )
             }
             "/api/v1/mqx/cluster" => {
                 let data = cluster_status(broker);
@@ -220,6 +254,81 @@ impl HttpApi {
             }
             _ => static_file(root, &path).await,
         }
+    }
+}
+
+struct HttpIo<'a, T> {
+    inner: T,
+    write_timer: Pin<&'a mut Sleep>,
+    write_pending: bool,
+}
+
+impl<T> HttpIo<'_, T> {
+    fn write_deadline<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>> {
+        if result.is_ready() {
+            self.write_pending = false;
+            return result;
+        }
+        // A peer that stops reading can block a streaming static file forever
+        // without missing TCP keepalive probes. Bound idle writes, not file size.
+        if !std::mem::replace(&mut self.write_pending, true) {
+            self.write_timer
+                .as_mut()
+                .reset(Instant::now() + HTTP_IDLE_TIMEOUT);
+        }
+        if self.write_timer.as_mut().poll(cx).is_ready() {
+            Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for HttpIo<'_, T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for HttpIo<'_, T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.write_deadline(cx, result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.write_deadline(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        self.write_deadline(cx, result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.write_deadline(cx, result)
     }
 }
 
@@ -271,6 +380,10 @@ async fn prometheus(broker: &Broker) -> String {
         ("shared_subscriptions", "gauge", stats.shared_subscriptions),
     ] {
         writeln!(body, "# TYPE mqx_{metric} {kind}\nmqx_{metric} {value}").unwrap();
+    }
+    if let Some(offset) = broker.cluster_clock_offset_seconds() {
+        let name = "mqx_cluster_clock_offset_seconds";
+        writeln!(body, "# TYPE {name} gauge\n{name} {offset}").unwrap();
     }
     if let Some(metrics) = broker.raft_metrics() {
         for (name, value) in [
@@ -384,6 +497,19 @@ fn not_found() -> Response<Body> {
     respond(StatusCode::NOT_FOUND, "Not found.\n")
 }
 
+fn health_response(healthy: bool, success: &'static str, failure: &'static str) -> Response<Body> {
+    let mut response = if healthy {
+        respond(StatusCode::OK, success)
+    } else {
+        respond(StatusCode::SERVICE_UNAVAILABLE, failure)
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 fn respond(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
     let mut response = Response::new(
         Full::new(body.into())
@@ -455,6 +581,29 @@ async fn static_file(root: Option<&Path>, url: &str) -> Response<Body> {
 mod metrics_tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn idle_http_writer_closes_only_after_last_progress() {
+        use std::future::poll_fn;
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let (inner, mut client) = duplex(1);
+        let mut io = HttpIo {
+            inner,
+            write_timer: pin!(tokio::time::sleep(Duration::ZERO)),
+            write_pending: false,
+        };
+        let mut write = pin!(io.write_all(b"abc"));
+        assert!(poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+        tokio::time::advance(Duration::from_secs(19)).await;
+        assert_eq!(client.read_u8().await.unwrap(), b'a');
+        assert!(poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+        tokio::time::advance(Duration::from_secs(19)).await;
+        assert!(poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(write.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(client.read_u8().await.unwrap(), b'b');
+    }
+
     #[test]
     fn wal_metrics_uses_seconds_with_distinct_io_phases() {
         let mut body = String::new();
@@ -490,6 +639,7 @@ mod metrics_tests {
         assert!(!body.contains("mqx_raft_wal_"));
         assert!(!body.contains("mqx_raft_snapshot_size_bytes"));
         assert!(!body.contains("mqx_storage_"));
+        assert!(!body.contains("mqx_cluster_clock_offset_seconds"));
     }
 
     #[tokio::test]
@@ -506,10 +656,20 @@ mod metrics_tests {
         let broker = Broker::clustered(mqx_broker::BrokerConfig::default(), config)
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while broker.cluster_clock_offset_seconds().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("single voter applies its clock anchor");
         let body = prometheus(&broker).await;
         broker.shutdown_cluster().await.unwrap();
         assert!(body.contains(
             "# TYPE mqx_raft_snapshot_size_bytes gauge\nmqx_raft_snapshot_size_bytes 0\n"
+        ));
+        assert!(body.contains(
+            "# TYPE mqx_cluster_clock_offset_seconds gauge\nmqx_cluster_clock_offset_seconds "
         ));
         for metric in ["mqx_storage_available_bytes", "mqx_storage_reserve_bytes"] {
             assert!(body.contains(&format!("# TYPE {metric} gauge\n{metric} ")));

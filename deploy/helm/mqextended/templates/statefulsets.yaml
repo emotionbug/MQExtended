@@ -83,6 +83,20 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+          # A cold WAL replay must finish before liveness can restart the Pod.
+          # Neither probe depends on having a leader or serving lease.
+          startupProbe:
+            exec:
+              command: [curl, --noproxy, '*', --fail, --silent, --show-error, --max-time, '2', 'http://127.0.0.1:9883/api/v1/mqx/live']
+            timeoutSeconds: 3
+            periodSeconds: 10
+            failureThreshold: 180
+          livenessProbe:
+            exec:
+              command: [curl, --noproxy, '*', --fail, --silent, --show-error, --max-time, '2', 'http://127.0.0.1:9883/api/v1/mqx/live']
+            timeoutSeconds: 3
+            periodSeconds: 10
+            failureThreshold: 18
           readinessProbe:
             exec:
               command:

@@ -112,7 +112,7 @@ async fn external_pipelined_write_error_keeps_prior_acks_and_stops_later_publica
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_redrives_a_parked_read_after_the_session_owner_dies() {
-    let cluster = ClusterFixture::new(BrokerConfig::default()).await;
+    let cluster = ClusterFixture::with_fast_expiry(BrokerConfig::default()).await;
     let plugins = std::array::from_fn(|_| Scripted::new());
     let infos = register(&cluster, &plugins).await;
     let leader = timeout(WAIT, async {

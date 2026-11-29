@@ -22,7 +22,7 @@ use tokio::{
     time::{self, Instant},
 };
 
-use wire::Wire;
+use wire::{Control, Wire};
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -636,6 +636,32 @@ impl<'a> Peer<'a> {
                 }
                 continue;
             }
+            let now = Instant::now();
+            let next_ping = (!keepalive.is_zero())
+                .then(|| ping.unwrap_or_else(|| wire.last_read.min(wire.last_write)) + keepalive);
+            if next_ping.is_some_and(|at| at <= now) {
+                if ping.is_some() {
+                    return Err(Error::Keepalive);
+                }
+                tracing::debug!("Sending PINGREQ to {}", self.local_id);
+                wire.send(Packet::PingReq).await?;
+                let now = Instant::now();
+                ping = Some(now);
+                wire.last_read = now;
+                continue;
+            }
+            if probe.is_some_and(|at| at <= now) {
+                if time::timeout(Duration::from_secs(1), wire::tcp(config, 0))
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                {
+                    return Ok(End::Retry {
+                        graceful: true,
+                        use_primary: true,
+                    });
+                }
+                probe = Some(Instant::now() + Duration::from_secs(5));
+            }
             if let Some(packet) = session.next_outbound(self.protocol == Protocol::V5).await? {
                 self.outgoing(config, session, wire, packet).await?;
                 continue;
@@ -645,8 +671,6 @@ impl<'a> Peer<'a> {
             } else {
                 None
             };
-            let next_ping = (!keepalive.is_zero())
-                .then(|| ping.unwrap_or_else(|| wire.last_read.min(wire.last_write)) + keepalive);
             tokio::select! {
                 _ = session.ready() => {},
                 result = wire.read() => result?,
@@ -654,20 +678,8 @@ impl<'a> Peer<'a> {
                     tracing::info!(target: "mqx::notice", "Bridge connection {} has exceeded idle timeout, disconnecting.", self.local_id);
                     return Ok(End::Retry { graceful: true, use_primary: false });
                 }
-                _ = until(next_ping) => {
-                    if ping.is_some() { return Err(Error::Keepalive); }
-                    tracing::debug!("Sending PINGREQ to {}", self.local_id);
-                    wire.send(Packet::PingReq).await?;
-                    let now = Instant::now();
-                    ping = Some(now);
-                    wire.last_read = now;
-                }
-                _ = until(probe) => {
-                    if time::timeout(Duration::from_secs(1), wire::tcp(config, 0)).await.is_ok_and(|result| result.is_ok()) {
-                        return Ok(End::Retry { graceful: true, use_primary: true });
-                    }
-                    probe = Some(Instant::now() + Duration::from_secs(5));
-                }
+                _ = until(next_ping) => {}
+                _ = until(probe) => {}
             }
         }
     }
@@ -683,14 +695,20 @@ impl<'a> Peer<'a> {
         if let Some(topic) = &self.notification {
             let qos = self.notification_qos();
             if !config.notifications_local_only {
-                let mid = session.packet_id().await?;
+                let mid = if qos == QoS::AtMostOnce {
+                    None
+                } else {
+                    let mid = session.packet_id().await?;
+                    wire.control_ids.insert(mid, Control::Notification);
+                    Some(mid)
+                };
                 if !wire
                     .send(Packet::Publish(Publish {
                         dup: false,
                         qos,
                         retain: self.retain,
                         topic: topic.clone(),
-                        packet_id: (qos != QoS::AtMostOnce).then_some(mid),
+                        packet_id: mid,
                         properties: Vec::new(),
                         payload: Bytes::from_static(b"1"),
                     }))
@@ -706,6 +724,7 @@ impl<'a> Peer<'a> {
             let filter = &topic.remote_filter;
             if topic.incoming() {
                 let mid = session.packet_id().await?;
+                wire.control_ids.insert(mid, Control::Subscribe);
                 let qos = cap_qos(topic.qos, self.max_qos);
                 let mqtt5 = self.protocol == Protocol::V5;
                 let options = if mqtt5 { 0x0c } else { 0 };
@@ -727,6 +746,7 @@ impl<'a> Peer<'a> {
                 .await?;
             } else if config.attempt_unsubscribe {
                 let mid = session.packet_id().await?;
+                wire.control_ids.insert(mid, Control::Unsubscribe);
                 tracing::debug!("Bridge {id} sending UNSUBSCRIBE (Mid: {mid}, Topic: {filter})");
                 wire.send(Packet::Unsubscribe(v5::Unsubscribe {
                     packet_id: mid,
@@ -805,9 +825,13 @@ impl<'a> Peer<'a> {
                     ack.packet_id,
                     ack.reason.0
                 );
-                session
-                    .acknowledge(ack.packet_id, BridgeAck::PubAck)
-                    .await?;
+                if wire.acknowledge_control(ack.packet_id, Control::Notification) {
+                    session.release_packet_id(ack.packet_id).await?;
+                } else {
+                    session
+                        .acknowledge(ack.packet_id, BridgeAck::PubAck)
+                        .await?;
+                }
             }
             Packet::PubRec(p) => {
                 let mid = p.packet_id;
@@ -837,8 +861,18 @@ impl<'a> Peer<'a> {
                     .acknowledge(ack.packet_id, BridgeAck::PubComp)
                     .await?;
             }
-            Packet::SubAck(_) => tracing::debug!("Received SUBACK from {id}"),
-            Packet::UnsubAck(_) => tracing::debug!("Received UNSUBACK from {id}"),
+            Packet::SubAck(ack) => {
+                tracing::debug!("Received SUBACK from {id}");
+                if wire.acknowledge_control(ack.packet_id, Control::Subscribe) {
+                    session.release_packet_id(ack.packet_id).await?;
+                }
+            }
+            Packet::UnsubAck(ack) => {
+                tracing::debug!("Received UNSUBACK from {id}");
+                if wire.acknowledge_control(ack.packet_id, Control::Unsubscribe) {
+                    session.release_packet_id(ack.packet_id).await?;
+                }
+            }
             Packet::PingResp => {
                 tracing::debug!("Received PINGRESP from {id}");
                 *ping = None;

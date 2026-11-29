@@ -8,9 +8,11 @@ MQExtended provides Mosquitto's `$SYS` topics, MQTT broker control API and HTTP 
 
 - `sys_interval <seconds>` sets the period (default 10). `0` turns `$SYS` off entirely, including the version and other startup topics. SIGHUP applies a new value.
 - `$SYS/broker/version` reports `mosquitto version 2.1.4`, the behaviour MQExtended reproduces. The MQExtended release is in the [cluster endpoint](#cluster-status).
-- `$SYS/broker/heap/*` is not published. Mosquitto only has it in builds with memory tracking; MQExtended has no equivalent allocator counter.
+- `$SYS/broker/heap/*` is not published. Mosquitto only publishes it in builds with memory tracking.
 
 In a cluster the tree describes the whole cluster, not the node a subscriber happens to be connected to. The Raft leader publishes each sample through the log: client, subscription and retained counts come from replicated state, message and byte counters are the sum of every node's counters collected over the mesh. A node that dies keeps its last reported totals, so counters never step backwards; current socket counts include only nodes that answered. The latest tree is part of the replicated state, so retained `$SYS` values survive a leader change instead of flapping between nodes.
+
+A backward wall-clock step does not suspend cluster `$SYS` publishing or reduce the uptime in its published samples. The HTTP `/api/v1/systree` endpoint calculates uptime between samples from the local wall clock, so that reading can drop to the last committed sample's value.
 
 ## MQTT broker control API
 
@@ -37,10 +39,13 @@ A `listener <port>` with `protocol http_api` serves Mosquitto's HTTP API (`src/h
 | `/api/v1/systree` | The current `$SYS` tree as one JSON object |
 | `/api/v1/mqx/cluster` | MQExtended: cluster status, below |
 | `/api/v1/mqx/ready` | MQExtended: `200` if the node is admitting MQTT clients, otherwise `503` |
+| `/api/v1/mqx/live` | MQExtended: `200` if the local control loop has run in the last two minutes and the local broker responds to a one-second runtime and Raft check; otherwise `503`. No quorum, leader or serving lease is required. A retired node that still serves the API does not need a running Raft core. |
 | `/metrics` | MQExtended: Prometheus text format, below |
 | anything else | A file from the listener's `http_dir`, if set |
 
 Access works as in Mosquitto: only `GET`; HTTP Basic credentials are checked against the listener's `password_file` (or `allow_anonymous` without credentials), and the `acl_file`, if any, must grant `read` on the request path for that user. `certfile` and `keyfile` turn on HTTPS. With no config file at all, Mosquitto's local-only mode also opens the API on `127.0.0.1:9883`, and so does MQExtended.
+
+The API allows 20 seconds to read request headers and 20 seconds to handle a request. A stalled response write times out after 20 seconds without progress; a download that keeps progressing has no total deadline. For probe settings, see [Kubernetes](cluster.md#restart-and-upgrade) and [systemd](migration.md#4-run-mqextended-in-place-of-mosquitto).
 
 ## Cluster status
 
@@ -49,6 +54,8 @@ Access works as in Mosquitto: only `GET`; HTTP Basic credentials are checked aga
 ## Prometheus metrics
 
 `/metrics` needs the same credentials as the rest of the API. It reports this process's connections, packets, bytes and proposal latency, and gauges of the replicated state (sessions, subscriptions, retained messages, Raft indexes). Scrape every node and aggregate in Prometheus; unlike `$SYS`, these are per-node values.
+
+`mqx_cluster_clock_offset_seconds` is this node's wall clock minus its estimate of [cluster MQTT time](cluster.md#mqtt-expiry-clock). A positive value means the wall clock is ahead. Compare nodes: one large offset points to a different local clock; similar positive offsets can occur after a full-cluster restart. The gauge is absent on standalone brokers and before the first cluster clock is applied.
 
 On cluster nodes, `mqx_raft_wal_appended_entries_total` and `mqx_raft_wal_sync_batches_total` show how many entries share a WAL sync batch. `mqx_raft_wal_sync_seconds_total` records time spent syncing WAL files. Compare `mqx_raft_wal_sync_max_seconds`, `mqx_raft_wal_write_max_seconds` and `mqx_raft_wal_queue_wait_max_seconds` with proposal latency to separate long filesystem syncs from writes or time spent waiting for the WAL worker. The maxima are for completed work since node startup, not a scrape interval.
 

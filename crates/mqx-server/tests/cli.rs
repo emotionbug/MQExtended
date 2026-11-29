@@ -734,6 +734,10 @@ async fn two_voters_lose_quorum_and_recover_retained_state_after_restart() {
     brokers[lost].kill().await.unwrap();
     let survivor_http = http_addr[survivor];
     wait_for_readiness(survivor_http, 503).await;
+    assert_eq!(
+        http(survivor_http, "/api/v1/mqx/live").await,
+        (200, "live\n".into())
+    );
 
     let committed = raft_status(survivor_http).await["committed_index"]
         .as_u64()

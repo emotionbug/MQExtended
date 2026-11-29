@@ -5,7 +5,8 @@ pub use bridge::connect_bridge_tls;
 use std::{
     borrow::Cow,
     fmt::{Display, Write as _},
-    fs,
+    fs::{self, File, OpenOptions},
+    io,
     path::Path,
     sync::Arc,
 };
@@ -45,29 +46,34 @@ pub(crate) enum ListenerAcceptor {
 }
 
 pub(crate) fn acceptor(listener: &ListenerConfig) -> Result<Option<ListenerAcceptor>, ServerError> {
+    acceptor_for(listener.port, listener.protocol, &listener.tls)
+}
+
+pub(crate) fn acceptor_for(
+    port: u16,
+    protocol: ListenerProtocol,
+    tls: &TlsConfig,
+) -> Result<Option<ListenerAcceptor>, ServerError> {
     let http_tls;
-    let tls = if listener.protocol == ListenerProtocol::HttpApi {
+    let tls = if protocol == ListenerProtocol::HttpApi {
         // http_api.c: http_api__start passes only cert/key into libmicrohttpd.
         // require_certificate still appears in the listener inventory.
-        if listener.tls.certfile.is_none() || listener.tls.keyfile.is_none() {
+        if tls.certfile.is_none() || tls.keyfile.is_none() {
             return Ok(None);
         }
         http_tls = TlsConfig {
-            certfile: listener.tls.certfile.clone(),
-            keyfile: listener.tls.keyfile.clone(),
+            certfile: tls.certfile.clone(),
+            keyfile: tls.keyfile.clone(),
             ..TlsConfig::default()
         };
         &http_tls
     } else {
-        &listener.tls
+        tls
     };
-    mqtt_acceptor(listener.port, tls)
+    mqtt_acceptor(port, tls)
 }
 
-pub(crate) fn mqtt_acceptor(
-    port: u16,
-    tls: &TlsConfig,
-) -> Result<Option<ListenerAcceptor>, ServerError> {
+fn mqtt_acceptor(port: u16, tls: &TlsConfig) -> Result<Option<ListenerAcceptor>, ServerError> {
     let error = |message| ServerError::Tls { port, message };
     let (certfile, keyfile) = match (&tls.certfile, &tls.keyfile) {
         (Some(certfile), Some(keyfile)) => (certfile, keyfile),
@@ -81,8 +87,7 @@ pub(crate) fn mqtt_acceptor(
     }
 
     let chain = pem_contents::<CertificateDer<'static>>(certfile, "certfile").map_err(error)?;
-    let key = PrivateKeyDer::from_pem_file(keyfile)
-        .map_err(|e| error(format!("keyfile '{}': {e}", keyfile.display())))?;
+    let key = private_key(keyfile).map_err(error)?;
     let mut roots = RootCertStore::empty();
     client_roots(tls, |cert| roots.add(cert)).map_err(error)?;
     let crls = if let Some(path) = &tls.crlfile {
@@ -196,6 +201,12 @@ fn openssl_acceptor(
         if path.to_str().is_none_or(|path| path.contains('\0')) {
             return Err("crlfile: expected a UTF-8 path without NUL".into());
         }
+        if !fs::metadata(path)
+            .map_err(|error| format!("crlfile '{}': {error}", path.display()))?
+            .is_file()
+        {
+            return Err(format!("crlfile '{}': not a regular file", path.display()));
+        }
         let crl_error = |e| format!("crlfile '{}': {e}", path.display());
         let store = context.cert_store_mut();
         store
@@ -236,8 +247,7 @@ fn openssl_acceptor(
         }
     }
     // Parse the same key forms as rustls without OpenSSL's password prompt.
-    let key = PrivateKeyDer::from_pem_file(keyfile)
-        .map_err(|e| format!("keyfile '{}': {e}", keyfile.display()))?;
+    let key = private_key(keyfile)?;
     let key = PKey::private_key_from_der(key.secret_der())
         .map_err(|e| format!("keyfile '{}': {e}", keyfile.display()))?;
     context
@@ -272,10 +282,38 @@ fn cipher_provider(
     Ok(provider)
 }
 
+fn open_pem(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // Keep Kubernetes projected symlinks usable, but never wait for a
+        // writer if a rotation temporarily leaves a named pipe in their place.
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    let file = open_pem(path).map_err(|error| format!("keyfile '{}': {error}", path.display()))?;
+    PrivateKeyDer::from_pem_reader(file)
+        .map_err(|error| format!("keyfile '{}': {error}", path.display()))
+}
+
 fn pem_contents<T: PemObject>(path: &Path, directive: &str) -> Result<Vec<T>, String> {
     let error = |message| format!("{directive} '{}': {message}", path.display());
-    let entries = T::pem_file_iter(path)
-        .and_then(|items| items.collect::<Result<Vec<_>, _>>())
+    let file = open_pem(path).map_err(|e| error(e.to_string()))?;
+    let entries = T::pem_reader_iter(file)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| error(e.to_string()))?;
     if entries.is_empty() {
         return Err(error("no matching PEM entries".into()));
@@ -307,10 +345,9 @@ fn add_ca_file<E: Display>(
     Ok(())
 }
 
-fn add_capath<E: Display>(
+pub(crate) fn capath_entries(
     directory: &Path,
-    mut add: impl FnMut(CertificateDer<'static>) -> Result<(), E>,
-) -> Result<(), String> {
+) -> Result<Vec<(u32, u32, std::path::PathBuf)>, String> {
     // Mosquitto src/net.c: net__tls_load_verify delegates to OpenSSL's hashed
     // CA directory lookup. Don't trust unindexed or mismatched PEMs there.
     let err = |error: std::io::Error| format!("capath '{}': {error}", directory.display());
@@ -336,8 +373,15 @@ fn add_capath<E: Display>(
         }
     }
     files.sort_unstable();
+    Ok(files)
+}
+
+fn add_capath<E: Display>(
+    directory: &Path,
+    mut add: impl FnMut(CertificateDer<'static>) -> Result<(), E>,
+) -> Result<(), String> {
     let mut previous = None;
-    for (hash, index, file) in files {
+    for (hash, index, file) in capath_entries(directory)? {
         if index > 0 && previous != Some((hash, index - 1)) {
             continue;
         }

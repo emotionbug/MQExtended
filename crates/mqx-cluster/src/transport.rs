@@ -58,6 +58,25 @@ const BODY_CAPACITY: usize = if MAX_BODY_CAPACITY < Semaphore::MAX_PERMITS {
 static BODY_BUDGET: Semaphore = Semaphore::const_new(BODY_CAPACITY);
 static CONTROL_RESERVE: Semaphore = Semaphore::const_new(1024 * 1024);
 
+fn configure_socket(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    // An idle inbound session may never read another frame from a peer
+    // that vanished without sending FIN, but still holds an RPC slot.
+    #[cfg(unix)]
+    {
+        use nix::sys::socket::{setsockopt, sockopt};
+
+        setsockopt(stream, sockopt::KeepAlive, &true)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            setsockopt(stream, sockopt::TcpKeepIdle, &60)?;
+            setsockopt(stream, sockopt::TcpKeepInterval, &10)?;
+            setsockopt(stream, sockopt::TcpKeepCount, &3)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
@@ -149,6 +168,19 @@ struct PeerSlot {
     incoming: Mutex<watch::Sender<()>>,
 }
 
+impl PeerSlot {
+    fn idle(&self) -> bool {
+        self.incoming
+            .try_lock()
+            .is_ok_and(|sender| sender.receiver_count() == 0)
+            && self.outgoing.try_lock().is_ok_and(|client| {
+                client
+                    .as_ref()
+                    .is_none_or(|client| Arc::strong_count(client) == 1)
+            })
+    }
+}
+
 pub(crate) struct Endpoint {
     pub(crate) node_id: u64,
     pub(crate) seeds: BTreeMap<u64, SocketAddr>,
@@ -224,16 +256,27 @@ impl Endpoint {
 
     fn known_probe_peer(&self, id: u64) -> bool {
         let status = self.status.borrow();
-        self.seeds.contains_key(&id)
-            || status.members.contains_key(&id)
-            || status.desired.contains_key(&id)
+        self.knows_peer(&status, id)
+    }
+
+    fn knows_peer(&self, status: &MembershipStatus, id: u64) -> bool {
+        id != self.node_id
+            && (self.seeds.contains_key(&id)
+                || status.members.contains_key(&id)
+                || status.desired.contains_key(&id))
+    }
+
+    fn is_session_peer(&self, status: &MembershipStatus, id: u64) -> bool {
+        !status.retired.contains(&id) && self.knows_peer(status, id)
     }
 
     pub(crate) fn observe_recovery_timeout(&self, from: u64, timeout: Option<Duration>) {
-        if !self.known_probe_peer(from) {
+        // Check membership under the cache lock so a stale probe cannot
+        // put a retired peer back after pruning.
+        let mut warned = self.mismatch_warned.lock().unwrap();
+        if !self.is_session_peer(&self.status.borrow(), from) {
             return;
         }
-        let mut warned = self.mismatch_warned.lock().unwrap();
         if self.recovery_timeout == timeout {
             warned.remove(&from);
         } else if warned.insert(from) {
@@ -272,8 +315,35 @@ impl Endpoint {
         .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
-    fn slot(&self, id: u64) -> Arc<PeerSlot> {
-        self.slots.lock().unwrap().entry(id).or_default().clone()
+    fn slot(&self, id: u64) -> io::Result<Arc<PeerSlot>> {
+        let mut slots = self.slots.lock().unwrap();
+        let status = self.status.borrow();
+        if status.retired.contains(&id) {
+            return Err(invalid_data("retired node cannot open a cluster session"));
+        }
+        // A lagging replica might not know its new leader until after an
+        // AppendEntries. Allow the exact same RPCs but give such peers no
+        // persistent cache entry once their session is idle.
+        if !self.knows_peer(&status, id) && !slots.contains_key(&id) {
+            self.prune_slots(&status, &mut slots);
+        }
+        Ok(slots.entry(id).or_default().clone())
+    }
+
+    fn prune_slots(&self, status: &MembershipStatus, slots: &mut BTreeMap<u64, Arc<PeerSlot>>) {
+        slots.retain(|&id, slot| {
+            !status.retired.contains(&id)
+                && (self.knows_peer(status, id) || Arc::strong_count(slot) > 1 || !slot.idle())
+        });
+    }
+
+    pub(crate) fn prune_peers(&self) {
+        let mut slots = self.slots.lock().unwrap();
+        let mut warned = self.mismatch_warned.lock().unwrap();
+        let status = self.status.borrow();
+        // Dropping a retired peer's cached sender closes its incoming runner.
+        self.prune_slots(&status, &mut slots);
+        warned.retain(|&id| self.is_session_peer(&status, id));
     }
 
     pub(crate) fn address(&self, id: u64) -> Option<SocketAddr> {
@@ -291,7 +361,7 @@ impl Endpoint {
         address: SocketAddr,
         deadline: Instant,
     ) -> io::Result<Arc<Client>> {
-        let slot = self.slot(node_id);
+        let slot = self.slot(node_id)?;
         timeout_at(deadline, async {
             let mut session = slot.outgoing.lock().await;
             if let Some(live) = session.as_ref().filter(|client| !client.is_closed()) {
@@ -352,17 +422,20 @@ impl Endpoint {
         from: u64,
         deadline: Instant,
     ) -> io::Result<watch::Receiver<()>> {
-        let slot = self.slot(from);
+        let slot = self.slot(from)?;
         timeout_at(deadline, async {
             let incoming = slot.incoming.lock().await;
             // A dead TCP connection need not report EOF. Retire its runner
             // before admitting any requests from the successor.
             let _ = incoming.send(());
             incoming.closed().await;
-            incoming.subscribe()
+            if self.status.borrow().retired.contains(&from) {
+                return Err(invalid_data("retired node cannot open a cluster session"));
+            }
+            Ok(incoming.subscribe())
         })
         .await
-        .map_err(|_| io::ErrorKind::TimedOut.into())
+        .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     pub(crate) async fn close(&self) {
@@ -404,7 +477,7 @@ impl Endpoint {
     ) -> io::Result<Connection> {
         timeout_at(deadline, async {
             let stream = TcpStream::connect(address).await?;
-            stream.set_nodelay(true)?;
+            configure_socket(&stream)?;
             Ok(match &self.tls {
                 Some(tls) => Connection::Tls(
                     tls.client()
@@ -421,7 +494,7 @@ impl Endpoint {
     }
 
     pub(crate) async fn accept(&self, stream: TcpStream) -> io::Result<(Connection, u64, Op)> {
-        stream.set_nodelay(true)?;
+        configure_socket(&stream)?;
         let (mut stream, authenticated) = if let Some(tls) = &self.tls {
             let stream = tls.server().await.accept(stream).await?;
             let node_id = stream
@@ -773,19 +846,6 @@ impl Deref for Frame {
     fn deref(&self) -> &[u8] {
         &self.bytes
     }
-}
-
-pub(crate) async fn read_length(
-    stream: &mut (impl AsyncRead + Unpin),
-    max: u64,
-) -> io::Result<u32> {
-    let len = stream.read_u32().await?;
-    if u64::from(len) > max {
-        return Err(invalid_data(format!(
-            "cluster frame of {len} bytes exceeds the size limit of {max} bytes"
-        )));
-    }
-    Ok(len)
 }
 
 impl Limits {
@@ -1207,6 +1267,99 @@ impl Mesh {
 mod tests {
     use super::*;
     use crate::node::{Leadership, LogId};
+
+    #[tokio::test]
+    async fn retired_peer_loses_its_idle_session_and_cannot_reopen_it() {
+        let address = "127.0.0.1:1234".parse().unwrap();
+        let (membership, status) = watch::channel(MembershipStatus::default());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let endpoint = Endpoint::new(
+            1,
+            BTreeMap::from([(2, address)]),
+            (PathBuf::new(), Some([42; 32])),
+            status,
+            None,
+            1,
+            (
+                Limits {
+                    command: 1024,
+                    append: 1024,
+                    mesh: 1024,
+                },
+                Duration::from_secs(2),
+            ),
+        );
+        let mut active = endpoint.accept_session(2, deadline).await.unwrap();
+        let mut unknown = endpoint.accept_session(3, deadline).await.unwrap();
+        for caller in 4..100 {
+            drop(endpoint.accept_session(caller, deadline).await.unwrap());
+        }
+        assert_eq!(endpoint.slots.lock().unwrap().len(), 3);
+        endpoint.observe_recovery_timeout(2, Some(Duration::from_secs(10)));
+        membership.send_modify(|status| {
+            status.retired.insert(2);
+        });
+        endpoint.prune_peers();
+        assert!(active.changed().await.is_err());
+        assert!(
+            !unknown.has_changed().unwrap(),
+            "a still-live session survives pruning"
+        );
+        let mut replacement = std::pin::pin!(endpoint.accept_session(3, deadline));
+        assert!(futures_util::poll!(&mut replacement).is_pending());
+        unknown.changed().await.unwrap();
+        drop(unknown);
+        replacement.await.unwrap();
+        assert!(endpoint.accept_session(2, deadline).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_peer_sockets_send_kernel_keepalives() {
+        use nix::sys::socket::{getsockopt, sockopt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = |id| {
+            Endpoint::new(
+                id,
+                BTreeMap::new(),
+                (PathBuf::new(), Some([42; 32])),
+                watch::channel(MembershipStatus::default()).1,
+                None,
+                1,
+                (
+                    Limits {
+                        command: 1024,
+                        append: 1024,
+                        mesh: 1024,
+                    },
+                    Duration::from_secs(2),
+                ),
+            )
+        };
+        let (dialer, acceptor) = (endpoint(1), endpoint(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let connected = async {
+            let mut stream = dialer.connect(2, address, deadline).await.unwrap();
+            dialer.header(&mut stream, 2, Op::Session).await.unwrap();
+            stream
+        };
+        let accepted = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await.unwrap().0
+        };
+        let (client, server) = tokio::join!(connected, accepted);
+        for socket in [client.tcp(), server.tcp()] {
+            assert!(getsockopt(socket, sockopt::KeepAlive).unwrap());
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                assert_eq!(getsockopt(socket, sockopt::TcpKeepIdle).unwrap(), 60);
+                assert_eq!(getsockopt(socket, sockopt::TcpKeepInterval).unwrap(), 10);
+                assert_eq!(getsockopt(socket, sockopt::TcpKeepCount).unwrap(), 3);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn mesh_requests_pipeline_legacy_frames_and_wait_for_the_last_reply() {

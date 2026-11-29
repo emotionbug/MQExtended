@@ -38,9 +38,10 @@ use crate::{
     inbox::{
         Ack, Delivery, Inbox, Message, Offer, OfflineQueue, Outbound, OutboundPrefix,
         PublishProperty, Publisher, Receive, expire_queued_message, schedule_queue_expiry,
+        trim_queue,
     },
     persistence::PendingImport,
-    retained::Retained,
+    retained::{Retained, RetainedVisit},
     sys::{Metric, Sampler, Tick, Values},
 };
 
@@ -98,6 +99,8 @@ pub(crate) enum Command {
         offset: usize,
         bytes: Bytes,
         finish: Option<Duration>,
+        #[serde(default)]
+        now: Duration,
     },
     InitDynamicSecurity(Arc<DynamicSecurity>),
     DynamicSecurityControl(DynamicControl),
@@ -112,6 +115,12 @@ pub(crate) enum Command {
     StoragePressure {
         node: u64,
         active: bool,
+    },
+    // An explicit predecessor makes retries and ticks proposed from a stale
+    // anchor inert, without reinterpreting the legacy Expire entries.
+    AdvanceClock {
+        previous: Option<Duration>,
+        now: Duration,
     },
 }
 
@@ -316,6 +325,7 @@ pub(crate) enum Operation {
     // Not readable by older binaries. Never reinterpret old single
     // reservations, including those in EagerBatch.
     ReserveOutboundPrefix(OutboundPrefix),
+    BridgeReleaseMid(PacketId),
 }
 
 impl Operation {
@@ -467,8 +477,8 @@ pub(crate) struct State {
     expirations: BTreeMap<(Duration, Epoch), Arc<str>>,
     #[serde(default)]
     wills: BTreeMap<(Duration, Epoch), Arc<str>>,
-    #[serde(default)]
-    dollar_roots: BTreeSet<Arc<str>>,
+    #[serde(default, with = "persistence::dollar_roots")]
+    dollar_roots: BTreeMap<Arc<str>, usize>,
     #[serde(default)]
     retain_sweep: Option<Duration>,
     #[serde(default)]
@@ -499,6 +509,11 @@ pub(crate) struct State {
     pub(crate) storage_pressure: BTreeSet<u64>,
     #[serde(default)]
     queue_expiry: QueueExpiry,
+    // Append to the positional MessagePack snapshot; legacy snapshots end at queue_expiry.
+    #[serde(default)]
+    pub(crate) clock: Option<Duration>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    clock_pending_losses: BTreeSet<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -562,6 +577,8 @@ struct Session {
     clean_start: bool,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pending: VecDeque<PendingDelivery>,
+    #[serde(skip)]
+    pending_bytes: usize,
 }
 
 impl Session {
@@ -742,8 +759,12 @@ impl State {
 
     pub(crate) fn remove_retired_storage_pressure(&mut self, retired: &BTreeSet<u64>) -> bool {
         let previous = self.storage_pressure.len();
+        let nodes = self.nodes.len();
+        self.nodes.retain(|id, _| !retired.contains(id));
+        let samples_changed = self.sys.retire_nodes(retired);
+        let changed = self.nodes.len() != nodes || samples_changed;
         if previous == 0 {
-            return false;
+            return changed;
         }
         if self
             .storage_pressure
@@ -755,7 +776,7 @@ impl State {
         } else {
             self.storage_pressure.retain(|node| !retired.contains(node));
         }
-        self.storage_pressure.len() != previous
+        changed || self.storage_pressure.len() != previous
     }
 
     fn set_limits(&mut self, limits: ReloadableLimits) {
@@ -785,9 +806,6 @@ impl State {
                 }
             }
         }
-        for root in &self.dollar_roots {
-            normal.branch(root, u64::MAX);
-        }
         let mut shared = DiagnosticBranch::new(0);
         let root = shared.branch("", 0);
         for (key, group) in &self.groups {
@@ -807,10 +825,17 @@ impl State {
             self.queue_expiry.at,
             self.pending_will_expiry,
             self.verdicts.next_expiry(),
+            self.pending_import.as_ref().map(PendingImport::deadline),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    pub(crate) fn expiry_due(&self, now: Duration) -> bool {
+        self.next_expiry().is_some_and(|at| at <= now)
+            || self.retain_sweep_stalled(now)
+            || self.pending_import.as_ref().is_some_and(|p| p.expired(now))
     }
 
     pub(crate) fn next_session_expiry(&self) -> Option<Duration> {
@@ -1045,6 +1070,13 @@ impl State {
             .filter(|s| s.owner.is_some() && s.epoch == lease.epoch)
     }
 
+    pub(crate) fn owned_leases(&self, owner: Owner) -> impl Iterator<Item = (&Arc<str>, Epoch)> {
+        self.sessions
+            .iter()
+            .filter(move |(_, session)| session.owner == Some(owner))
+            .map(|(id, session)| (id, session.epoch))
+    }
+
     pub(crate) fn offline_lazy_pending(&self, lease: &Lease) -> Option<usize> {
         self.sessions
             .get(&lease.id)
@@ -1075,6 +1107,9 @@ impl State {
             mqx_cluster::ClusterError::Restore(error.to_string())
         }
         let mut restored = crate::snapshot::decode(bytes)?;
+        if restored.clock < self.clock {
+            return Err(invalid("broker snapshot rewinds the cluster clock"));
+        }
         restored.startup_config = self.startup_config.clone();
         restored.external_plugins = self.external_plugins.clone();
         restored.verdicts.rebuild_deadlines();
@@ -1083,8 +1118,16 @@ impl State {
             .iter()
             .map(PendingWill::deadline)
             .min();
-        for (id, session) in &restored.sessions {
+        for (id, session) in &mut restored.sessions {
+            if let Some(inbox) = &mut session.inbox {
+                inbox.restore_mids();
+            }
             if !session.pending.is_empty() {
+                session.pending_bytes = session
+                    .pending
+                    .iter()
+                    .map(|pending| pending.packet.message.payload.len())
+                    .sum();
                 restored.pending_sessions.invalidate(id);
             }
         }
@@ -1098,6 +1141,8 @@ impl State {
         if undated_retained || restored.retain_sweep.is_none() && restored.retained.has_messages() {
             // Use the first committed expiry/visit time for undated legacy values.
             restored.retain_sweep = Some(Duration::ZERO);
+        } else if !restored.retained.has_messages() {
+            restored.retain_sweep = None;
         }
         for (&id, text) in &restored.acl_text {
             if let Some(text) = text {
@@ -1124,6 +1169,7 @@ impl State {
                 .normal
                 .insert(path, id.clone(), sub)
                 .map_err(invalid)?;
+            track_dollar_root(&mut restored.dollar_roots, path);
         }
         let mut groups: Vec<_> = restored.groups.iter().collect();
         groups.sort_unstable_by_key(|(_, group)| group.order);
@@ -1208,7 +1254,8 @@ impl State {
                 offset,
                 bytes,
                 finish,
-            } => self.apply_import_part(offset, bytes, finish),
+                now,
+            } => self.apply_import_part(offset, bytes, finish, now),
             Command::Sys(tick) => {
                 self.sample_sys(tick, effects, |_| {});
                 Reply::NoChange
@@ -1228,7 +1275,21 @@ impl State {
                 Reply::NoChange
             }
             Command::Expire(now) => {
-                self.expire(now, effects);
+                // Only standalone and the pre-clock portion of a Raft log
+                // can expire without a clock predecessor.
+                if self.clock.is_none() {
+                    self.expire(now, effects);
+                }
+                Reply::NoChange
+            }
+            Command::AdvanceClock { previous, now } => {
+                if self.clock == previous && previous.is_none_or(|clock| now > clock) {
+                    self.clock = Some(now);
+                    for node in std::mem::take(&mut self.clock_pending_losses) {
+                        self.lose_node(node, now, effects);
+                    }
+                    self.expire(now, effects);
+                }
                 Reply::NoChange
             }
             Command::ResolveVerdicts {
@@ -1326,13 +1387,26 @@ impl State {
         }
     }
 
-    pub(crate) fn node_event(&mut self, event: mqx_cluster::NodeEvent) -> Vec<Effect> {
+    pub(crate) fn node_event(
+        &mut self,
+        event: mqx_cluster::NodeEvent,
+        app_time: Option<Duration>,
+    ) -> Vec<Effect> {
         let mut effects = Vec::new();
         self.applied = event.index;
-        let node = self.nodes.entry(event.node_id).or_default();
-        node.down = event.status == mqx_cluster::NodeStatus::Down;
-        if node.down {
-            self.lose_node(event.node_id, event.occurred_at, &mut effects);
+        let down = event.status == mqx_cluster::NodeStatus::Down;
+        if let Some(node) = self.nodes.get_mut(&event.node_id) {
+            node.down = down;
+        }
+        if down {
+            if let Some(now) = app_time.max(self.clock) {
+                self.lose_node(event.node_id, now, &mut effects);
+            } else {
+                // Raft fenced the node; defer the MQTT deadlines and wills
+                // to the first committed clock. Keep this loss even if the
+                // node renews its lease or is removed before activation.
+                self.clock_pending_losses.insert(event.node_id);
+            }
         }
         effects
     }
@@ -1355,6 +1429,7 @@ impl State {
     }
 
     fn expire(&mut self, now: Duration, effects: &mut Vec<Effect>) {
+        self.expire_import(now);
         self.verdicts.expire(now);
         if self.queue_expiry.at.is_some_and(|at| at <= now) {
             self.expire_queues(now, effects);
@@ -1391,8 +1466,12 @@ impl State {
                 now,
                 self.config.retain_max_age,
                 &mut self.persistence_changes,
+                |source| self.sessions.contains_key(source),
             );
             self.retain_sweep = pending.then(|| now.saturating_add(self.retained_sweep_interval()));
+        } else if self.retain_sweep_stalled(now) {
+            // Rebase only the periodic sweep, not the absolute message deadlines.
+            self.retain_sweep = Some(now.saturating_add(self.retained_sweep_interval()));
         }
     }
 
@@ -1468,9 +1547,12 @@ impl State {
                 }
                 if !expired {
                     schedule_queue_expiry(&mut queue_expiry.at, &pending.packet.message);
+                } else {
+                    session.pending_bytes -= pending.packet.message.payload.len();
                 }
                 !expired
             });
+            trim_queue(&mut session.pending);
             // A newly exposed front may already be allowed or need another
             // verdict. The resolver advances the queue even with no keys.
             if first_expired && let Some(pending) = session.pending.front() {
@@ -1507,16 +1589,31 @@ impl State {
             .unwrap_or(Duration::from_secs(3600))
     }
 
+    fn retain_sweep_stalled(&self, now: Duration) -> bool {
+        self.retain_sweep
+            .is_some_and(|at| at > now.saturating_add(self.retained_sweep_interval()))
+    }
+
+    fn expire_import(&mut self, now: Duration) {
+        if self.pending_import.as_ref().is_some_and(|p| p.expired(now)) {
+            self.pending_import = None;
+        }
+    }
+
     fn store_retained(
         &mut self,
         message: &Arc<Message>,
         now: Duration,
         stored_at: Option<Duration>,
     ) {
-        if self.retain_sweep.is_none() && !message.payload.is_empty() {
-            self.retain_sweep = Some(now.saturating_add(self.retained_sweep_interval()));
-        }
         self.retained.store(message, Some(stored_at.unwrap_or(now)));
+        if self.retained.has_messages() {
+            if self.retain_sweep.is_none() {
+                self.retain_sweep = Some(now.saturating_add(self.retained_sweep_interval()));
+            }
+        } else {
+            self.retain_sweep = None;
+        }
     }
 
     fn take_will(&mut self, id: &Arc<str>) -> Option<PendingWill> {
@@ -1564,6 +1661,7 @@ impl State {
         }
         session.inbox.as_mut().unwrap().reset_outbound();
         if let Some(bridge) = &mut session.internal_bridge {
+            session.inbox.as_mut().unwrap().reset_bridge_mids();
             bridge.online = false;
             return;
         }
@@ -1595,6 +1693,7 @@ impl State {
         }) {
             return Reply::DynamicSecurityChanged;
         }
+        self.expire_import(claim.now);
         if self.pending_import.is_some() {
             // Do not expose half of a bootstrap import to clients on other peers.
             return Reply::Stale;
@@ -1700,6 +1799,7 @@ impl State {
             internal_bridge: None,
             clean_start: claim.clean_start,
             pending: VecDeque::new(),
+            pending_bytes: 0,
         });
         session.publisher = claim.publisher;
         session.epoch = epoch;
@@ -1719,6 +1819,7 @@ impl State {
         session.internal_bridge = claim.internal_bridge;
         session.clean_start = claim.clean_start;
         if let Some(inbox) = &mut session.inbox {
+            inbox.reset_bridge_mids();
             inbox.receive_maximum = session
                 .v5
                 .as_ref()
@@ -1877,6 +1978,7 @@ impl State {
                         &mut self.normal,
                         &mut self.shared,
                         &mut self.groups,
+                        &mut self.dollar_roots,
                         &lease.id,
                         filter,
                     );
@@ -1915,6 +2017,7 @@ impl State {
                     .as_mut()
                     .expect("internal bridge session");
                 bridge.online = false;
+                session.inbox.as_mut().unwrap().reset_bridge_mids();
                 if bridge.lazy {
                     effects.push(Effect::BridgeOffline(session.epoch));
                 }
@@ -1933,8 +2036,15 @@ impl State {
                 self.publish(message, now, effects);
                 Reply::NoChange
             }
-            Operation::BridgeMid => {
-                Reply::BridgeMid(session.inbox.as_mut().unwrap().allocate_mid())
+            Operation::BridgeMid => session
+                .inbox
+                .as_mut()
+                .unwrap()
+                .reserve_bridge_mid()
+                .map_or(Reply::Full, Reply::BridgeMid),
+            Operation::BridgeReleaseMid(id) => {
+                session.inbox.as_mut().unwrap().release_bridge_mid(id);
+                Reply::NoChange
             }
             Operation::BridgeRemove => {
                 self.remove_session(&lease.id);
@@ -1975,7 +2085,7 @@ impl State {
                     } else if group.is_some()
                         || !path.starts_with('$')
                         || dollar_root(path) == "$SYS"
-                        || self.dollar_roots.contains(dollar_root(path))
+                        || self.dollar_roots.contains_key(dollar_root(path))
                     {
                         reason = R::NO_SUBSCRIPTION_EXISTED;
                     }
@@ -1985,6 +2095,7 @@ impl State {
                             &mut self.normal,
                             &mut self.shared,
                             &mut self.groups,
+                            &mut self.dollar_roots,
                             &lease.id,
                             &filter,
                         );
@@ -2183,6 +2294,7 @@ impl State {
                 &mut self.normal,
                 &mut self.shared,
                 &mut self.groups,
+                &mut self.dollar_roots,
                 id,
                 filter,
             );
@@ -2215,7 +2327,6 @@ impl State {
             persistence_changes: &mut self.persistence_changes,
             storage_pressure: !self.storage_pressure.is_empty(),
         };
-        let session = self.sessions.get_mut(id).unwrap();
         let mut codes = Vec::with_capacity(filters.len());
         for request in filters {
             let SubscriptionRequest {
@@ -2232,6 +2343,7 @@ impl State {
             if validate_topic_filter(path).is_err() {
                 return Reply::ProtocolError;
             }
+            let session = &self.sessions[id];
             match acl.session_check(session, &filter, Access::Subscribe) {
                 AclDecision::Allow => {}
                 AclDecision::Deny => {
@@ -2247,6 +2359,7 @@ impl State {
                 retain_as_published,
                 identifier,
             };
+            let existed = session.filters.contains_key(filter.as_str());
             let mut retained_complete = true;
             if let Some(group) = group {
                 // src/topic_tok.c: sub__topic_tokenise always puts shared
@@ -2269,56 +2382,58 @@ impl State {
                     .members;
                 members.replace(id.clone(), subscription);
             } else {
-                if path.starts_with('$') {
-                    let root = dollar_root(path);
-                    if root != "$SYS" && !self.dollar_roots.contains(root) {
-                        self.dollar_roots.insert(Arc::from(root));
-                    }
+                if !existed {
+                    track_dollar_root(&mut self.dollar_roots, path);
                 }
                 self.normal.insert(path, id.clone(), subscription).unwrap();
                 // retain.c: retain__queue skips shared filters; retained replay
                 // does not use the No Local / Retain As Published delivery path.
-                if retain_handling == 0
-                    || retain_handling == 1 && !session.filters.contains_key(filter.as_str())
-                {
+                if retain_handling == 0 || retain_handling == 1 && !existed {
                     let max_age = self.config.retain_max_age;
-                    retained_complete = self.retained.visit(
-                        path,
-                        context.now,
-                        check_root_leaf,
-                        max_age,
-                        |message| {
-                            let read = acl.session_check(session, &message.topic, Access::Read);
-                            let (decision, check) = if read == AclDecision::Allow {
-                                (
-                                    acl.retained_source(&self.config, message, None),
-                                    PendingCheck::RetainedSource,
-                                )
-                            } else {
-                                (read, PendingCheck::RetainedRead)
-                            };
-                            match decision {
-                                AclDecision::Error => return false,
-                                AclDecision::Deny => return true,
-                                _ => {}
-                            }
-                            deliveries.send(
-                                session,
-                                Delivery {
-                                    message: message.clone(),
-                                    qos: outgoing_qos(message.qos, qos, &self.config),
-                                    retain: true,
-                                    dedup_id: None,
-                                    subscription_identifier: identifier,
-                                },
-                                decision,
-                                check,
-                            );
-                            true
-                        },
-                    );
+                    retained_complete =
+                        self.retained
+                            .visit(path, context.now, check_root_leaf, max_age, |step| {
+                                let message = match step {
+                                    RetainedVisit::SourceExists(source) => {
+                                        return self.sessions.contains_key(source);
+                                    }
+                                    RetainedVisit::Replay(message) => message,
+                                };
+                                let session = self.sessions.get_mut(id).unwrap();
+                                let read = acl.session_check(session, &message.topic, Access::Read);
+                                let (decision, check) = if read == AclDecision::Allow {
+                                    (
+                                        acl.retained_source(&self.config, message, None),
+                                        PendingCheck::RetainedSource,
+                                    )
+                                } else {
+                                    (read, PendingCheck::RetainedRead)
+                                };
+                                match decision {
+                                    AclDecision::Error => return false,
+                                    AclDecision::Deny => return true,
+                                    _ => {}
+                                }
+                                deliveries.send(
+                                    session,
+                                    Delivery {
+                                        message: message.clone(),
+                                        qos: outgoing_qos(message.qos, qos, &self.config),
+                                        retain: true,
+                                        dedup_id: None,
+                                        subscription_identifier: identifier,
+                                    },
+                                    decision,
+                                    check,
+                                );
+                                true
+                            });
+                    if !self.retained.has_messages() {
+                        self.retain_sweep = None;
+                    }
                 }
             }
+            let session = self.sessions.get_mut(id).unwrap();
             if let Some(entry) = session.filters.get_mut(filter.as_str()) {
                 entry.subscription = subscription;
             } else {
@@ -2431,12 +2546,7 @@ impl State {
         if message.retain && (!storage_pressure || message.payload.is_empty()) {
             // retain.c: retain__store counts writes and clears outside $SYS.
             self.persistence_changes += u64::from(!topic.starts_with("$SYS"));
-            if !storage_pressure {
-                self.store_retained(&message, context.now, Some(context.now));
-            } else {
-                // Under pressure a tombstone must not create a topic path.
-                self.retained.clear_existing(&message);
-            }
+            self.store_retained(&message, context.now, Some(context.now));
         }
         matched
     }
@@ -2495,6 +2605,19 @@ impl PendingWill {
 
 fn dollar_root(filter: &str) -> &str {
     filter.split('/').next().unwrap()
+}
+
+fn track_dollar_root(roots: &mut BTreeMap<Arc<str>, usize>, filter: &str) {
+    if filter.starts_with('$') {
+        let root = dollar_root(filter);
+        if root != "$SYS" {
+            if let Some(count) = roots.get_mut(root) {
+                *count += 1;
+            } else {
+                roots.insert(Arc::from(root), 1);
+            }
+        }
+    }
 }
 
 struct Router<'a> {
@@ -2563,33 +2686,43 @@ impl DeliverySink<'_> {
             AclDecision::Allow if session.pending.is_empty() || drop_offline => {}
             // Do not create an offline backlog of unresolved ACL checks either.
             AclDecision::Missing(_) if drop_offline => {}
-            AclDecision::Allow => {
-                self.queue_expiry.track_pending(session, &packet.message);
-                session.pending.push_back(PendingDelivery {
-                    packet,
-                    check: PendingCheck::Allowed,
-                });
-                return;
-            }
-            AclDecision::Missing(key) => {
-                if session.pending.is_empty() {
-                    self.pending_sessions.park(
-                        session,
-                        &packet.message,
-                        key.clone(),
-                        self.verdicts,
-                        self.external_plugins,
-                    );
-                    self.effects.push(Effect::NeedVerdicts {
-                        target: VerdictTarget::Session(session.owner),
-                        keys: vec![key],
-                    });
+            AclDecision::Deny | AclDecision::Error => return,
+            decision => {
+                // A stalled ACL gate must not bypass the configured message
+                // and byte limits while later publications wait behind it.
+                if (self.config.max_queued_messages != 0
+                    && session.pending.len() >= self.config.max_queued_messages)
+                    || (self.config.max_queued_bytes != 0
+                        && session.pending_bytes >= self.config.max_queued_bytes)
+                {
+                    self.counters.add(Metric::Dropped, 1);
+                    return;
                 }
+                let check = match decision {
+                    AclDecision::Allow => PendingCheck::Allowed,
+                    AclDecision::Missing(key) => {
+                        if session.pending.is_empty() {
+                            self.pending_sessions.park(
+                                session,
+                                &packet.message,
+                                key.clone(),
+                                self.verdicts,
+                                self.external_plugins,
+                            );
+                            self.effects.push(Effect::NeedVerdicts {
+                                target: VerdictTarget::Session(session.owner),
+                                keys: vec![key],
+                            });
+                        }
+                        check
+                    }
+                    AclDecision::Deny | AclDecision::Error => unreachable!(),
+                };
                 self.queue_expiry.track_pending(session, &packet.message);
+                session.pending_bytes += packet.message.payload.len();
                 session.pending.push_back(PendingDelivery { packet, check });
                 return;
             }
-            AclDecision::Deny | AclDecision::Error => return,
         }
         deliver(
             session,
@@ -2758,6 +2891,7 @@ fn remove_filter(
     normal: &mut SubscriptionIndex<Arc<str>, Subscription>,
     shared: &mut SubscriptionIndex<Arc<str>, SharedKey>,
     groups: &mut BTreeMap<SharedKey, SharedGroup>,
+    dollar_roots: &mut BTreeMap<Arc<str>, usize>,
     id: &Arc<str>,
     filter: &str,
 ) {
@@ -2779,6 +2913,16 @@ fn remove_filter(
         }
     } else {
         normal.remove(path, id);
+        // subs.c: sub__remove keeps the top-level dollar entry even when
+        // empty. Tracking only live roots prevents unbounded name residue.
+        if path.starts_with('$')
+            && let Some(count) = dollar_roots.get_mut(dollar_root(path))
+        {
+            *count -= 1;
+            if *count == 0 {
+                dollar_roots.remove(dollar_root(path));
+            }
+        }
     }
 }
 
@@ -2834,6 +2978,372 @@ mod tests {
                 verdicts: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn seeded_session_and_topic_churn_leaves_only_counters() {
+        let seconds = Duration::from_secs;
+        let config = Arc::new(BrokerConfig {
+            retain_expiry_interval: Some(seconds(60)),
+            ..BrokerConfig::default()
+        });
+        let mut state = State::new(config.clone());
+        let mut seed = 0x4730_791d_8c55_a317_u64;
+        for i in 0..128 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let now = seconds(i);
+            let topic = format!("events/{i}");
+            let dollar = format!("$root{i}/value");
+            let shared = format!("$share/work/{topic}");
+            let mut command = make_claim(
+                Owner::LOCAL,
+                [0; 16],
+                format!("client-{i}").into(),
+                false,
+                Some(LastWill {
+                    topic: format!("wills/{i}"),
+                    payload: Bytes::from_static(b"offline"),
+                    qos: QoS::AtLeastOnce,
+                    retain: seed & 1 == 0,
+                }),
+            );
+            let Command::Claim { request, .. } = &mut command else {
+                unreachable!();
+            };
+            request.now = now;
+            request.v5 = Some(SessionSettings {
+                session_expiry: 30,
+                receive_maximum: None,
+                will_delay: 2,
+                will_expiry: 3,
+                will_properties: Vec::new(),
+            });
+            let Reply::Claimed { lease, .. } = state.apply(command).reply else {
+                panic!("claim failed");
+            };
+            let filters = [&topic, &dollar, &shared]
+                .into_iter()
+                .map(|name| SubscriptionRequest::legacy((name.to_string(), QoS::ExactlyOnce)))
+                .collect();
+            assert!(matches!(
+                state
+                    .apply(Command::Act(
+                        lease.clone(),
+                        Operation::Subscribe(filters, now)
+                    ))
+                    .reply,
+                Reply::Subscribed(_)
+            ));
+            if seed & 2 == 0 {
+                assert_eq!(
+                    state
+                        .apply(Command::Act(
+                            lease.clone(),
+                            Operation::Unsubscribe(vec![dollar.clone(), shared]),
+                        ))
+                        .reply,
+                    Reply::Unsubscribed(vec![R::SUCCESS.0; 2])
+                );
+            }
+            state.apply(Command::Act(
+                lease.clone(),
+                Operation::Disconnect {
+                    now,
+                    graceful: seed & 4 == 0,
+                    expiry: None,
+                },
+            ));
+
+            let mut effects = Vec::new();
+            for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+                let expiry = (seed & 8 == 0).then_some(now + seconds(20));
+                let mut message = retained_test_message(&topic, expiry);
+                message.qos = qos;
+                state.publish(message.published(now), now, &mut effects);
+            }
+            assert!(
+                state.sessions[&lease.id]
+                    .inbox
+                    .as_ref()
+                    .unwrap()
+                    .outgoing_count()
+                    >= 2
+            );
+            if seed & 16 == 0 {
+                let mut tombstone = retained_test_message(&topic, None);
+                tombstone.payload = Bytes::new();
+                state.publish(tombstone.published(now), now, &mut effects);
+            }
+            // Clearing an absent topic must not turn its name into durable state.
+            let mut tombstone = retained_test_message(&format!("{dollar}/absent"), None);
+            tombstone.payload = Bytes::new();
+            state.publish(tombstone.published(now), now, &mut effects);
+        }
+
+        state.apply(Command::Expire(seconds(200)));
+        state.apply(Command::Expire(
+            seconds(4000) + crate::inbox::MAX_MESSAGE_AGE,
+        ));
+        let fresh = State {
+            last_epoch: state.last_epoch,
+            last_message: state.last_message,
+            last_subscription: state.last_subscription,
+            sys_counters: state.sys_counters,
+            ..State::new(config)
+        };
+        assert_eq!(state.normal, fresh.normal);
+        assert_eq!(state.shared, fresh.shared);
+        assert_eq!(state.retained, Retained::default());
+        assert!(state.queue_expiry.sessions.is_empty());
+        assert!(state.pending_verdicts(seconds(4000)).is_empty());
+        assert_eq!(state.snapshot(), fresh.snapshot());
+    }
+
+    #[test]
+    fn removed_dollar_root_behaves_like_a_never_created_root() {
+        let mut state = State::new(Arc::new(BrokerConfig::default()));
+        let mut connect = claim("client".into(), false);
+        let Command::Claim { request, .. } = &mut connect else {
+            unreachable!();
+        };
+        request.v5 = Some(SessionSettings {
+            session_expiry: 0,
+            receive_maximum: None,
+            will_delay: 0,
+            will_expiry: 0,
+            will_properties: Vec::new(),
+        });
+        let Reply::Claimed { lease, .. } = state.apply(connect).reply else {
+            panic!("claim failed");
+        };
+        state.apply(Command::Act(
+            lease.clone(),
+            Operation::Subscribe(
+                ["$root/one", "$root/two"]
+                    .map(|filter| SubscriptionRequest::legacy((filter.into(), QoS::AtMostOnce)))
+                    .into(),
+                Duration::ZERO,
+            ),
+        ));
+        let snapshot = state.snapshot();
+        state.restore(&snapshot).unwrap();
+        let unsubscribe = |state: &mut State, filter: &str| {
+            state
+                .apply(Command::Act(
+                    lease.clone(),
+                    Operation::Unsubscribe(vec![filter.into()]),
+                ))
+                .reply
+        };
+        assert_eq!(
+            unsubscribe(&mut state, "$root/one"),
+            Reply::Unsubscribed(vec![R::SUCCESS.0])
+        );
+        assert_eq!(
+            unsubscribe(&mut state, "$root/one"),
+            Reply::Unsubscribed(vec![R::NO_SUBSCRIPTION_EXISTED.0])
+        );
+        assert_eq!(
+            unsubscribe(&mut state, "$root/two"),
+            Reply::Unsubscribed(vec![R::SUCCESS.0])
+        );
+        assert_eq!(
+            unsubscribe(&mut state, "$root/two"),
+            Reply::Unsubscribed(vec![R::SUCCESS.0])
+        );
+        assert!(state.dollar_roots.is_empty());
+    }
+
+    #[test]
+    fn retained_sweep_rebases_after_a_backward_clock_step() {
+        let seconds = Duration::from_secs;
+        let mut state = State::new(Arc::new(BrokerConfig {
+            retain_expiry_interval: Some(seconds(60)),
+            ..BrokerConfig::default()
+        }));
+        let ahead = seconds(365 * 24 * 3600);
+        for (topic, now, ttl) in [
+            ("future", ahead, None),
+            ("present", seconds(20), Some(seconds(35))),
+        ] {
+            state.publish(
+                retained_test_message(topic, ttl).published(now),
+                now,
+                &mut Vec::new(),
+            );
+        }
+        let now = seconds(30);
+        assert!(state.expiry_due(now));
+        state.apply(Command::Expire(now));
+        assert_eq!(state.next_expiry(), Some(seconds(90)));
+        assert!(state.retained.get("present").is_some());
+        state.apply(Command::Expire(seconds(90)));
+        assert!(state.retained.get("future").is_some());
+        assert!(state.retained.get("present").is_none());
+    }
+
+    #[test]
+    fn abandoned_import_releases_claims_after_its_last_part() {
+        let seconds = Duration::from_secs;
+        let mut state = State::new(Arc::new(BrokerConfig::default()));
+        for offset in 0..2 {
+            assert_eq!(
+                state
+                    .apply(Command::ImportPersistence {
+                        offset,
+                        bytes: Bytes::from_static(b"x"),
+                        finish: None,
+                        now: seconds(30 + 120 * offset as u64),
+                    })
+                    .reply,
+                Reply::PersistenceStaged
+            );
+        }
+        let snapshot = state.snapshot();
+        state.restore(&snapshot).unwrap();
+        let client = |now| {
+            let mut connect = claim("new-client".into(), true);
+            let Command::Claim { request, .. } = &mut connect else {
+                unreachable!();
+            };
+            request.now = now;
+            connect
+        };
+        assert_eq!(state.apply(client(seconds(3749))).reply, Reply::Stale);
+        assert!(state.expiry_due(seconds(3750)));
+        state.apply(Command::Expire(seconds(3750)));
+        assert!(matches!(
+            state.apply(client(seconds(3750))).reply,
+            Reply::Claimed { .. }
+        ));
+        assert!(state.pending_import.is_none());
+    }
+
+    #[test]
+    fn clockless_lease_loss_survives_snapshot_revival_and_retirement() {
+        let seconds = Duration::from_secs;
+        let config = Arc::new(BrokerConfig::default());
+        let mut state = State::new(config.clone());
+        let owner = Owner {
+            node: 7,
+            incarnation: [7; 16],
+        };
+        state.apply(Command::Boot {
+            owner,
+            previous: None,
+            now: Duration::ZERO,
+        });
+        let mut claim = make_claim(
+            owner,
+            [0; 16],
+            "offline".into(),
+            false,
+            Some(LastWill {
+                topic: "offline/will".into(),
+                payload: Bytes::from_static(b"lost"),
+                qos: QoS::AtLeastOnce,
+                retain: true,
+            }),
+        );
+        let Command::Claim { request, .. } = &mut claim else {
+            unreachable!()
+        };
+        request.v5 = Some(SessionSettings {
+            session_expiry: 10,
+            receive_maximum: None,
+            will_delay: 5,
+            will_expiry: 0,
+            will_properties: Vec::new(),
+        });
+        let Reply::Claimed { lease, .. } = state.apply(claim).reply else {
+            panic!("expected a pre-clock session");
+        };
+        let event = mqx_cluster::NodeEvent {
+            index: 5,
+            node_id: owner.node,
+            status: mqx_cluster::NodeStatus::Down,
+            occurred_at: seconds(10_000),
+        };
+        assert!(state.node_event(event, None).is_empty());
+        assert!(state.nodes[&owner.node].down);
+        assert_eq!(state.next_expiry(), None);
+        state.node_event(
+            mqx_cluster::NodeEvent {
+                index: 6,
+                status: mqx_cluster::NodeStatus::Alive,
+                ..event
+            },
+            Some(event.occurred_at),
+        );
+        state.remove_retired_storage_pressure(&BTreeSet::from([owner.node]));
+
+        let mut restored = State::new(config);
+        restored.restore(&state.snapshot()).unwrap();
+        let advance = |previous: Option<u64>, now| Command::AdvanceClock {
+            previous: previous.map(seconds),
+            now: seconds(now),
+        };
+        let started = restored.apply(advance(None, 100));
+        assert!(started.effects.contains(&Effect::Takeover(lease.epoch)));
+        assert!(restored.retained.get("offline/will").is_none());
+        assert_eq!(restored.next_expiry(), Some(seconds(105)));
+
+        for stale in [
+            advance(None, 10_000),
+            advance(Some(100), 99),
+            Command::Expire(seconds(10_000)),
+        ] {
+            assert!(restored.apply(stale).effects.is_empty());
+            assert_eq!(restored.clock, Some(seconds(100)));
+            assert_eq!(restored.next_expiry(), Some(seconds(105)));
+        }
+        restored.apply(advance(Some(100), 105));
+        assert!(restored.retained.get("offline/will").is_some());
+        assert_eq!(restored.next_session_expiry(), Some(seconds(111)));
+        restored.apply(advance(Some(105), 110));
+        assert!(restored.sessions.contains_key("offline"));
+        restored.apply(advance(Some(110), 111));
+        assert!(!restored.sessions.contains_key("offline"));
+    }
+
+    #[test]
+    fn retired_node_down_fences_sessions_without_recreating_the_node() {
+        let mut state = State::new(Arc::new(BrokerConfig::default()));
+        let owner = Owner {
+            node: 7,
+            incarnation: [7; 16],
+        };
+        state.apply(Command::Boot {
+            owner,
+            previous: None,
+            now: Duration::ZERO,
+        });
+        let reply = state.apply(make_claim(owner, [0; 16], "client".into(), true, None));
+        let Reply::Claimed { lease, .. } = reply.reply else {
+            panic!("claim failed");
+        };
+        assert!(state.remove_retired_storage_pressure(&BTreeSet::from([owner.node])));
+        assert!(state.incarnation(owner.node).is_none());
+        let time = Duration::from_secs(10);
+        let effects = state.node_event(
+            mqx_cluster::NodeEvent {
+                index: 1,
+                node_id: owner.node,
+                status: mqx_cluster::NodeStatus::Down,
+                occurred_at: time,
+            },
+            Some(time),
+        );
+        assert!(effects.contains(&Effect::Takeover(lease.epoch)));
+        assert!(!state.nodes.contains_key(&owner.node));
+        assert_eq!(
+            state
+                .apply(make_claim(owner, [0; 16], "client".into(), true, None))
+                .reply,
+            Reply::Stale
+        );
     }
 
     #[test]
@@ -3738,7 +4248,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_hard_deadline_includes_active_publishers_and_system_topics() {
+    fn retained_hard_deadline_includes_active_publishers_and_system_topics_with_mqtt_expiry() {
         use crate::inbox::MAX_MESSAGE_AGE;
 
         let mut state = State::new(Arc::new(BrokerConfig::default()));
@@ -3752,7 +4262,8 @@ mod tests {
         let topics = ["ordinary", "$SYS/test"];
         for topic in topics {
             state.publish(
-                retained_test_message(topic, None).published(published_at),
+                retained_test_message(topic, topic.starts_with('$').then_some(deadline))
+                    .published(published_at),
                 published_at,
                 &mut Vec::new(),
             );
@@ -3767,7 +4278,11 @@ mod tests {
         let next_sweep = state.next_expiry().unwrap();
         assert!(next_sweep > deadline);
         for topic in topics {
-            let visible = |now| !state.retained.inspect(topic, now, false, None, |_| false);
+            let visible = |now| {
+                !state
+                    .retained
+                    .inspect(topic, now, false, None, |_| false, |_| false)
+            };
             assert!(visible(before));
             assert!(!visible(deadline));
         }
@@ -3783,6 +4298,93 @@ mod tests {
         state.apply(Command::Expire(next_sweep));
         assert_eq!(state.retained.count(), 0);
         assert!(state.sessions[&publisher].owner.is_some());
+    }
+
+    #[test]
+    fn unchanged_system_retained_values_are_renewed_before_sweep_or_replay() {
+        use crate::inbox::MAX_MESSAGE_AGE;
+
+        let start = Duration::from_secs(10);
+        let later = start + MAX_MESSAGE_AGE + Duration::from_secs(60);
+        let version = "$SYS/broker/version";
+        let gauge = "$SYS/broker/clients/active";
+        let bridge = "$SYS/broker/connection/bridge/state";
+        let orphan = "$SYS/broker/connection/orphan/state";
+        for sweep in [false, true] {
+            let mut state = State::new(Arc::new(BrokerConfig::default()));
+            for topic in [version, gauge] {
+                state.publish_system(
+                    topic,
+                    Bytes::from_static(b"unchanged"),
+                    start,
+                    None,
+                    &mut Vec::new(),
+                );
+            }
+            assert!(matches!(
+                state.apply(claim("publisher".into(), false)).reply,
+                Reply::Claimed { .. }
+            ));
+            state.publish(
+                retained_test_message(bridge, None).published(start),
+                start,
+                &mut Vec::new(),
+            );
+            let Reply::Claimed { lease, .. } = state.apply(claim("orphan".into(), true)).reply
+            else {
+                panic!("orphan did not connect");
+            };
+            let mut message = retained_test_message(orphan, None);
+            message.source.id = lease.id.clone();
+            state.publish(message.published(start), start, &mut Vec::new());
+            state.apply(Command::Act(
+                lease,
+                Operation::Disconnect {
+                    now: start,
+                    graceful: true,
+                    expiry: None,
+                },
+            ));
+            assert!(!state.sessions.contains_key("orphan"));
+            let old_copy = state.retained.get(bridge).unwrap().clone();
+
+            if sweep {
+                let changes = state.persistence_changes;
+                assert!(state.apply(Command::Expire(later)).effects.is_empty());
+                assert_eq!(state.persistence_changes, changes);
+            }
+            let Reply::Claimed { lease, .. } = state.apply(claim("reader".into(), true)).reply
+            else {
+                panic!("reader did not connect");
+            };
+            let effects = state
+                .apply(Command::Act(
+                    lease.clone(),
+                    Operation::subscribe(
+                        vec![SubscriptionRequest::legacy((
+                            "$SYS/#".into(),
+                            QoS::AtMostOnce,
+                        ))],
+                        later,
+                    ),
+                ))
+                .effects;
+            let topics: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Deliver { owner, packet } if *owner == lease.epoch => {
+                        assert!(!packet.message.expired(later));
+                        assert!(packet.retain);
+                        Some(packet.message.topic.as_ref())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(topics, [version, gauge, bridge]);
+            assert!(old_copy.expired(later));
+            assert!(state.retained.get(orphan).is_none());
+            assert_eq!(state.retained.count(), 3);
+        }
     }
 
     #[test]
@@ -3822,9 +4424,14 @@ mod tests {
         publish(&mut state, "mqtt-ttl", hours(1), hours(1), Some(hours(2)));
         for topic in ["delayed", "mqtt-ttl"] {
             let visible = |now| {
-                !state
-                    .retained
-                    .inspect(topic, now, false, config.retain_max_age, |_| false)
+                !state.retained.inspect(
+                    topic,
+                    now,
+                    false,
+                    config.retain_max_age,
+                    |_| false,
+                    |_| false,
+                )
             };
             assert!(visible(hours(2) - Duration::from_secs(1)));
             assert!(!visible(hours(2)));
@@ -3870,21 +4477,25 @@ mod tests {
         state.restore(&legacy.snapshot()).unwrap();
         let first_expire = saved_at + MAX_MESSAGE_AGE;
         assert_eq!(state.next_expiry(), Some(Duration::ZERO));
-        assert!(
-            !state
-                .retained
-                .inspect("dated", saved_at, false, None, |message| {
-                    assert_eq!(message.broker_expires, Some(first_expire));
-                    false
-                })
-        );
-        assert!(
-            state
-                .retained
-                .inspect("dated", first_expire, false, None, |_| {
-                    panic!("dated legacy values must use the saved clock before the first sweep")
-                })
-        );
+        assert!(!state.retained.inspect(
+            "dated",
+            saved_at,
+            false,
+            None,
+            |_| false,
+            |message| {
+                assert_eq!(message.broker_expires, Some(first_expire));
+                false
+            }
+        ));
+        assert!(state.retained.inspect(
+            "dated",
+            first_expire,
+            false,
+            None,
+            |_| false,
+            |_| { panic!("dated legacy values must use the saved clock before the first sweep") }
+        ));
         state.apply(Command::Expire(first_expire));
 
         let mut restored = State::new(config);
@@ -4101,12 +4712,16 @@ mod tests {
         state.apply(original_boot.clone());
         let id: Arc<str> = Arc::from("offline");
         state.apply(make_claim(first, [3; 16], id.clone(), false, None));
-        state.node_event(mqx_cluster::NodeEvent {
-            index: 5,
-            node_id: 1,
-            status: mqx_cluster::NodeStatus::Down,
-            occurred_at: Duration::from_secs(50),
-        });
+        let time = Duration::from_secs(50);
+        state.node_event(
+            mqx_cluster::NodeEvent {
+                index: 5,
+                node_id: 1,
+                status: mqx_cluster::NodeStatus::Down,
+                occurred_at: time,
+            },
+            Some(time),
+        );
         assert_eq!(state.next_expiry(), Some(Duration::from_secs(60)));
         state.apply(Command::Boot {
             owner: successor,

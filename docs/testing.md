@@ -12,6 +12,7 @@ Test the behaviour a client or operator observes. For MQExtended that almost alw
 | Property tests | Invariants over generated input: round trips, no panics, agreement with a reference model | codec encode→decode, topic matcher vs. level-based model |
 | Differential tests | The real Mosquitto binary and MQExtended agree on a live scenario | `mosquitto_pub` against the codec; `mqx-difftest` broker scenarios |
 | Cluster fault tests | MQTT guarantees hold when nodes die, restart or lose leadership | `mqx-difftest` failover tests, `mqx-cluster` integration tests |
+| Process and transport tests | The binary and its sockets enforce operational limits | `mqx-server` tests for systemd watchdog notifications, the inherited file-descriptor limit and TCP keepalive |
 
 Every test names the failure a client would see if it regressed. Do not assert defaults, echoes or wording.
 
@@ -37,7 +38,7 @@ MOSQUITTO_BUILD_DIR=$HOME/mqx-reference/mosquitto/build cargo test -p <crate> --
 
 A differential test fails when a binary it needs is missing; it must never silently pass. Build the references as described in [development](development.md#mosquitto-reference-build).
 
-Broker behaviour is compared with `mqx-difftest`: each scenario is a script for a raw MQTT client (built on `mqx-codec`, v3 and v5) and has three tests:
+Broker behaviour is compared with `mqx-difftest`: each scenario is a script for a raw MQTT client (built on `mqx-codec`, v3 and v5). Parity scenarios run three comparisons:
 
 | Test suffix | Runs the scenario against | Must hold |
 | --- | --- | --- |
@@ -47,9 +48,13 @@ Broker behaviour is compared with `mqx-difftest`: each scenario is a script for 
 
 Only generated client ids and clock-dependent expiry values are normalized, after checking their format. A scenario that needs a cross-client ordering waits for an acknowledgement instead of relying on timing. Mine new scenarios from Mosquitto's `test/broker/*.py` and cite the file.
 
+For a deliberate difference, assert what each broker sends rather than ignoring the differing packets. The retained-expiry scenario waits for the full one-minute sweep, then checks replay order, `$root/#`, and an exact subscription to `$root` against real Mosquitto and both MQExtended modes.
+
 Each differential test binary runs at most two live Raft clusters at a time because their WALs share the test disk. Standalone and Mosquitto tests still run in parallel. Protocol comparisons use the production election and lease timers; only tests that measure failure detection shorten the lease. A refused CONNECT, unexpected EOF, or missing packet during a scenario fails the test without a retry.
 
 Failover tests have no Mosquitto counterpart; they assert MQTT's guarantees directly while killing (SIGKILL) and restarting nodes: persistent queues and DUP resends survive, a lost node's wills are published once, retained messages and subscriptions survive, takeover works across nodes, publishing resumes after leader loss.
+
+Use tests without reference binaries for behaviour outside the parity contract. The cluster tests check that local Raft health does not depend on a leader, and `mqx-extauth`'s `backend_liveness` test checks that a connected but silent back-end cannot hang an operation.
 
 The `auth_plug` and `go_auth` scenarios run Mosquitto with the real `auth-plug.so` or `go-auth.so` against MQExtended's [ports](auth-plugins.md), backed by real back-end servers. Besides the transcripts, they compare every HTTP and JWT request the back-ends receive, duplicates included, and the PostgreSQL, MariaDB and Redis operation counts: with caching off the plugin asks once per check, so the number of requests is part of the contract. The comparison reads the requests as soon as the script ends. End a scenario on an observable result of every check it starts, such as a delivery, not on silence. The `mqx-extauth` reference tests compare individual back-ends, gRPC included, below the broker. Build the references first ([development](development.md#legacy-mosquitto-auth-plug)).
 

@@ -59,28 +59,33 @@ impl Client {
     }
 
     async fn recv(&mut self) -> Option<Packet> {
-        timeout(WAIT, async {
-            loop {
-                if let Some(packet) = decode(
-                    &mut self.buffer,
-                    DecodeContext::for_client(0, Some(self.version)),
-                )
-                .unwrap()
-                {
-                    return Some(packet);
-                }
-                if self.io.read_buf(&mut self.buffer).await.unwrap() == 0 {
-                    assert!(self.buffer.is_empty());
-                    return None;
-                }
+        timeout(WAIT, self.read_packet())
+            .await
+            .expect("broker did not send a packet or close the session")
+    }
+
+    async fn read_packet(&mut self) -> Option<Packet> {
+        loop {
+            if let Some(packet) = decode(
+                &mut self.buffer,
+                DecodeContext::for_client(0, Some(self.version)),
+            )
+            .unwrap()
+            {
+                return Some(packet);
             }
-        })
-        .await
-        .expect("broker did not send a packet or close the session")
+            if self.io.read_buf(&mut self.buffer).await.unwrap() == 0 {
+                assert!(self.buffer.is_empty());
+                return None;
+            }
+        }
     }
 
     async fn expect(&mut self, packet: Packet) {
-        assert_eq!(self.recv().await, Some(packet));
+        let received = timeout(WAIT, self.read_packet())
+            .await
+            .unwrap_or_else(|_| panic!("broker did not send expected packet: {packet:?}"));
+        assert_eq!(received, Some(packet));
     }
 
     async fn connect(&mut self, connect: Connect, code: Code, session_present: bool) {
@@ -443,6 +448,152 @@ async fn listener_counts_pre_connect_sockets_and_global_clients_counts_offline_s
         .await
         .ping()
         .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn connection_churn_releases_sockets_and_claims() {
+    let broker = broker(BrokerConfig {
+        global_max_connections: 2,
+        global_max_clients: 1,
+        ..BrokerConfig::default()
+    });
+    let info = ConnectionInfo {
+        listener: Arc::new(ListenerPolicy {
+            max_connections: 2,
+            ..ListenerPolicy::default()
+        }),
+        ..ConnectionInfo::default()
+    };
+    let denied = ConnectionInfo {
+        listener: Arc::new(ListenerPolicy {
+            allow_anonymous: Some(false),
+            ..(*info.listener).clone()
+        }),
+        ..info.clone()
+    };
+    for n in 0..128 {
+        let (mut refused, task) = Client::spawn(&broker, denied.clone());
+        refused
+            .connect(request("refused", true), Code::NotAuthorized, false)
+            .await;
+        assert_eq!(refused.recv().await, None);
+        task.await.unwrap().unwrap();
+
+        let (mut silent, task) = Client::spawn(&broker, info.clone());
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(silent.recv().await, None);
+        task.await.unwrap().unwrap();
+
+        let id = format!("client-{n}");
+        let (mut old, old_task) = Client::spawn(&broker, info.clone());
+        old.connect(request(&id, false), Code::Accepted, false)
+            .await;
+        let (mut same, same_task) = Client::spawn(&broker, info.clone());
+        same.connect(request(&id, false), Code::Accepted, true)
+            .await;
+        assert_eq!(old.recv().await, None);
+        old_task.await.unwrap().unwrap();
+        same.disconnect().await;
+        same_task.await.unwrap().unwrap();
+        assert_eq!(broker.metrics().sessions, 1);
+        assert_eq!(broker.metrics().connections, 0);
+
+        let (mut clean, task) = Client::spawn(&broker, info.clone());
+        clean
+            .connect(request(&id, true), Code::Accepted, false)
+            .await;
+        if n % 2 == 0 {
+            clean.disconnect().await;
+            task.await.unwrap().unwrap();
+        } else {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(clean.recv().await, None);
+        }
+        assert_eq!(
+            (broker.metrics().connections, broker.metrics().sessions),
+            (0, 0)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_refusal_cannot_hold_the_listener_slot() {
+    for cap in [0, 10] {
+        let broker = broker(BrokerConfig {
+            max_keepalive: cap,
+            global_max_connections: 1,
+            ..BrokerConfig::default()
+        });
+        let (mut peer, server) = tokio::io::duplex(2);
+        let serving = broker.clone();
+        let task = tokio::spawn(async move {
+            serving
+                .serve(
+                    server,
+                    ConnectionInfo {
+                        listener: Arc::new(ListenerPolicy {
+                            allow_anonymous: Some(cap != 0),
+                            ..ListenerPolicy::default()
+                        }),
+                        ..ConnectionInfo::default()
+                    },
+                )
+                .await
+        });
+        let mut connect = BytesMut::new();
+        encode(&Packet::Connect(request("stalled", true)), &mut connect).unwrap();
+        peer.write_all(&connect).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(broker.metrics().connections, 1);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            (broker.metrics().connections, broker.metrics().sessions),
+            (0, 0)
+        );
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn huge_retained_sweep_interval_does_not_stop_session_expiry() {
+    let broker = broker(BrokerConfig {
+        retain_expiry_interval: Some(Duration::MAX),
+        persistent_client_expiration: Some(Duration::from_secs(2)),
+        ..BrokerConfig::default()
+    });
+    let mut peer = connected(&broker, "persistent", false, false).await;
+    peer.send(Packet::Publish(Publish {
+        retain: true,
+        ..publish("kept", b"kept", Q1, 8)
+    }))
+    .await;
+    peer.expect(Packet::PubAck(mid(8))).await;
+    tokio::task::yield_now().await;
+    peer.disconnect().await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        (broker.metrics().sessions, broker.metrics().retained),
+        (0, 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabling_systree_on_reload_initializes_the_version_topic() {
+    let broker = broker(BrokerConfig::default());
+    broker.start_sys_tree(0);
+    broker.start_sys_tree(5);
+    let mut peer = connected(&broker, "monitor", true, false).await;
+    let topic = "$SYS/broker/version";
+    peer.subscribe(&[(topic, Q0)], &[Q0]).await;
+    peer.expect(Packet::Publish(Publish {
+        retain: true,
+        ..publish(topic, b"mosquitto version 2.1.4", Q0, 0)
+    }))
+    .await;
 }
 
 // test/broker/07-will-takeover.py and 07-will-reconnect-1273.py.

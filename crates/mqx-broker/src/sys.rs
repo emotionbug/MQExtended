@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
 };
 
@@ -128,9 +128,10 @@ fn counter_part(mut values: Values) -> Values {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Sampler {
-    pub(crate) started: Option<u64>,
+    pub(crate) generation: u64,
     pub(crate) wall: Option<u64>,
     last: u64,
+    elapsed: u64,
     values: Values,
     loads: [[f64; 3]; 9],
     nodes: BTreeMap<u64, NodeSample>,
@@ -140,9 +141,10 @@ pub(crate) struct Sampler {
 impl Default for Sampler {
     fn default() -> Self {
         Self {
-            started: None,
+            generation: 0,
             wall: None,
             last: 0,
+            elapsed: 0,
             values: Values([1; METRICS]),
             loads: [[0.0; 3]; 9],
             nodes: BTreeMap::new(),
@@ -154,6 +156,7 @@ impl Default for Sampler {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Tick {
     pub(crate) wall: u64,
+    pub(crate) predecessor: u64,
     pub(crate) now: u64,
     pub(crate) startup: bool,
     pub(crate) nodes: BTreeMap<u64, NodeSample>,
@@ -162,7 +165,7 @@ pub(crate) struct Tick {
 
 impl Sampler {
     pub(crate) fn uptime(&self, now: u64) -> u64 {
-        now.saturating_sub(self.started.unwrap_or_default())
+        self.elapsed.saturating_add(now.saturating_sub(self.last))
     }
 
     pub(crate) fn snapshot(&self, now: u64) -> SysTree {
@@ -205,6 +208,18 @@ impl Sampler {
         values
     }
 
+    pub(crate) fn retire_nodes(&mut self, retired: &BTreeSet<u64>) -> bool {
+        let mut changed = false;
+        for id in retired {
+            if let Some(previous) = self.nodes.remove(id) {
+                self.previous_incarnations
+                    .merge(counter_part(previous.traffic));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     // sys_tree.c: sys_tree__update computes loads before advancing integers.
     pub(crate) fn sample(
         &mut self,
@@ -215,7 +230,7 @@ impl Sampler {
         mut append: impl FnMut(&str, String),
     ) {
         if startup {
-            self.started = Some(now);
+            self.elapsed = 0;
             self.last = now;
         }
         if let Some(dt) = now.checked_sub(self.last).filter(|&dt| dt != 0) {
@@ -255,8 +270,12 @@ impl Sampler {
                 }
             }
         }
+        // A backward wall step contributes no elapsed time. Rebase at the
+        // new reading so later samples continue from the previous uptime.
+        self.elapsed = self.uptime(now);
         self.last = now;
         self.wall = Some(wall);
+        self.generation += 1;
     }
 }
 
@@ -291,13 +310,15 @@ pub(crate) const BUCKETS: [f64; 10] = [
 #[derive(Default)]
 pub(crate) struct ProposalLatency {
     buckets: [AtomicU64; BUCKETS.len() + 1],
-    nanos: AtomicU64,
+    micros: AtomicU64,
 }
 
 impl ProposalLatency {
     pub(crate) fn record(&self, elapsed: std::time::Duration) {
         let index = BUCKETS.partition_point(|&seconds| seconds < elapsed.as_secs_f64());
-        self.nanos.fetch_add(elapsed.as_nanos() as u64, Relaxed);
+        // Microseconds keep the aggregate monotonic for over 584,000
+        // cumulative years of proposals without another hot counter.
+        self.micros.fetch_add(elapsed.as_micros() as u64, Relaxed);
         self.buckets[index].fetch_add(1, Relaxed);
     }
 
@@ -315,7 +336,7 @@ impl ProposalLatency {
         ProposalHistogram {
             buckets,
             count,
-            sum_seconds: self.nanos.load(Relaxed) as f64 / 1e9,
+            sum_seconds: self.micros.load(Relaxed) as f64 / 1e6,
         }
     }
 }
@@ -362,6 +383,43 @@ impl BrokerMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_latency_sum_outlasts_nanosecond_counter_wrap() {
+        use std::time::Duration;
+
+        let latency = ProposalLatency::default();
+        latency.record(Duration::from_nanos(u64::MAX - 999));
+        let before = latency.snapshot();
+        latency.record(Duration::from_millis(1));
+        let after = latency.snapshot();
+        assert_eq!(after.count, 2);
+        assert!((after.sum_seconds - before.sum_seconds - 0.001).abs() < 0.00001);
+    }
+
+    #[test]
+    fn retired_sample_keeps_traffic_without_the_dead_nodes_gauges() {
+        let mut sampler = Sampler::default();
+        let mut traffic = Values::default();
+        traffic.set(Metric::Received, 17);
+        traffic.set(Metric::Connected, 3);
+        sampler.combine(
+            Values::default(),
+            BTreeMap::from([(
+                4,
+                NodeSample {
+                    incarnation: [1; 16],
+                    traffic,
+                },
+            )]),
+        );
+        let retire = BTreeSet::from([4]);
+        assert!(sampler.retire_nodes(&retire));
+        assert!(!sampler.retire_nodes(&retire));
+        let totals = sampler.combine(Values::default(), BTreeMap::new());
+        assert_eq!(totals.get(Metric::Received), 17);
+        assert_eq!(totals.get(Metric::Connected), 0);
+    }
 
     #[test]
     fn startup_and_periodic_updates_format_only_changed_metrics() {

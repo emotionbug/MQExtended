@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -292,6 +292,10 @@ pub(crate) struct Inbox {
     payloadless: usize,
     #[serde(default)]
     expiry: Option<Duration>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    bridge_mids: BTreeSet<PacketId>,
+    #[serde(skip)]
+    outgoing_mids: BTreeSet<PacketId>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +464,7 @@ impl Inbox {
                 inbox.push_flight(outgoing);
             }
         }
+        inbox.restore_mids();
         inbox.rebuild_expiry();
         inbox
     }
@@ -477,6 +482,15 @@ impl Inbox {
         {
             visit(message);
         }
+    }
+
+    pub(crate) fn restore_mids(&mut self) {
+        self.outgoing_mids = self
+            .in_flight
+            .iter()
+            .chain(&self.queued)
+            .filter_map(|entry| entry.id)
+            .collect();
     }
 
     pub(crate) fn restore_expiry(&mut self) {
@@ -512,12 +526,11 @@ impl Inbox {
                 schedule_queue_expiry(&mut expiry, &delivery.message);
                 return true;
             }
-            let hard_expiry = delivery.message.broker_expired(now);
             expired += 1;
             self.flight_stats.change(entry, false);
-            if entry.is_release() || hard_expiry && entry.phase != Phase::Publish {
-                // Keep the wire handshake (including its send credit) and
-                // the position of any already-issued reservation.
+            if entry.phase != Phase::Publish {
+                // A started wire exchange still owns its MID and original
+                // credit. Expiry frees the payload, not the peer's ACK.
                 entry.delivery = None;
                 self.payloadless += 1;
                 self.flight_stats.change(entry, true);
@@ -528,6 +541,9 @@ impl Inbox {
             }
             if entry.qos() != QoS::AtMostOnce {
                 self.send_used = self.send_used.saturating_sub(1);
+            }
+            if let Some(id) = entry.id {
+                self.outgoing_mids.remove(&id);
             }
             false
         });
@@ -547,9 +563,14 @@ impl Inbox {
                 self.queue_stats.change(entry, true);
                 true
             } else {
+                if let Some(id) = entry.id {
+                    self.outgoing_mids.remove(&id);
+                }
                 false
             }
         });
+        trim_queue(&mut self.in_flight);
+        trim_queue(&mut self.queued);
         for entry in self.incoming.values_mut() {
             let Some(message) = &mut entry.message else {
                 continue;
@@ -601,9 +622,33 @@ impl Inbox {
         self.offer_with_offline(delivery, online, max_qos, config, OfflineQueue::default())
     }
 
-    pub(crate) fn allocate_mid(&mut self) -> PacketId {
-        self.last_mid = self.last_mid.wrapping_add(1).max(1);
-        PacketId::new(self.last_mid).unwrap()
+    fn allocate_mid(&mut self) -> Option<PacketId> {
+        if self.outgoing_mids.len() + self.bridge_mids.len() == usize::from(u16::MAX) {
+            return None;
+        }
+        // util_mosq.c: mosquitto__mid_generate wraps to one. A stalled
+        // outgoing exchange or queued message must keep its ID across wraps.
+        loop {
+            self.last_mid = self.last_mid.wrapping_add(1).max(1);
+            let id = PacketId::new(self.last_mid).unwrap();
+            if !self.outgoing_mids.contains(&id) && !self.bridge_mids.contains(&id) {
+                return Some(id);
+            }
+        }
+    }
+
+    pub(crate) fn reserve_bridge_mid(&mut self) -> Option<PacketId> {
+        let id = self.allocate_mid()?;
+        self.bridge_mids.insert(id);
+        Some(id)
+    }
+
+    pub(crate) fn release_bridge_mid(&mut self, id: PacketId) {
+        self.bridge_mids.remove(&id);
+    }
+
+    pub(crate) fn reset_bridge_mids(&mut self) {
+        self.bridge_mids.clear();
     }
 
     pub(crate) fn outgoing_count(&self) -> usize {
@@ -627,7 +672,7 @@ impl Inbox {
         let id = if delivery.qos == QoS::AtMostOnce {
             None
         } else {
-            Some(self.allocate_mid())
+            self.allocate_mid()
         };
         if delivery.dedup_id.is_some() && delivery.dedup_id == self.last_delivered {
             return Offer::Suppressed;
@@ -641,10 +686,13 @@ impl Inbox {
             return Offer::Suppressed;
         }
         let ready = online && self.flight_available(delivery.qos, config);
-        if !ready
-            && ((online && delivery.qos == QoS::AtMostOnce)
-                || (!online && queue.pressure)
-                || !self.queue_available(online, config))
+        let exhausted =
+            delivery.qos != QoS::AtMostOnce && max_qos != QoS::AtMostOnce && id.is_none();
+        if exhausted
+            || !ready
+                && ((online && delivery.qos == QoS::AtMostOnce)
+                    || (!online && queue.pressure)
+                    || !self.queue_available(online, config))
         {
             return if std::mem::replace(&mut self.dropped, true) {
                 Offer::Dropped
@@ -664,6 +712,9 @@ impl Inbox {
             self.expiry = None;
         }
         schedule_queue_expiry(&mut self.expiry, &delivery.message);
+        if let Some(id) = id {
+            self.outgoing_mids.insert(id);
+        }
         let entry = Outgoing {
             delivery: Some(delivery),
             id,
@@ -740,6 +791,7 @@ impl Inbox {
     }
 
     fn promote(&mut self, config: &BrokerConfig) {
+        let old_len = self.queued.len();
         while self
             .queued
             .front()
@@ -748,6 +800,9 @@ impl Inbox {
             let entry = self.queued.pop_front().unwrap();
             self.queue_stats.change(&entry, false);
             self.push_flight(entry);
+        }
+        if self.queued.len() != old_len {
+            trim_queue(&mut self.queued);
         }
     }
 
@@ -1006,6 +1061,7 @@ impl Inbox {
             if kind != Ack::Received {
                 let entry = self.queued.remove(index).unwrap();
                 self.remove_queued_stats(&entry);
+                trim_queue(&mut self.queued);
             }
         }
         if kind != Ack::Received {
@@ -1019,12 +1075,19 @@ impl Inbox {
         if index < self.next_unsent {
             self.next_unsent -= 1;
         }
+        if let Some(id) = entry.id {
+            self.outgoing_mids.remove(&id);
+        }
+        trim_queue(&mut self.in_flight);
         self.payloadless -= usize::from(entry.delivery.is_none());
         self.flight_stats.change(&entry, false);
         entry
     }
 
     fn remove_queued_stats(&mut self, entry: &Outgoing) {
+        if let Some(id) = entry.id {
+            self.outgoing_mids.remove(&id);
+        }
         self.payloadless -= usize::from(entry.delivery.is_none());
         self.queue_stats.change(entry, false);
     }
@@ -1036,11 +1099,15 @@ impl Inbox {
             if entry.delivery.is_none() && !entry.is_release() {
                 self.payloadless -= 1;
                 self.flight_stats.change(entry, false);
+                if let Some(id) = entry.id {
+                    self.outgoing_mids.remove(&id);
+                }
                 false
             } else {
                 true
             }
         });
+        trim_queue(&mut self.in_flight);
         for entry in &mut self.in_flight {
             entry.phase = if matches!(entry.phase, Phase::AwaitComp | Phase::Release) {
                 Phase::Release
@@ -1052,6 +1119,7 @@ impl Inbox {
 
     // database.c: db__messages_delete uses separate clean flags for the two directions.
     pub(crate) fn bridge_reset(&mut self, clean_outgoing: bool, clean_incoming: bool) {
+        self.reset_bridge_mids();
         self.reset_outbound();
         if clean_outgoing {
             self.payloadless -= self
@@ -1060,8 +1128,9 @@ impl Inbox {
                 .chain(&self.queued)
                 .filter(|entry| entry.delivery.is_none())
                 .count();
-            self.in_flight.clear();
-            self.queued.clear();
+            self.in_flight = VecDeque::new();
+            self.queued = VecDeque::new();
+            self.outgoing_mids.clear();
             self.flight_stats = Counters::default();
             self.queue_stats = Counters::default();
             self.last_delivered = None;
@@ -1102,6 +1171,9 @@ impl Inbox {
                 .is_none_or(|delivery| allowed(&delivery.message.topic, false));
             if !allowed {
                 self.flight_stats.change(entry, false);
+                if let Some(id) = entry.id {
+                    self.outgoing_mids.remove(&id);
+                }
             }
             allowed
         });
@@ -1112,9 +1184,14 @@ impl Inbox {
                 .is_none_or(|delivery| allowed(&delivery.message.topic, false));
             if !allowed {
                 self.queue_stats.change(entry, false);
+                if let Some(id) = entry.id {
+                    self.outgoing_mids.remove(&id);
+                }
             }
             allowed
         });
+        trim_queue(&mut self.in_flight);
+        trim_queue(&mut self.queued);
         self.incoming_slots = self.incoming.len().min(self.incoming_maximum(config));
         self.incoming.retain(|_, entry| {
             let Some(message) = &entry.message else {
@@ -1241,6 +1318,17 @@ impl Inbox {
             self.payloadless -= 1;
         }
         entry.message
+    }
+}
+
+pub(super) fn trim_queue<T>(queue: &mut VecDeque<T>) {
+    // Keep a small hot window, not the peak size of a previous backlog.
+    // Leave room for growth after a trim so the copy cost stays amortized.
+    let capacity = queue.capacity();
+    if capacity > 4 && queue.is_empty() {
+        *queue = VecDeque::new();
+    } else if capacity > 32 && queue.len() <= capacity / 4 {
+        queue.shrink_to((queue.len() * 2).max(16));
     }
 }
 
@@ -1475,6 +1563,138 @@ mod tests {
             );
             assert_publish_id(&mut inbox, &config, id);
         }
+    }
+
+    #[test]
+    fn packet_id_wrap_skips_live_flight_queue_and_bridge_control_ids() {
+        let config = BrokerConfig {
+            max_inflight_messages: 1,
+            ..BrokerConfig::default()
+        };
+        let mut inbox = Inbox::default();
+        let offer = |inbox: &mut Inbox| {
+            inbox.offer(
+                delivery(b"publish", QoS::AtLeastOnce),
+                true,
+                QoS::ExactlyOnce,
+                &config,
+            )
+        };
+        assert_eq!(offer(&mut inbox), Offer::Ready);
+        assert_publish_id(&mut inbox, &config, 1);
+        assert_eq!(offer(&mut inbox), Offer::Queued);
+        let control = inbox.reserve_bridge_mid().unwrap();
+        assert_eq!(control.get(), 3);
+
+        let encoded = rmp_serde::to_vec(&inbox).unwrap();
+        let mut inbox: Inbox = rmp_serde::from_slice(&encoded).unwrap();
+        inbox.restore_mids();
+        inbox.last_mid = u16::MAX;
+        assert_eq!(offer(&mut inbox), Offer::Queued);
+        assert!(inbox.ack(PacketId::new(1).unwrap(), Ack::Acknowledged, &config));
+        assert_publish_id(&mut inbox, &config, 2);
+        assert!(inbox.ack(PacketId::new(2).unwrap(), Ack::Acknowledged, &config));
+        assert_publish_id(&mut inbox, &config, 4);
+
+        inbox.release_bridge_mid(control);
+        inbox.last_mid = 2;
+        assert_eq!(inbox.reserve_bridge_mid(), Some(control));
+    }
+
+    #[test]
+    fn packet_id_exhaustion_drops_qos1_without_reusing_an_id() {
+        let config = BrokerConfig {
+            max_inflight_messages: 0,
+            ..BrokerConfig::default()
+        };
+        let mut inbox = Inbox::default();
+        let packet = delivery(b"publish", QoS::AtLeastOnce);
+        for _ in 0..u16::MAX {
+            assert_eq!(
+                inbox.offer(packet.clone(), true, QoS::ExactlyOnce, &config),
+                Offer::Ready
+            );
+        }
+        assert_eq!(
+            inbox.offer(packet.clone(), true, QoS::ExactlyOnce, &config),
+            Offer::FirstDrop
+        );
+        assert_publish_id(&mut inbox, &config, 1);
+        let first = PacketId::new(1).unwrap();
+        assert!(inbox.ack(first, Ack::Acknowledged, &config));
+        assert_eq!(inbox.reserve_bridge_mid(), Some(first));
+    }
+
+    #[test]
+    fn expired_sent_publish_keeps_its_id_until_ack_or_connection_reset() {
+        let config = BrokerConfig::default();
+        let expiry = Duration::from_secs(1);
+        let now = Duration::from_secs(2);
+        for late_ack in [false, true] {
+            let mut inbox = Inbox {
+                receive_maximum: Some(1),
+                ..Inbox::default()
+            };
+            let mut initial = delivery(b"expired", QoS::AtLeastOnce);
+            Arc::make_mut(&mut initial.message).expires = Some(expiry);
+            assert_eq!(
+                inbox.offer(initial, true, QoS::ExactlyOnce, &config),
+                Offer::Ready
+            );
+            assert_publish_id(&mut inbox, &config, 1);
+            assert_eq!(inbox.expire(now), 1);
+            assert!(inbox.next_expiry().is_none());
+            let encoded = rmp_serde::to_vec(&inbox).unwrap();
+            let mut inbox: Inbox = rmp_serde::from_slice(&encoded).unwrap();
+            inbox.restore_mids();
+            inbox.last_mid = u16::MAX;
+
+            let offer = |inbox: &mut Inbox| {
+                inbox.offer(
+                    delivery(b"next", QoS::AtLeastOnce),
+                    true,
+                    QoS::ExactlyOnce,
+                    &config,
+                )
+            };
+            if late_ack {
+                assert_eq!(offer(&mut inbox), Offer::Queued);
+                assert!(inbox.ack(PacketId::new(1).unwrap(), Ack::Acknowledged, &config));
+                assert_publish_id(&mut inbox, &config, 2);
+            } else {
+                inbox.reset_outbound();
+                inbox.resume(|_, _| true, &config, now);
+                assert_eq!(offer(&mut inbox), Offer::Ready);
+                assert_publish_id(&mut inbox, &config, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn draining_backlog_recovers_queue_and_flight_capacity_without_reordering() {
+        let config = BrokerConfig {
+            max_inflight_messages: 512,
+            ..BrokerConfig::default()
+        };
+        let mut inbox = Inbox::default();
+        let packet = delivery(b"backlog", QoS::AtLeastOnce);
+        for _ in 0..config.max_queued_messages {
+            assert_eq!(
+                inbox.offer(packet.clone(), false, QoS::ExactlyOnce, &config),
+                Offer::Queued
+            );
+        }
+        let count = u16::try_from(config.max_queued_messages).unwrap();
+        for id in 1..=count {
+            assert_publish_id(&mut inbox, &config, id);
+            assert!(inbox.ack(PacketId::new(id).unwrap(), Ack::Acknowledged, &config));
+            if id == count - 10 {
+                assert!(inbox.in_flight.capacity() <= 32);
+                assert!(inbox.queued.capacity() <= 4);
+            }
+        }
+        assert_eq!(inbox.next_outbound(&config, Duration::ZERO), None);
+        assert!(inbox.in_flight.capacity() <= 4);
     }
 
     // lib/handle_pubrec.c: a PUBREC for a queued id must not mark that

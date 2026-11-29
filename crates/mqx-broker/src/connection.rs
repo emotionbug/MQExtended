@@ -36,6 +36,10 @@ use crate::{
     sys::Metric,
 };
 
+const LARGE_BUFFER: usize = 256 * 1024;
+const IDLE_BUFFER_GRACE: Duration = Duration::from_secs(1);
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     broker: &Broker,
     stream: S,
@@ -152,14 +156,16 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let dynamic_security_revision = dynamic.as_ref().map(|(revision, _)| *revision);
     let dynamic = listener.security.1.zip(dynamic.map(|(_, policy)| policy));
     let security_snapshot = security.borrow_and_update().clone();
-    let (verdict, credentials) = identity
-        .authenticate(
+    let (verdict, credentials) = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return Ok(()),
+        result = identity.authenticate(
             &listener.security,
             &client_id,
             security_snapshot,
             dynamic.as_ref(),
-        )
-        .await;
+        ) => result,
+    };
     // handle_connect.c: handle__connect sends CONNACK Not Authorized only
     // for an auth refusal, not a backend error.
     if verdict == Verdict::Error {
@@ -315,7 +321,11 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }))?;
     }
 
-    let mut deadline = deadline(connect.keep_alive);
+    let mut deadline = if too_long {
+        Some(Instant::now() + REFUSAL_TIMEOUT)
+    } else {
+        deadline(connect.keep_alive)
+    };
     let mut partial_bytes = 0;
     let mut delivering = !too_long;
     let mut prefer_input = false;
@@ -554,8 +564,16 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             _ = timeout(deadline) => break Ok(End::Timeout),
+            _ = timeout(wire.output_idle_until), if wire.output.is_empty() => {
+                wire.reclaim_idle_output();
+            }
             result = wire.progress(if too_long { 0 } else { usize::MAX }) => if let Err(error) = result { break 'active Err(error.into()); },
-            _ = session.live.ready.notified() => delivering = true,
+            _ = session.live.ready.notified() => {
+                if !wire.idle() && let Err(error) = session.live.check_outbound() {
+                    break Err(error);
+                }
+                delivering = true;
+            }
         }
     };
     let result =
@@ -877,16 +895,23 @@ async fn flush<S: AsyncRead + AsyncWrite + Unpin>(
     wire: &mut Wire<S>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), BrokerError> {
-    while !wire.idle() {
-        if *shutdown.borrow() {
-            break;
+    let flush = async {
+        while !wire.idle() {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                result = wire.progress(0) => result?,
+            }
         }
-        tokio::select! {
-            _ = shutdown.changed() => break,
-            result = wire.progress(0) => result?,
-        }
-    }
-    Ok(())
+        Ok(())
+    };
+    // A refused peer has no negotiated receive timer, but a blocked
+    // transport must not keep its listener slot forever.
+    tokio::time::timeout(REFUSAL_TIMEOUT, flush)
+        .await
+        .unwrap_or(Ok(()))
 }
 
 fn keepalive_period(value: u16) -> Duration {
@@ -1207,6 +1232,7 @@ struct Wire<S> {
     input: BytesMut,
     output: BytesMut,
     small_write_batches: u8,
+    output_idle_until: Option<Instant>,
     written: usize,
     selected_end: usize,
     queued: i64,
@@ -1228,6 +1254,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             input: BytesMut::new(),
             output: BytesMut::new(),
             small_write_batches: 0,
+            output_idle_until: None,
             written: 0,
             selected_end: 0,
             queued: 0,
@@ -1247,11 +1274,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     fn clear_written_output(&mut self) {
         // Keep jumbo buffers for sustained transfers or interleaved ACKs. After
         // eight consecutive small writes, don't pin a past burst per subscriber.
-        const LARGE_BUFFER: usize = 256 * 1024;
         if self.output.capacity() > LARGE_BUFFER {
             if self.output.len() <= self.output.capacity() / 8 {
                 self.small_write_batches += 1;
                 if self.small_write_batches == 8 {
+                    self.output_idle_until = None;
                     self.output = BytesMut::new();
                     self.small_write_batches = 0;
                     return;
@@ -1259,8 +1286,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             } else {
                 self.small_write_batches = 0;
             }
+            self.output_idle_until = Some(Instant::now() + IDLE_BUFFER_GRACE);
         }
         self.output.clear();
+    }
+
+    fn reclaim_idle_output(&mut self) {
+        self.output = BytesMut::new();
+        self.output_idle_until = None;
+        self.small_write_batches = 0;
     }
 
     fn account_received(&self, command: u8, result: &Result<Option<Frame>, BrokerError>) {
@@ -1364,8 +1398,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             return Err(error);
         }
         let command = self.input.first().copied().unwrap_or_default();
+        let large = self.input.capacity() > LARGE_BUFFER;
         let result = self.decode_packet(config, legacy_protocol);
         self.account_received(command, &result);
+        if large && result.as_ref().is_ok_and(Option::is_some) && self.input.len() <= LARGE_BUFFER {
+            // The codec can hand payload slices to durable state. Detach the
+            // read-ahead tail so a later tiny retained value cannot pin the
+            // preceding jumbo frame's allocation (even after socket close).
+            self.input = BytesMut::from(&self.input[..]);
+        }
         result
     }
 
@@ -1511,10 +1552,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             if !v5.fits(minimum) {
                 return Ok(oversized());
             }
-            let expiry = delivery.message.expires.and_then(|at| {
-                let seconds = at.as_secs().checked_sub(now.as_secs())? as u32;
-                (seconds != 0 && seconds != u32::MAX).then_some(seconds)
-            });
+            let expiry = delivery
+                .message
+                .expires
+                .and_then(|at| crate::remaining_wire_expiry(at, now));
             let mut properties = Vec::with_capacity(
                 delivery.message.properties.len()
                     + usize::from(expiry.is_some())
@@ -1816,6 +1857,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 read_budget
             };
             if read_budget != 0 && self.idle() && !self.eof {
+                // Once a jumbo header is known, finish that frame without
+                // co-reading a large tail into the same payload allocation.
+                let read_budget = if self.input.len() >= LARGE_BUFFER {
+                    frame_size(&self.input)
+                        .filter(|&end| end > self.input.len())
+                        .map_or(read_budget, |end| read_budget.min(end - self.input.len()))
+                } else {
+                    read_budget
+                };
                 if self.input.capacity() == self.input.len() {
                     self.input.reserve(4096.min(read_budget));
                 }
@@ -2039,6 +2089,124 @@ fn log_disconnected(addr: &Address, id: &str, result: &Result<End, BrokerError>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_publish_does_not_pin_the_preceding_jumbo_frame() {
+        let config = BrokerConfig::default();
+        let mut wire = Wire::new(tokio::io::duplex(8).0, Broker::new(config.clone()));
+        for payload in [
+            Bytes::from(vec![1; LARGE_BUFFER * 2]),
+            Bytes::from_static(b"x"),
+        ] {
+            encode(
+                &Packet::Publish(mqx_codec::Publish {
+                    dup: false,
+                    qos: QoS::AtMostOnce,
+                    retain: true,
+                    topic: "data".into(),
+                    packet_id: None,
+                    payload,
+                }),
+                &mut wire.input,
+            )
+            .unwrap();
+        }
+        let jumbo = wire.input.as_ptr() as usize;
+        let allocation = jumbo..jumbo + wire.input.capacity();
+        let packet = wire
+            .packet(&config, ProtocolVersion::V311)
+            .unwrap()
+            .unwrap();
+        assert!(wire.input.capacity() <= LARGE_BUFFER);
+        let Some(Frame::Legacy(Packet::Publish(small))) =
+            wire.packet(&config, ProtocolVersion::V311).unwrap()
+        else {
+            panic!("read-ahead publish was lost");
+        };
+        assert_eq!(small.payload.as_ref(), b"x");
+        assert!(!allocation.contains(&(small.payload.as_ptr() as usize)));
+        drop(packet);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_writer_releases_a_jumbo_output_buffer() {
+        let (stream, mut peer) = tokio::io::duplex(LARGE_BUFFER * 3);
+        let mut wire = Wire::new(stream, Broker::new(BrokerConfig::default()));
+        wire.output(&Packet::Publish(mqx_codec::Publish {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "data".into(),
+            packet_id: None,
+            payload: Bytes::from(vec![1; LARGE_BUFFER * 2]),
+        }))
+        .unwrap();
+        let mut raw = vec![0; wire.output.len()];
+        wire.progress(0).await.unwrap();
+        peer.read_exact(&mut raw).await.unwrap();
+        assert!(wire.idle());
+        timeout(wire.output_idle_until).await;
+        wire.reclaim_idle_output();
+        assert_eq!(wire.output.capacity(), 0);
+    }
+
+    #[test]
+    fn finite_expiry_property_does_not_wrap_after_clock_skew() {
+        let config = BrokerConfig::default();
+        let mut wire = Wire::new(tokio::io::duplex(8).0, Broker::new(config.clone()));
+        wire.v5 = Some(v5::WireState::new(
+            &crate::ListenerPolicy::default(),
+            &v5::Negotiated::default(),
+        ));
+        // The publishing node stamped a one-day expiry three centuries ahead
+        // of the delivering node's clock.
+        let stamped = Duration::from_secs(300 * 365 * 86_400);
+        let mut publication = Publication::legacy(
+            mqx_codec::Publish {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic: "data".into(),
+                packet_id: None,
+                payload: Bytes::from_static(b"x"),
+            },
+            stamped,
+        );
+        publication.expires = Some(stamped + Duration::from_secs(86_400));
+        let message = publication.into_message(Publisher {
+            id: "publisher".into(),
+            username: None,
+            security: 0,
+            dynamic_security: None,
+            external: None,
+        });
+        wire.delivery(
+            Outbound::Publish {
+                delivery: Delivery {
+                    message,
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    dedup_id: None,
+                    subscription_identifier: 0,
+                },
+                id: None,
+                dup: false,
+            },
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let Some(Packet5::Publish(packet)) =
+            codec5::decode(&mut wire.output, codec5::DecodeContext::for_client(0)).unwrap()
+        else {
+            panic!("expected an outbound PUBLISH");
+        };
+        assert!(
+            packet
+                .properties
+                .contains(&Property::MessageExpiryInterval(u32::MAX - 1))
+        );
+    }
 
     #[tokio::test]
     async fn pending_proposal_bounds_prefetch_even_after_a_large_packet() {
