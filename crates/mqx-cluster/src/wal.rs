@@ -29,8 +29,9 @@ type Entry = EntryOf<Types>;
 type Vote = VoteOf<Types>;
 
 // MessagePack's reserved tag and reserved schema 0 distinguish ciphertext
-// from both the untagged v1 and tagged v2 logical ENTRY encodings.
+// from the tagged logical ENTRY encoding.
 const ENCRYPTED_ENTRY: &[u8] = b"\xc1\x00\x00";
+const ENTRY_VERSION: u16 = 2;
 
 /// Metrics for the open WAL, reset when the node restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +78,6 @@ impl Clone for Wal {
         Self {
             inner: self.inner.clone(),
             append_budget: self.append_budget,
-            format: self.format,
             key: self.key.clone(),
             term_floor: self.term_floor,
             lookahead: None,
@@ -88,7 +88,6 @@ impl Clone for Wal {
 pub(crate) struct Wal {
     inner: Arc<RwLock<Option<Inner>>>,
     append_budget: usize,
-    format: u16,
     key: Option<DataKey>,
     term_floor: Option<u64>,
     lookahead: Option<Lookahead>,
@@ -98,7 +97,6 @@ impl Wal {
     pub(crate) fn open(
         path: &Path,
         max_append_size: usize,
-        format: u16,
         key: Option<DataKey>,
     ) -> io::Result<Self> {
         let dir = path
@@ -116,13 +114,12 @@ impl Wal {
         // IOFlushed callback only once the group is durable.
         config.wal.flush_batch_wait = Some(Duration::from_micros(200));
         config.wal.flush_batch_max_items = Some(64);
-        Self::open_config(config, max_append_size, format, key)
+        Self::open_config(config, max_append_size, key)
     }
 
     fn open_config(
         mut config: raft_log::Config,
         max_append_size: usize,
-        format: u16,
         key: Option<DataKey>,
     ) -> io::Result<Self> {
         if key.is_some() {
@@ -152,7 +149,6 @@ impl Wal {
                 truncations: 0,
             }))),
             append_budget: max_append_size - crate::transport::MAX_CONTROL_FRAME,
-            format,
             key,
             term_floor: None,
             lookahead: None,
@@ -360,7 +356,7 @@ impl RaftLogStorage<Types> for Wal {
         let encoded = entries
             .into_iter()
             .map(|entry| {
-                let body = version::encode(&entry, self.format, self.format != 1)?;
+                let body = version::encode(&entry, ENTRY_VERSION)?;
                 let id = entry.log_id();
                 let body = match &self.key {
                     Some(key) => EntryBytes::seal(id, key, &body)?,
@@ -481,7 +477,7 @@ impl EntryBytes {
         };
         let (version, payload) = version::split(body, "WAL entry").map_err(invalid_data)?;
         match version {
-            1 | 2 => Ok(payload),
+            ENTRY_VERSION => Ok(payload),
             _ => Err(invalid_data(crate::ClusterError::UnsupportedVersion {
                 kind: "WAL entry",
                 version,
@@ -615,7 +611,7 @@ mod tests {
     #[tokio::test]
     async fn vote_and_append_acknowledge_only_after_sync() {
         let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, 1, None).unwrap();
+        let mut wal = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, None).unwrap();
         let initial = wal.metrics().await.unwrap();
         let vote = Vote::new_committed(1, 1);
         wal.save_vote(&vote).await.unwrap();
@@ -656,7 +652,7 @@ mod tests {
     #[tokio::test]
     async fn commit_updates_write_only_the_highest_marker_with_the_next_vote() {
         let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, 2, None).unwrap();
+        let mut wal = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, None).unwrap();
         let leader = Leadership {
             term: 1,
             node_id: 1,
@@ -708,7 +704,7 @@ mod tests {
     #[tokio::test]
     async fn conflicting_suffix_is_truncated_before_a_snapshot_can_be_published() {
         let dir = tempfile::tempdir().unwrap();
-        let mut wal = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, 2, None).unwrap();
+        let mut wal = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, None).unwrap();
         let id = |term, index| LogId::new(Leadership { term, node_id: 1 }, index);
         let kept = id(1, 0);
         let (tx, rx) = Types::oneshot();
@@ -734,8 +730,7 @@ mod tests {
             let entry = entry.unwrap();
             std::fs::copy(entry.path(), copied.path().join(entry.file_name())).unwrap();
         }
-        let mut reopened =
-            Wal::open(copied.path(), crate::DEFAULT_MAX_APPEND_SIZE, 2, None).unwrap();
+        let mut reopened = Wal::open(copied.path(), crate::DEFAULT_MAX_APPEND_SIZE, None).unwrap();
         assert_eq!(
             reopened.get_log_state().await.unwrap().last_log_id,
             Some(kept)
@@ -766,9 +761,12 @@ mod tests {
         // One append per chunk. Force the records out of the upstream cache so
         // its miss counter measures positional reads instead of cache lookups.
         config.wal.chunk_max_records = Some(2);
-        let budget = version::encode(&app_entry(1, 0), 2, true).unwrap().len() + budget_padding;
+        let budget = version::encode(&app_entry(1, 0), ENTRY_VERSION)
+            .unwrap()
+            .len()
+            + budget_padding;
         let mut wal =
-            Wal::open_config(config, budget + crate::transport::MAX_CONTROL_FRAME, 2, key).unwrap();
+            Wal::open_config(config, budget + crate::transport::MAX_CONTROL_FRAME, key).unwrap();
         append_flushed(&mut wal, [0, 1, 2].map(|index| app_entry(1, index))).await;
         {
             let inner = wal.read().await.unwrap();
@@ -847,23 +845,33 @@ mod tests {
     }
 
     #[test]
-    fn refuses_future_wal_envelope_before_deserializing_entry() {
-        let bytes = version::encode(&0, 3, true).unwrap();
-        let mut record = Vec::new();
-        EntryBytes::Plain(bytes).encode(&mut record).unwrap();
-        let error = EntryBytes::decode(record.as_slice()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported WAL entry version 3")
-        );
+    fn refuses_untagged_and_other_wal_envelopes_before_deserializing_entry() {
+        for (bytes, expected) in [
+            (
+                Bytes::from_static(b"\x00"),
+                "missing or truncated WAL entry version",
+            ),
+            (
+                version::encode(&0, 1).unwrap(),
+                "unsupported WAL entry version 1",
+            ),
+            (
+                version::encode(&0, 3).unwrap(),
+                "unsupported WAL entry version 3",
+            ),
+        ] {
+            let mut record = Vec::new();
+            EntryBytes::Plain(bytes).encode(&mut record).unwrap();
+            let error = EntryBytes::decode(record.as_slice()).unwrap_err();
+            assert!(error.to_string().contains(expected));
+        }
     }
 
     #[test]
     fn encrypted_wal_opens_cold_records_in_place_without_changing_cached_ciphertext() {
         let key = DataKey::new(&[11; 32]);
         let entry = app_entry(1, 0);
-        let encoded = version::encode(&entry, 2, true).unwrap();
+        let encoded = version::encode(&entry, ENTRY_VERSION).unwrap();
         let sealed = EntryBytes::seal(entry.log_id, &key, &encoded).unwrap();
         let EntryBytes::Encrypted(ciphertext) = &sealed else {
             unreachable!()
@@ -888,7 +896,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let key = DataKey::new(&[7; 32]);
-        let open = |key| Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, 2, Some(key));
+        let open = |key| Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, Some(key));
         let sentinel = Bytes::from_static(b"sensitive WAL entry payload not stored in clear");
         let mut entry = app_entry(1, 0);
         entry.payload = EntryPayload::Normal(crate::node::Command::App(sentinel.clone()));
@@ -909,7 +917,7 @@ mod tests {
                 .any(|part| part == ENCRYPTED_ENTRY);
         }
         assert!(has_ciphertext);
-        let error = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, 2, None)
+        let error = Wal::open(dir.path(), crate::DEFAULT_MAX_APPEND_SIZE, None)
             .err()
             .expect("a WAL-only backup must not be opened as plaintext");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -931,7 +939,7 @@ mod tests {
     fn encrypted_entries_authenticate_outer_term_node_and_index_and_reject_plaintext() {
         let key = DataKey::new(&[9; 32]);
         let entry = app_entry(1, 0);
-        let encoded = version::encode(&entry, 2, true).unwrap();
+        let encoded = version::encode(&entry, ENTRY_VERSION).unwrap();
         let sealed = EntryBytes::seal(entry.log_id, &key, &encoded).unwrap();
         assert_eq!(sealed.logical_len(true).unwrap(), encoded.len());
         assert_eq!(

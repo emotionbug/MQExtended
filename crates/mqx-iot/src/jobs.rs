@@ -115,7 +115,6 @@ struct Job {
     completed: Option<u64>,
     cancellation: Option<Cancellation>,
     executions: BTreeMap<String, Execution>,
-    #[serde(default)]
     tags: BTreeMap<String, String>,
     #[serde(skip)]
     pending: usize,

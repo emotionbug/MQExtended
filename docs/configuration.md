@@ -56,7 +56,7 @@ used, is a separate file selected by the `aws_iot_config` path string.
 | `persistence_file`, `persistence_location` | Filename (default `mosquitto.db`) and directory path strings. |
 | `storage_kms` | Optional object. Protects standalone native snapshots or a node's Raft snapshots and WAL entry payloads with a data key wrapped by an operator-pinned AWS KMS key. See below. |
 | `autosave_interval`, `autosave_on_changes` | Integer interval in seconds (default 1800) and boolean to count changes instead (default `false`). |
-| `auto_recover`, `auto_recover_timeout` | Boolean and positive integer timeout in milliseconds; a timeout requires recovery to be enabled. Recovery is on by default in standalone mode, and in cluster mode only for a configured voter using state format 2. |
+| `auto_recover`, `auto_recover_timeout` | Boolean and positive integer timeout in milliseconds; a timeout requires recovery to be enabled. Recovery is on by default in standalone mode, and in cluster mode for a node listed in its own `cluster.peers`. |
 | `log_dest` | Array of `"stderr"`, `"stdout"`, `"syslog"`, `"topic"`, `"dlt"`, `"none"`, or `{"file":"/path/to/broker.log"}`. At most one file can be configured. Defaults to `stderr` and `dlt`. |
 | `log_type` | Array with any of `"error"`, `"warning"`, `"notice"`, `"information"`, `"debug"`, `"subscribe"`, `"unsubscribe"`, `"internal"`, `"websockets"`, `"all"`, or `"none"`. Defaults to the first four. |
 | `log_facility`, `log_file_max_size` | Integers. `log_facility` is 0–7 for syslog `local0`–`local7` (omitting it uses `daemon`). `log_file_max_size` is the rotation threshold in bytes (default 64 MiB); 0 disables broker-managed rotation. |
@@ -115,7 +115,7 @@ Before accepting clients, a new standalone broker writes an authenticated empty 
 
 The broker keeps the unwrapped data key in process memory while it is running. Revoking KMS access prevents a subsequent start; it does not erase an already running broker's key. Bind credential/key changes by restarting. Authenticated encryption detects modification, not replacement with an older complete backup. Protect backup versions, envelope files and credentials against rollback independently.
 
-For Raft, configure `storage_kms` on **each** node, set `cluster.state_format` to `2`, set root `auto_recover` to `false`, leave standalone `persistence` disabled, and give each node its own envelope. The encrypted data key stays local: configure peer mTLS independently to protect traffic. Raft indices, votes, node identity, file names and sizes remain visible. Logs, operator configuration, process memory, swap and external service output are outside this storage boundary. This setting does not provision AWS IAM roles or implement the AWS `UpdateEncryptionConfiguration` API.
+For Raft, configure `storage_kms` on **each** node, set root `auto_recover` to `false`, leave standalone `persistence` disabled, and give each node its own envelope. The encrypted data key stays local: configure peer mTLS independently to protect traffic. Raft indices, votes, node identity, file names and sizes remain visible. Logs, operator configuration, process memory, swap and external service output are outside this storage boundary. This setting does not provision AWS IAM roles or implement the AWS `UpdateEncryptionConfiguration` API.
 
 ## Listeners
 
@@ -222,9 +222,7 @@ those TLS paths and does not allow a wildcard bind address.
   `[minimum, maximum]` in positive integer milliseconds; the minimum must
   exceed the heartbeat interval and be lower than the maximum. The lease
   timeout must exceed the lease interval.
-- `join` and `qos1_replay_batch` are booleans. `membership_generation` is a
-  nonnegative integer; `state_format` is `1` or `2` (dynamic membership
-  requires `2`).
+- `join` is a boolean. `membership_generation` is a nonnegative integer.
 - `max_snapshot_size` and `storage_reserve` are integer byte counts.
 - `kubernetes_rollout` is an array of unique StatefulSet names in ascending
   voter-ID order, with one name per configured voter including this node.

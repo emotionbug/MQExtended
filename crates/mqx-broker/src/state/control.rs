@@ -10,7 +10,6 @@ pub(crate) struct BrokerControl {
     pub(crate) qos: QoS,
     pub(crate) now: Duration,
     pub(crate) response: ControlResponse,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) verdicts: Vec<ResolvedVerdict>,
 }
 

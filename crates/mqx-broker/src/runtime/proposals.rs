@@ -81,9 +81,7 @@ impl Proposal {
                     | Operation::Forward(..)
                     | Operation::Release(..)
                     | Operation::Ack(..)
-                    | Operation::ReceivedInFlight(_)
                     | Operation::ReserveOutbound(_)
-                    | Operation::ReserveOutboundWithQos0Expiry(_)
                     | Operation::ReserveOutboundPrefix(_)
                     | Operation::Authorize(_)
             )
@@ -158,8 +156,7 @@ impl Proposal {
                         ),
                         0,
                     ),
-                    Operation::Subscribe(filters, _)
-                    | Operation::SubscribeDollarRoot(filters, _) => (
+                    Operation::Subscribe(filters, _) => (
                         filters.iter().map(|entry| 128 + entry.filter.len()).sum(),
                         32 * filters.len(),
                     ),

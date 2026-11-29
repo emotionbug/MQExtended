@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::{ClusterError, StateMachine};
 
-// 0xc1 is reserved by MessagePack, so untagged schema 1 has no ambiguity.
+// Reserved by MessagePack; all versioned payloads carry this tag.
 const TAG: u8 = 0xc1;
 pub(crate) fn split<'a>(
     body: &'a [u8],
@@ -13,19 +13,15 @@ pub(crate) fn split<'a>(
 ) -> Result<(u16, &'a [u8]), ClusterError> {
     match body {
         [TAG, high, low, payload @ ..] => Ok((u16::from_be_bytes([*high, *low]), payload)),
-        [TAG, ..] => Err(io::Error::new(
+        _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("truncated {kind} version"),
+            format!("missing or truncated {kind} version"),
         )
         .into()),
-        _ => Ok((1, body)),
     }
 }
 
-pub(crate) fn encode(value: &impl Serialize, version: u16, tagged: bool) -> io::Result<Bytes> {
-    if !tagged {
-        return crate::transport::encode(value).map(Bytes::from);
-    }
+pub(crate) fn encode(value: &impl Serialize, version: u16) -> io::Result<Bytes> {
     let [high, low] = version.to_be_bytes();
     let mut body = vec![TAG, high, low];
     rmp_serde::encode::write_named(&mut body, value).map_err(crate::transport::invalid_data)?;

@@ -148,7 +148,6 @@ impl<'de> Deserialize<'de> for Rule {
         struct Snapshot {
             config: Config,
             created_at: u64,
-            #[serde(default)]
             tags: BTreeMap<String, String>,
         }
         let Snapshot {

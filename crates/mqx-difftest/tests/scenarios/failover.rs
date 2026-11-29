@@ -446,7 +446,7 @@ const STATUS_POLL: Duration = Duration::from_millis(20);
 
 fn recovery_cluster(nodes: usize, enabled: bool) -> Harness {
     let mut conf = format!(
-        "{ANONYMOUS}\ncluster_state_format 2\ncluster_lease_interval 200\ncluster_lease_timeout {LEASE_MS}\ncluster_request_timeout {}\nauto_recover {enabled}\n",
+        "{ANONYMOUS}\ncluster_lease_interval 200\ncluster_lease_timeout {LEASE_MS}\ncluster_request_timeout {}\nauto_recover {enabled}\n",
         REQUEST.as_millis()
     );
     if enabled {

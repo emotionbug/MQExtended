@@ -23,11 +23,6 @@
       "required": ["automatic"],
       "properties": { "automatic": { "type": "boolean" } }
     },
-    "qos1ReplayBatch": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": { "enabled": { "type": "boolean" } }
-    },
     "setTcpNoDelay": { "type": "boolean" },
     "brokerOptions": {
       "type": "object",

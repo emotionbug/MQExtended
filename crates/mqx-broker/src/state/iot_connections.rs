@@ -24,7 +24,6 @@ struct ConnectionRecord {
     disconnected: bool,
     keep_alive: Option<u16>,
     disconnect_reason: Option<Box<str>>,
-    #[serde(default)]
     socket: Option<crate::IotSocketInfo>,
 }
 
@@ -291,7 +290,7 @@ impl State {
             self.record_iot_disconnect(&id, now, true);
         }
         let will = (connected || clean || prevent_will)
-            .then(|| self.take_will(&id))
+            .then(|| self.take_will(&id, now))
             .flatten()
             .filter(|_| !prevent_will);
         if clean {

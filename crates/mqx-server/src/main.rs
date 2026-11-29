@@ -703,9 +703,7 @@ async fn serve_broker(
         .as_ref()
         .filter(|_| config.storage_kms.is_some())
         .map(|cluster| cluster.data_dir.clone());
-    let cluster_identity = cluster
-        .as_ref()
-        .map(|cluster| (cluster.node_id, cluster.state_format));
+    let cluster_node_id = cluster.as_ref().map(|cluster| cluster.node_id);
     let joining = cluster.as_ref().is_some_and(|cluster| cluster.join);
     let deferred = joining || cluster.as_ref().is_some_and(|cluster| cluster.auto_recover);
     let bootstrap_node = !joining
@@ -890,9 +888,9 @@ async fn serve_broker(
     let rollout = match (
         config.cluster_kubernetes_rollout.take(),
         &membership,
-        cluster_identity,
+        cluster_node_id,
     ) {
-        (Some(sets), Some(membership), Some((node_id, _))) => Some(tokio::spawn(
+        (Some(sets), Some(membership), Some(node_id)) => Some(tokio::spawn(
             run_kubernetes_rollout(node_id, sets, membership.clone()),
         )),
         _ => None,
@@ -933,7 +931,9 @@ async fn serve_broker(
                 async move {
                     if connection.listener.protocol == ListenerProtocol::HttpApi {
                         let policy = policy(&policies, connection.listener_index);
-                        if let Err(error) = http.serve(connection, &broker, &policy.security, &*ready).await
+                        if let Err(error) = http
+                            .serve(connection, &broker, &policy.security, &*ready)
+                            .await
                         {
                             tracing::debug!("HTTP connection ended: {error}");
                         }
@@ -1003,19 +1003,28 @@ async fn serve_broker(
                                 persistence.reload(std::mem::take(&mut fresh.persistence));
                             }
                             broker.start_sys_tree(fresh.sys_interval);
-                            bridges.borrow_mut().reload(std::mem::take(&mut fresh.bridges));
-                            if let Some((membership, (node_id, format))) =
-                                membership.as_ref().zip(cluster_identity)
+                            bridges
+                                .borrow_mut()
+                                .reload(std::mem::take(&mut fresh.bridges));
+                            if let Some((membership, node_id)) =
+                                membership.as_ref().zip(cluster_node_id)
                             {
                                 match fresh.cluster.take() {
-                                    Some(cluster) if cluster.node_id == node_id && cluster.state_format == format => {
+                                    Some(cluster) if cluster.node_id == node_id => {
                                         if cluster.membership_generation != 0
-                                            && let Err(error) = membership.configure(cluster.membership_generation, cluster.peers)
+                                            && let Err(error) = membership.configure(
+                                                cluster.membership_generation,
+                                                cluster.peers,
+                                            )
                                         {
-                                            tracing::warn!("Cluster membership reload refused: {error}");
+                                            tracing::warn!(
+                                                "Cluster membership reload refused: {error}"
+                                            );
                                         }
                                     }
-                                    _ => tracing::warn!("Changing cluster identity or state format requires a restart"),
+                                    _ => tracing::warn!(
+                                        "Changing cluster identity requires a restart"
+                                    ),
                                 }
                             }
                             // conf.c: config__copy limits and MQExtended's retained age limit.
@@ -1068,7 +1077,9 @@ async fn serve_broker(
                 }
                 BrokerSignal::Diagnostics => {
                     use std::io::Write as _;
-                    let _ = std::io::stdout().lock().write_all(broker.subscription_tree().as_bytes());
+                    let _ = std::io::stdout()
+                        .lock()
+                        .write_all(broker.subscription_tree().as_bytes());
                 }
                 BrokerSignal::Rotate => {
                     let live = live_config.borrow();
@@ -1091,13 +1102,17 @@ async fn serve_broker(
                         // not shut down the broker or displace a working policy.
                         match result {
                             Ok(()) => policy_registration.set(true),
-                            Err(error) => tracing::error!("Automatic policy reload failed: {error}"),
+                            Err(error) => {
+                                tracing::error!("Automatic policy reload failed: {error}")
+                            }
                         }
                     }
                     // An ACL read during quorum loss is valid locally but
                     // must still be committed when a leader is reachable.
                     if policy_registration.get()
-                        && membership.as_ref().is_none_or(|m| m.lease_valid_until().is_some())
+                        && membership
+                            .as_ref()
+                            .is_none_or(|m| m.lease_valid_until().is_some())
                         && let Err(error) = register_security().await
                         && !policy_registration_warned.replace(true)
                     {
@@ -1192,7 +1207,6 @@ fn broker_config(config: &ServerConfig) -> BrokerConfig {
         global_max_connections: 0,
         global_max_clients: limits.global_max_clients,
         connection_messages: config.log.connection_messages,
-        cluster_qos1_replay_batch: config.cluster_qos1_replay_batch,
         sparkplug_aware: config.sparkplug_aware,
         iot: None,
         iot_logging: None,

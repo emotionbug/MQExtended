@@ -608,12 +608,22 @@ mod tests {
             assert_eq!(session.subscriptions[0].no_local, version == 5);
             let mqtt_deadline = (version == 5).then(|| Duration::from_secs(120));
             assert_eq!(state.messages[0].expires, mqtt_deadline);
-            assert!(state.needs_message_age_upgrade());
+            assert!(state.messages[0].broker_expires.is_none());
             let imported_at = Duration::from_secs(100);
-            state.cap_message_ages(imported_at);
-            assert_eq!(state.messages[0].expires, mqtt_deadline);
+            state.from_mosquitto = true;
+            let config = Arc::new(crate::BrokerConfig::default());
+            let mut broker = crate::state::State::new(config.clone());
+            assert!(broker.restore_persistence(state, imported_at));
+            let saved = broker.persistent_snapshot(imported_at);
+            let bytes = rmp_serde::to_vec(&saved).unwrap();
+            let image = PersistentState::decode_snapshot(bytes.as_slice()).unwrap();
+            let restarted_at = imported_at + Duration::from_secs(1);
+            let mut restarted = crate::state::State::new(config);
+            assert!(restarted.restore_persistence(image, restarted_at));
+            let snapshot = restarted.persistent_snapshot(restarted_at);
+            assert_eq!(snapshot.messages[0].expires, mqtt_deadline);
             assert_eq!(
-                state.messages[0].broker_expires,
+                snapshot.messages[0].broker_expires,
                 Some(imported_at + crate::inbox::MAX_MESSAGE_AGE)
             );
             assert!(read(&db[..db.len() - 1], |_| 1).is_err());

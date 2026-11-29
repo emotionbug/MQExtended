@@ -1388,17 +1388,6 @@ impl Broker {
         }
     }
 
-    // A standalone log is never replayed, so it can always use the newer
-    // command; a replicated one writes `Ack` where both mean the same.
-    pub(super) fn pubrec(&self, live: &Live, id: PacketId) -> Operation {
-        match &self.0.log {
-            Log::Local { .. } => Operation::ReceivedInFlight(id),
-            Log::Replicated(log) => log
-                .cluster
-                .read(|machine| machine.state.pubrec(&live.lease, id)),
-        }
-    }
-
     pub(super) fn emitted_ack_head(&self, live: &Live, id: PacketId, mount_len: usize) -> bool {
         self.emitted_acks(live, &[id], mount_len) == 1
     }
@@ -1848,7 +1837,7 @@ impl Broker {
             return Ok(inbox.next_outbound(self.0.config.startup(), now));
         }
         if let Log::Replicated(log) = &self.0.log {
-            let mut batch = self.0.config.startup().cluster_qos1_replay_batch;
+            let mut batch = true;
             loop {
                 if let Some(packet) = live.pop_reserved()? {
                     return Ok(Some(packet));
@@ -3954,7 +3943,7 @@ mod tests {
                 broker
                     .act(
                         &subscriber,
-                        Operation::subscribe(vec![subscription], broker.now()),
+                        Operation::Subscribe(vec![subscription], broker.now()),
                     )
                     .await
                     .unwrap(),
@@ -4040,7 +4029,6 @@ mod tests {
         let broker = Broker::clustered(
             BrokerConfig {
                 max_inflight_messages: 3,
-                cluster_qos1_replay_batch: true,
                 ..BrokerConfig::default()
             },
             cluster,
@@ -4088,7 +4076,7 @@ mod tests {
         broker
             .act(
                 &sink,
-                Operation::subscribe(vec![subscription], broker.now()),
+                Operation::Subscribe(vec![subscription], broker.now()),
             )
             .await
             .unwrap();
@@ -4248,7 +4236,7 @@ mod tests {
             .collect();
         assert!(matches!(
             remote
-                .act(&subscriber, Operation::subscribe(filters, remote.now()))
+                .act(&subscriber, Operation::Subscribe(filters, remote.now()))
                 .await
                 .unwrap(),
             Reply::Subscribed(_)
@@ -4514,7 +4502,6 @@ mod tests {
         ))
         .await
         .unwrap();
-        log.submit(Command::Expire(Duration::MAX)).await.unwrap();
         assert_eq!(broker.metrics().sessions, 1);
         assert!(matches!(
             broker.claim(&security, claim("new"), None).await.unwrap(),

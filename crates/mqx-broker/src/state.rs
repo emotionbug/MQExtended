@@ -45,8 +45,7 @@ use crate::{
     BrokerConfig, ReloadableLimits,
     inbox::{
         Ack, Delivery, Inbox, Message, Offer, OfflineQueue, Outbound, OutboundPrefix,
-        PublishProperty, Publisher, Receive, expire_queued_message, queue_expiry_tick,
-        queue_message_expiry, trim_queue,
+        PublishProperty, Publisher, Receive, queue_expiry_tick, queue_message_expiry, trim_queue,
     },
     iot::{self as aws, MqttScope},
     persistence::PendingImport,
@@ -94,9 +93,11 @@ pub(crate) enum Command {
         request: Claim,
     },
     Act(Lease, Operation),
+    // A standalone broker expires state from its own clock, without Raft.
+    #[serde(skip)]
     Expire(Duration),
     Batch(Vec<BatchEntry>),
-    // Distinct from Batch so older WAL entries replay their original cursor transitions.
+    // Pipelined data-plane mutations can reserve ready packets during apply.
     EagerBatch(Vec<BatchEntry>),
     Sys(Tick),
     SysLog {
@@ -108,14 +109,12 @@ pub(crate) enum Command {
         offset: usize,
         bytes: Bytes,
         finish: Option<Duration>,
-        #[serde(default)]
         now: Duration,
     },
     InitDynamicSecurity(Arc<DynamicSecurity>),
     DynamicSecurityControl(DynamicControl),
     BrokerControl(BrokerControl),
     ReloadLimits(ReloadableLimits),
-    // Commits external callback results, without changing existing WAL operations.
     ResolveVerdicts {
         now: Duration,
         target: VerdictTarget,
@@ -125,8 +124,7 @@ pub(crate) enum Command {
         node: u64,
         active: bool,
     },
-    // An explicit predecessor makes retries and ticks proposed from a stale
-    // anchor inert, without reinterpreting the legacy Expire entries.
+    // An explicit predecessor makes retries and ticks proposed from a stale anchor inert.
     AdvanceClock {
         previous: Option<Duration>,
         now: Duration,
@@ -194,27 +192,15 @@ pub(crate) struct Claim {
     pub(crate) bridge: bool,
     pub(crate) max_qos: QoS,
     pub(crate) will: Option<LastWill>,
-    #[serde(default)]
     pub(crate) v5: Option<SessionSettings>,
-    #[serde(default)]
     pub(crate) now: Duration,
     // Only local bridge claims carry this identity. Keep it out of the inline
     // MQTT claim so ordinary entries in a mixed proposal batch stay small.
-    #[serde(default)]
     pub(crate) internal_bridge: Option<Box<BridgeState>>,
-    #[serde(default)]
     pub(crate) dynamic_security_revision: Option<u64>,
-    #[serde(default)]
     pub(crate) verdicts: Vec<ResolvedVerdict>,
-    // Keep this positional field when a custom policy follows.
-    #[serde(default)]
     pub(crate) username_verified: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) iot_authorization: Option<Box<IotAuthorization>>,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl Claim {
@@ -309,7 +295,6 @@ pub(crate) enum Operation {
     Disconnect {
         graceful: bool,
         now: Duration,
-        #[serde(default)]
         expiry: Option<u32>,
     },
     Subscribe(Vec<SubscriptionRequest>, Duration),
@@ -342,12 +327,6 @@ pub(crate) enum Operation {
     BridgeNotify(Publication),
     BridgeMid,
     BridgeRemove,
-    // Only used for bare dollar-root `/#` subscriptions. Preserve the
-    // retained replay (and packet IDs) of Subscribe in existing Raft logs.
-    SubscribeDollarRoot(Vec<SubscriptionRequest>, Duration),
-    // Only proposed when reserving a QoS 0 behind a lone expired flight.
-    // ReserveOutbound must retain its original apply semantics for WAL replay.
-    ReserveOutboundWithQos0Expiry(Duration),
     ReceiveBirth {
         publication: Publication,
         admitted_local: bool,
@@ -358,21 +337,12 @@ pub(crate) enum Operation {
         now: Duration,
         admitted: bool,
     },
-    // A bridge CONNACK changed what BridgeOnline admitted messages under
-    // while the handshake was pending. BridgeOnline keeps its resume meaning
-    // for WAL replay; old binaries cannot decode this command.
+    // Apply new send limits after a bridge is already online.
     BridgeConnack {
         max_qos: QoS,
         receive_maximum: Option<u16>,
     },
-    // A PUBREC for an id that was not in flight when proposed. Unlike
-    // `Ack(_, Received)`, which keeps marking a queued id received on WAL
-    // replay, it updates only in-flight messages (handle_pubrec.c). Old
-    // binaries cannot decode this command.
-    ReceivedInFlight(PacketId),
     Authorize(Vec<ResolvedVerdict>),
-    // Not readable by older binaries. Never reinterpret old single
-    // reservations, including those in EagerBatch.
     ReserveOutboundPrefix(OutboundPrefix),
     BridgeReleaseMid(PacketId),
     IotReceive(Publication, bool, Box<MqttScope>),
@@ -401,25 +371,10 @@ impl Operation {
         }
     }
 
-    pub(crate) fn subscribe(filters: Vec<SubscriptionRequest>, now: Duration) -> Self {
-        if filters.iter().any(|entry| {
-            entry.filter.starts_with('$')
-                && entry
-                    .filter
-                    .strip_suffix("/#")
-                    .is_some_and(|root| !root.contains('/'))
-        }) {
-            Self::SubscribeDollarRoot(filters, now)
-        } else {
-            Self::Subscribe(filters, now)
-        }
-    }
-
     pub(crate) fn needs_fence(&self) -> bool {
         matches!(
             self,
             Self::Subscribe(..)
-                | Self::SubscribeDollarRoot(..)
                 | Self::Unsubscribe(_)
                 | Self::IotLifecycleUnsubscribe(..)
                 | Self::BridgePrepare { .. }
@@ -441,7 +396,6 @@ impl Operation {
             | Self::IotLifecycleDisconnect { now, .. }
             | Self::IotLifecycleUnsubscribe(_, now)
             | Self::Subscribe(_, now)
-            | Self::SubscribeDollarRoot(_, now)
             | Self::Forward(_, now)
             | Self::IotForward(_, now, _)
             | Self::ForwardBirth { now, .. }
@@ -555,29 +509,18 @@ pub(crate) struct State {
     subscriptions: [usize; 2],
     retained: Retained,
     expirations: BTreeMap<(Duration, Epoch), Arc<str>>,
-    #[serde(default)]
     wills: BTreeMap<(Duration, Epoch), Arc<str>>,
-    #[serde(default, with = "persistence::dollar_roots")]
+    #[serde(skip)]
     dollar_roots: BTreeMap<Arc<str>, usize>,
-    #[serde(default)]
     retain_sweep: Option<Duration>,
-    #[serde(default)]
     pub(crate) sys: Sampler,
-    #[serde(default)]
     sys_counters: Values,
     #[serde(skip)]
     pub(crate) persistence_changes: u64,
-    #[serde(default)]
     pending_import: Option<PendingImport>,
-    #[serde(default)]
     dynamic_security: Option<DynamicPolicy>,
-    // MessagePack arrays cannot omit a field before an appended field.
-    #[serde(default)]
     limits: Option<ReloadableLimits>,
-    #[serde(default)]
     verdicts: VerdictCache,
-    // A MessagePack array cannot omit this field before storage_pressure.
-    #[serde(default)]
     pending_wills: VecDeque<PendingWill>,
     #[serde(skip)]
     pending_will_expiry: Option<Duration>,
@@ -585,24 +528,14 @@ pub(crate) struct State {
     pending_sessions: PendingSessions,
     #[serde(skip)]
     external_plugins: ExternalPlugins,
-    #[serde(default)]
     pub(crate) storage_pressure: BTreeSet<u64>,
-    #[serde(default)]
     queue_expiry: QueueExpiry,
-    // Append to the positional MessagePack snapshot; legacy snapshots end at queue_expiry.
-    #[serde(default)]
     pub(crate) clock: Option<Duration>,
-    #[serde(default)]
     clock_pending_losses: BTreeSet<u64>,
-    #[serde(default)]
     pub(crate) iot: Option<Box<mqx_iot::Store>>,
-    #[serde(default)]
     iot_connections: Option<Box<iot_connections::ConnectionHistory>>,
-    #[serde(default)]
     iot_lifecycle: BTreeMap<Epoch, iot_lifecycle::LifecycleSession>,
-    #[serde(default)]
     last_iot_epoch: Epoch,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     iot_authorizers: Option<Box<iot_authorizer::Grants>>,
 }
 
@@ -684,21 +617,16 @@ struct Session {
     filters: BTreeMap<Arc<str>, IndexedSubscription>,
     will: Option<Box<LastWill>>,
     expires: Option<Duration>,
-    #[serde(default)]
     v5: Option<SessionSettings>,
-    #[serde(default)]
     will_at: Option<Duration>,
-    #[serde(default)]
     internal_bridge: Option<Box<BridgeState>>,
     #[serde(skip)]
     clean_start: bool,
-    #[serde(default)]
     pending: VecDeque<PendingDelivery>,
     #[serde(skip)]
     pending_bytes: usize,
     #[serde(skip)]
     pending_deadlines: BTreeMap<Duration, usize>,
-    #[serde(default, skip_serializing_if = "is_false")]
     username_verified: bool,
 }
 
@@ -806,11 +734,8 @@ pub(crate) struct BridgeState {
 struct Subscription {
     qos: QoS,
     bridge: bool,
-    #[serde(default)]
     no_local: bool,
-    #[serde(default)]
     retain_as_published: bool,
-    #[serde(default)]
     identifier: u32,
 }
 
@@ -1183,20 +1108,6 @@ impl State {
         })
     }
 
-    // Choose the PUBREC command: an in-flight id applies the same under
-    // either, so only other ids need the command old binaries cannot replay.
-    pub(crate) fn pubrec(&self, lease: &Lease, id: PacketId) -> Operation {
-        if self
-            .claimed_session(lease)
-            .and_then(|s| s.inbox.as_ref())
-            .is_some_and(|inbox| inbox.in_flight(id))
-        {
-            Operation::Ack(id, Ack::Received)
-        } else {
-            Operation::ReceivedInFlight(id)
-        }
-    }
-
     pub(crate) fn has_outbound(&self, lease: &Lease) -> bool {
         self.claimed_session(lease)
             .and_then(|s| s.inbox.as_ref())
@@ -1235,12 +1146,7 @@ impl State {
         {
             return Some(Operation::ReserveOutboundPrefix(prefix));
         }
-        let operation = if session.internal_bridge.is_none() && inbox.expired_before_qos0(now) {
-            Operation::ReserveOutboundWithQos0Expiry(now)
-        } else {
-            Operation::ReserveOutbound(now)
-        };
-        Some(operation)
+        Some(Operation::ReserveOutbound(now))
     }
 
     fn claimed_session(&self, lease: &Lease) -> Option<&Session> {
@@ -1383,18 +1289,14 @@ impl State {
                 restored.pending_sessions.invalidate(id);
             }
         }
+        let saved_tick = restored.queue_expiry.at;
         restored.rebuild_queue_expiry();
+        // Preserve even a tick pointing at a delivery drained after scheduling it.
+        restored.queue_expiry.at = saved_tick;
         if let Some(limits) = &restored.limits {
             restored.config = Arc::new(restored.startup_config.with_reloadable_limits(limits));
         } else {
             restored.config = restored.startup_config.clone();
-        }
-        let undated_retained = restored.retained.restore_age();
-        if undated_retained || restored.retain_sweep.is_none() && restored.retained.has_messages() {
-            // Use the first committed expiry/visit time for undated legacy values.
-            restored.retain_sweep = Some(Duration::ZERO);
-        } else if !restored.retained.has_messages() {
-            restored.retain_sweep = None;
         }
         for (&id, text) in &restored.acl_text {
             if let Some(text) = text {
@@ -1584,11 +1486,7 @@ impl State {
                 Reply::NoChange
             }
             Command::Expire(now) => {
-                // Only standalone and the pre-clock portion of a Raft log
-                // can expire without a clock predecessor.
-                if self.clock.is_none() {
-                    self.expire(now, effects);
-                }
+                self.expire(now, effects);
                 Reply::NoChange
             }
             Command::AdvanceClock { previous, now } => {
@@ -1776,7 +1674,7 @@ impl State {
                 break;
             }
             let id = id.clone();
-            let will = self.take_will(&id);
+            let will = self.take_will(&id, now);
             self.remove_session(&id);
             if let Some(will) = will {
                 self.publish_will(will, now, effects);
@@ -1789,7 +1687,7 @@ impl State {
                 break;
             }
             let id = id.clone();
-            if let Some(will) = self.take_will(&id) {
+            if let Some(will) = self.take_will(&id, now) {
                 self.publish_will(will, now, effects);
             }
         }
@@ -1808,19 +1706,10 @@ impl State {
     }
 
     fn rebuild_queue_expiry(&mut self) {
-        // The saved tick can still name a drained payload. Keep it for
-        // deterministic replay; only legacy snapshots need a new minimum.
-        let saved_deadline = self.queue_expiry.at;
         let mut expiry = QueueExpiry::default();
         for session in self.sessions.values_mut() {
-            if let Some(inbox) = &mut session.inbox {
-                inbox.restore_expiry();
-            }
             session.rebuild_pending_index();
             expiry.update(session);
-        }
-        if !expiry.sessions.is_empty() && saved_deadline.is_some() {
-            expiry.at = saved_deadline;
         }
         self.queue_expiry = expiry;
     }
@@ -1856,35 +1745,25 @@ impl State {
                 self.queue_expiry.update(session);
                 continue;
             }
-            let needs_age = session
-                .pending
-                .front()
-                .is_some_and(|pending| pending.packet.message.broker_expires.is_none());
             let mut first = true;
             let mut first_expired = false;
-            session.pending.retain_mut(|pending| {
-                let message = &mut pending.packet.message;
-                let undated = message.broker_expires.is_none();
-                let expired = expire_queued_message(message, now);
+            session.pending.retain(|pending| {
+                let message = &pending.packet.message;
+                let expired = message.expired(now);
                 if std::mem::take(&mut first) {
                     first_expired = expired;
                 }
-                if expired || undated {
-                    let at = queue_message_expiry(message);
+                if expired {
                     Session::remove_pending_deadline(
                         &mut session.pending_deadlines,
-                        if undated { Duration::ZERO } else { at },
+                        queue_message_expiry(message),
                     );
-                    if expired {
-                        let bytes = message.payload.len();
-                        debug_assert!(
-                            session.pending_bytes >= bytes,
-                            "queued payload must be accounted for"
-                        );
-                        session.pending_bytes = session.pending_bytes.saturating_sub(bytes);
-                    } else {
-                        increment_index_count(session.pending_deadlines.entry(at).or_default());
-                    }
+                    let bytes = message.payload.len();
+                    debug_assert!(
+                        session.pending_bytes >= bytes,
+                        "queued payload must be accounted for"
+                    );
+                    session.pending_bytes -= bytes;
                 }
                 !expired
             });
@@ -1908,7 +1787,7 @@ impl State {
             }
             if session.pending.is_empty() {
                 self.pending_sessions.remove(&id);
-            } else if first_expired || needs_age {
+            } else if first_expired {
                 self.pending_sessions.invalidate(&id);
             }
             self.queue_expiry.update(session);
@@ -1932,13 +1811,8 @@ impl State {
         }
     }
 
-    fn store_retained(
-        &mut self,
-        message: &Arc<Message>,
-        now: Duration,
-        stored_at: Option<Duration>,
-    ) {
-        self.retained.store(message, Some(stored_at.unwrap_or(now)));
+    fn store_retained(&mut self, message: &Arc<Message>, now: Duration) {
+        self.retained.store(message);
         if self.retained.has_messages() {
             if self.retain_sweep.is_none() {
                 self.retain_sweep = Some(now.saturating_add(self.retained_sweep_interval()));
@@ -1948,7 +1822,7 @@ impl State {
         }
     }
 
-    fn take_will(&mut self, id: &Arc<str>) -> Option<PendingWill> {
+    fn take_will(&mut self, id: &Arc<str>, now: Duration) -> Option<PendingWill> {
         let session = self.sessions.get_mut(id).unwrap();
         if let Some(at) = session.will_at.take() {
             self.wills.remove(&(at, session.epoch));
@@ -1963,7 +1837,7 @@ impl State {
                 properties,
                 expiry,
                 internal_bridge: session.internal_bridge.is_some(),
-                published_at: None,
+                published_at: now,
             }
         })
     }
@@ -1983,7 +1857,7 @@ impl State {
                 .saturating_add(Duration::from_secs(u64::from(delay)));
             session.will_at = Some(at);
             self.wills.insert((at, session.epoch), id.clone());
-        } else if let Some(will) = self.take_will(&id).filter(|_| !graceful) {
+        } else if let Some(will) = self.take_will(&id, now).filter(|_| !graceful) {
             self.publish_will(will, now, effects);
         }
         if !persistent {
@@ -2156,7 +2030,7 @@ impl State {
                 self.lifecycle_disconnect(&id, claim.now, LifecycleEnd::Duplicate, effects);
             }
             present = !claim.clean_start && persistent && !expired;
-            let will = self.take_will(&id);
+            let will = self.take_will(&id, claim.now);
             if !present {
                 self.remove_session(&id);
             } else if let Some(previous) = self.sessions.get_mut(&id)
@@ -2338,7 +2212,6 @@ impl State {
             | Operation::Release(..)
             | Operation::NextOutbound(_)
             | Operation::ReserveOutbound(_)
-            | Operation::ReserveOutboundWithQos0Expiry(_)
             | Operation::BridgePrepare { .. }
             | Operation::BridgeOnline { .. } => true,
             _ => false,
@@ -2398,7 +2271,6 @@ impl State {
             }
             operation => operation,
         };
-        let check_root_leaf = matches!(&operation, Operation::SubscribeDollarRoot(..));
         match operation {
             Operation::Disconnect {
                 graceful,
@@ -2499,7 +2371,7 @@ impl State {
                 if bridge.lazy {
                     effects.push(Effect::BridgeOffline(session.epoch));
                 }
-                if let Some(will) = self.take_will(&lease.id)
+                if let Some(will) = self.take_will(&lease.id, now)
                     && !graceful
                 {
                     self.publish_will(will, now, effects);
@@ -2528,7 +2400,8 @@ impl State {
                 self.remove_session(&lease.id);
                 Reply::NoChange
             }
-            Operation::Subscribe(filters, _) | Operation::SubscribeDollarRoot(filters, _) => {
+            Operation::Subscribe(filters, _) => {
+                let check_root_leaf = session.internal_bridge.is_none();
                 let reply = self.subscribe(&lease.id, filters, context, check_root_leaf, effects);
                 // handle_subscribe.c: handle__subscribe counts once per packet.
                 self.persistence_changes += u64::from(matches!(reply, Reply::Subscribed(_)));
@@ -2745,26 +2618,17 @@ impl State {
                 self.log_iot_publish_result(&lease.id, &reply, context.now);
                 reply
             }
-            Operation::Ack(..) | Operation::ReceivedInFlight(_) => {
+            Operation::Ack(id, ack) => {
                 let Some(inbox) = &mut session.inbox else {
                     return Reply::LocalInbox;
                 };
-                let nonce = match operation {
-                    Operation::Ack(id, Ack::Acknowledged)
-                        if session.publisher.device_target.is_some() =>
-                    {
-                        inbox.iot_direct_nonce(id)
-                    }
-                    _ => None,
+                let nonce = if ack == Ack::Acknowledged && session.publisher.device_target.is_some()
+                {
+                    inbox.iot_direct_nonce(id)
+                } else {
+                    None
                 };
-                let (ack, acknowledged) = match operation {
-                    Operation::Ack(id, ack) => (ack, inbox.replay_ack(id, ack, &self.config)),
-                    Operation::ReceivedInFlight(id) => {
-                        (Ack::Received, inbox.ack(id, Ack::Received, &self.config))
-                    }
-                    _ => unreachable!(),
-                };
-                if acknowledged {
+                if inbox.ack(id, ack, &self.config) {
                     if let Some(nonce) = nonce {
                         effects.push(Effect::IotDirectAck(nonce));
                     }
@@ -2786,11 +2650,11 @@ impl State {
                 }
                 Reply::Outbound(inbox.next_outbound(&self.config, now))
             }
-            Operation::ReserveOutbound(now) | Operation::ReserveOutboundWithQos0Expiry(now) => {
+            Operation::ReserveOutbound(now) => {
                 let Some(inbox) = &mut session.inbox else {
                     return Reply::LocalInbox;
                 };
-                if matches!(operation, Operation::ReserveOutboundWithQos0Expiry(_)) {
+                if session.internal_bridge.is_none() {
                     inbox.expire_before_qos0(now);
                 }
                 if let Some(packet) = inbox.next_outbound(&self.config, now) {
@@ -3063,11 +2927,11 @@ impl State {
     }
 
     // context.c: context__send_will checks ACL write at publication time.
-    fn publish_will(&mut self, mut will: PendingWill, now: Duration, effects: &mut Vec<Effect>) {
+    fn publish_will(&mut self, will: PendingWill, now: Duration, effects: &mut Vec<Effect>) {
         let decision = will.check(self.acl_at(VerdictContext::new(now)));
         match decision {
             AclDecision::Allow => {
-                self.publish(will.into_message(now), now, effects);
+                self.publish(will.into_message(), now, effects);
             }
             AclDecision::Missing(key) => {
                 if self.pending_wills.is_empty() {
@@ -3076,7 +2940,6 @@ impl State {
                         keys: vec![key],
                     });
                 }
-                will.published_at = Some(now);
                 let at = will.deadline();
                 self.pending_will_expiry =
                     Some(self.pending_will_expiry.map_or(at, |old| old.min(at)));
@@ -3104,15 +2967,11 @@ impl State {
 
     fn publish_routed(
         &mut self,
-        mut message: Arc<Message>,
+        message: Arc<Message>,
         context: VerdictContext<'_>,
         effects: &mut Vec<Effect>,
         shadow: bool,
     ) -> bool {
-        // Old log entries can forward a Message directly rather than a Publication.
-        if message.broker_expires.is_none() {
-            Arc::make_mut(&mut message).cap_age(context.now);
-        }
         if message.expired(context.now) {
             return false;
         }
@@ -3168,7 +3027,7 @@ impl State {
         if message.retain && (!storage_pressure || message.payload.is_empty()) {
             // retain.c: retain__store counts writes and clears outside $SYS.
             self.persistence_changes += u64::from(!topic.starts_with("$SYS"));
-            self.store_retained(&message, context.now, Some(context.now));
+            self.store_retained(&message, context.now);
         }
         matched
     }
@@ -3181,22 +3040,19 @@ struct PendingWill {
     properties: Vec<PublishProperty>,
     expiry: u32,
     internal_bridge: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    published_at: Option<Duration>,
+    published_at: Duration,
 }
 
 impl PendingWill {
     fn deadline(&self) -> Duration {
-        let Some(start) = self.published_at else {
-            return Duration::ZERO;
-        };
+        let start = self.published_at;
         let cap = start.saturating_add(crate::inbox::MAX_MESSAGE_AGE);
         Message::expiry(Duration::from_secs(start.as_secs()), self.expiry)
             .map_or(cap, |at| cap.min(at.saturating_add(Duration::from_secs(1))))
     }
 
     fn expired(&self, now: Duration) -> bool {
-        self.published_at.is_some() && self.deadline() <= now
+        self.deadline() <= now
     }
 
     fn check(&self, acl: Acls<'_>) -> AclDecision {
@@ -3209,8 +3065,8 @@ impl PendingWill {
         }
     }
 
-    fn into_message(self, now: Duration) -> Arc<Message> {
-        let now = self.published_at.unwrap_or(now);
+    fn into_message(self) -> Arc<Message> {
+        let now = self.published_at;
         Message {
             source: self.source,
             topic: self.packet.topic.into_boxed_str(),
@@ -3985,11 +3841,7 @@ mod tests {
         assert!(restored.retained.get("offline/will").is_none());
         assert_eq!(restored.next_expiry(), Some(seconds(105)));
 
-        for stale in [
-            advance(None, 10_000),
-            advance(Some(100), 99),
-            Command::Expire(seconds(10_000)),
-        ] {
+        for stale in [advance(None, 10_000), advance(Some(100), 99)] {
             assert!(restored.apply(stale).effects.is_empty());
             assert_eq!(restored.clock, Some(seconds(100)));
             assert_eq!(restored.next_expiry(), Some(seconds(105)));
@@ -4131,7 +3983,7 @@ mod tests {
                 state
                     .apply(Command::Act(
                         lease.clone(),
-                        Operation::subscribe(
+                        Operation::Subscribe(
                             vec![SubscriptionRequest::legacy((
                                 filter.into(),
                                 QoS::AtLeastOnce
@@ -4346,25 +4198,27 @@ mod tests {
             Offer::Queued
         );
 
-        for (saved, expected) in [(Some(hours(1)), hours(1)), (None, hours(2))] {
-            state.queue_expiry.at = saved;
-            let bytes = state.snapshot();
-            let mut restored = State::new(config.clone());
-            restored.restore(&bytes).unwrap();
-            assert_eq!(restored.queue_expiry.at, Some(expected));
-            assert_eq!(
-                restored.queue_expiry.sessions,
-                BTreeMap::from([("inbox".into(), hours(4)), ("pending".into(), hours(2))])
-            );
-            if saved.is_some() {
-                assert_eq!(restored.snapshot(), bytes);
-                restored.apply(Command::Expire(hours(1)));
-                assert_eq!(restored.queue_expiry.at, Some(hours(2)));
-            }
-            restored.apply(Command::Expire(hours(2)));
-            assert_eq!(restored.sessions["pending"].pending.len(), 1);
-            assert_eq!(restored.queue_expiry.at, Some(hours(3)));
-        }
+        state.queue_expiry.at = Some(hours(1));
+        let bytes = state.snapshot();
+        let mut restored = State::new(config);
+        restored.restore(&bytes).unwrap();
+        assert_eq!(restored.queue_expiry.at, Some(hours(1)));
+        assert_eq!(
+            restored.queue_expiry.sessions,
+            BTreeMap::from([("inbox".into(), hours(4)), ("pending".into(), hours(2))])
+        );
+        assert_eq!(restored.snapshot(), bytes);
+        restored.apply(Command::AdvanceClock {
+            previous: None,
+            now: hours(1),
+        });
+        assert_eq!(restored.queue_expiry.at, Some(hours(2)));
+        restored.apply(Command::AdvanceClock {
+            previous: Some(hours(1)),
+            now: hours(2),
+        });
+        assert_eq!(restored.sessions["pending"].pending.len(), 1);
+        assert_eq!(restored.queue_expiry.at, Some(hours(3)));
     }
 
     #[test]
@@ -4380,7 +4234,7 @@ mod tests {
             ..retained_test_message("queue", None)
         });
         let other = Arc::new((*message).clone());
-        state.store_retained(&message, Duration::ZERO, Some(Duration::ZERO));
+        state.store_retained(&message, Duration::ZERO);
         for n in 0..=FANOUT {
             let id: Arc<str> = format!("subscriber-{n:02}").into();
             assert!(matches!(
@@ -4494,7 +4348,7 @@ mod tests {
     }
 
     #[test]
-    fn session_snapshot_restores_will_and_bridge_with_or_without_new_fields() {
+    fn session_snapshot_restores_optional_will_and_bridge() {
         let mut state = State::new(Arc::new(BrokerConfig::default()));
         for (id, optional_state) in [("plain", false), ("bridge", true)] {
             let id: Arc<str> = id.into();
@@ -4519,36 +4373,20 @@ mod tests {
             };
             request.bridge = bridge.is_some();
             request.internal_bridge = bridge.clone().map(Box::new);
+            request.username_verified = optional_state;
             assert!(matches!(state.apply(connect).reply, Reply::Claimed { .. }));
 
             let session = &state.sessions[&id];
-            // Raft's compact array before boxing, with an empty pending queue omitted.
-            let legacy = rmp_serde::to_vec(&(
-                &session.publisher,
-                session.epoch,
-                session.owner,
-                session.bridge,
-                session.max_qos,
-                &session.inbox,
-                &session.filters,
-                will,
-                session.expires,
-                &session.v5,
-                session.will_at,
-                bridge,
-            ))
-            .unwrap();
             let current = rmp_serde::to_vec(session).unwrap();
             assert_eq!(
                 &rmp_serde::from_slice::<Session>(&current).unwrap(),
                 session
             );
-            assert_eq!(&rmp_serde::from_slice::<Session>(&legacy).unwrap(), session);
         }
     }
 
     #[test]
-    fn shared_group_keeps_legacy_snapshot_order_through_rotation_and_churn() {
+    fn shared_group_keeps_snapshot_order_through_rotation_and_churn() {
         const FILTER: &str = "$share/work/topic";
         let config = Arc::new(BrokerConfig::default());
         let mut state = State::new(config.clone());
@@ -4614,7 +4452,7 @@ mod tests {
                     retain: false,
                     properties: Vec::new(),
                     expires: None,
-                    broker_expires: None,
+                    broker_expires: Some(crate::inbox::MAX_MESSAGE_AGE),
                 }),
                 Duration::ZERO,
                 &mut effects,
@@ -4625,30 +4463,20 @@ mod tests {
         assert!(publish(&mut state).is_empty()); // denied, no fallback
         subscribe(&mut state, live, 7); // replacing the new head must not move it
 
-        let subscription = |identifier| Subscription {
-            qos: QoS::AtMostOnce,
-            bridge: false,
-            no_local: false,
-            retain_as_published: false,
-            identifier,
-        };
         let key = SharedKey {
             name: "work".into(),
             filter: "topic".into(),
         };
         let group = &state.groups[&key];
-        let legacy = rmp_serde::to_vec(&(
-            group.order,
-            VecDeque::from([
-                (live.id.clone(), subscription(7)),
-                (offline.id.clone(), subscription(0)),
-                (denied.id.clone(), subscription(0)),
-            ]),
-        ))
-        .unwrap();
-        assert_eq!(rmp_serde::to_vec(group).unwrap(), legacy);
-        let decoded: SharedGroup = rmp_serde::from_slice(&legacy).unwrap();
-        assert_eq!(rmp_serde::to_vec(&decoded).unwrap(), legacy);
+        let bytes = rmp_serde::to_vec(group).unwrap();
+        let decoded: SharedGroup = rmp_serde::from_slice(&bytes).unwrap();
+        assert!(
+            decoded
+                .members
+                .keys()
+                .eq([&live.id, &offline.id, &denied.id])
+        );
+        assert_eq!(decoded.members[&live.id].identifier, 7);
 
         let mut restored = State::new(config);
         restored.restore(&state.snapshot()).unwrap();
@@ -4853,7 +4681,7 @@ mod tests {
                     retain: true,
                     properties: Vec::new(),
                     expires: None,
-                    broker_expires: None,
+                    broker_expires: Some(crate::inbox::MAX_MESSAGE_AGE),
                 }),
                 Duration::ZERO,
                 &mut effects,
@@ -4943,7 +4771,7 @@ mod tests {
     }
 
     #[test]
-    fn outbound_prefix_is_lease_fenced_and_replays_without_the_startup_gate() {
+    fn outbound_prefix_is_lease_fenced_and_replays_after_restore() {
         let mut state = State::new(Arc::new(BrokerConfig::default()));
         let owner = |node| Owner {
             node,
@@ -5002,7 +4830,7 @@ mod tests {
             retain: false,
             properties: Vec::new(),
             expires: None,
-            broker_expires: None,
+            broker_expires: Some(crate::inbox::MAX_MESSAGE_AGE),
         });
         for _ in 0..2 {
             state.publish(packet.clone(), Duration::ZERO, &mut Vec::new());
@@ -5190,7 +5018,7 @@ mod tests {
             let effects = state
                 .apply(Command::Act(
                     lease.clone(),
-                    Operation::subscribe(
+                    Operation::Subscribe(
                         vec![SubscriptionRequest::legacy((
                             "$SYS/#".into(),
                             QoS::AtMostOnce,
@@ -5289,60 +5117,6 @@ mod tests {
     }
 
     #[test]
-    fn raft_legacy_retained_uses_saved_dates_and_only_seeds_undated_values_once() {
-        use crate::inbox::MAX_MESSAGE_AGE;
-
-        let config = Arc::new(BrokerConfig::default());
-        let saved_at = Duration::from_secs(13);
-        let mut legacy = State::new(config.clone());
-        legacy.retained.store(
-            &Arc::new(retained_test_message("dated", None)),
-            Some(saved_at),
-        );
-        legacy
-            .retained
-            .store(&Arc::new(retained_test_message("undated", None)), None);
-
-        let mut state = State::new(config.clone());
-        state.restore(&legacy.snapshot()).unwrap();
-        let first_expire = saved_at + MAX_MESSAGE_AGE;
-        assert_eq!(state.next_expiry(), Some(Duration::ZERO));
-        assert!(!state.retained.inspect(
-            "dated",
-            saved_at,
-            false,
-            None,
-            |_| false,
-            |message| {
-                assert_eq!(message.broker_expires, Some(first_expire));
-                false
-            }
-        ));
-        assert!(state.retained.inspect(
-            "dated",
-            first_expire,
-            false,
-            None,
-            |_| false,
-            |_| { panic!("dated legacy values must use the saved clock before the first sweep") }
-        ));
-        state.apply(Command::Expire(first_expire));
-
-        let mut restored = State::new(config);
-        restored.restore(&state.snapshot()).unwrap();
-        for state in [&mut state, &mut restored] {
-            let deadline = first_expire + MAX_MESSAGE_AGE;
-            assert_eq!(state.retained.count(), 1);
-            state.retained.for_each(|message| {
-                assert_eq!(message.topic.as_ref(), "undated");
-                assert_eq!(message.broker_expires, Some(deadline));
-            });
-            state.apply(Command::Expire(deadline));
-            assert_eq!(state.retained.count(), 0);
-        }
-    }
-
-    #[test]
     fn replay_preserves_epochs_qos2_retention_and_inbox_state() {
         let acl = Bytes::from_static(b"topic readwrite topic/#\n");
         let config = Arc::new(BrokerConfig {
@@ -5405,7 +5179,10 @@ mod tests {
                 publisher,
                 Operation::Release(PacketId::new(26).unwrap(), Duration::ZERO),
             ),
-            Command::Expire(Duration::from_secs(5)),
+            Command::AdvanceClock {
+                previous: None,
+                now: Duration::from_secs(5),
+            },
             claim(subscriber.id.clone(), false),
             Command::Act(subscriber, Operation::Unsubscribe(vec!["topic/#".into()])),
             Command::Act(new_owner.clone(), Operation::NextOutbound(Duration::ZERO)),
@@ -5421,11 +5198,15 @@ mod tests {
                     expiry: None,
                 },
             ),
-            Command::Expire(Duration::from_secs(40)),
+            Command::AdvanceClock {
+                previous: Some(Duration::from_secs(5)),
+                now: Duration::from_secs(40),
+            },
         ];
         for (index, command) in commands.into_iter().enumerate() {
             let outcome = left.apply(command.clone());
-            assert_eq!(outcome, right.apply(command));
+            let bytes = rmp_serde::to_vec(&command).unwrap();
+            assert_eq!(outcome, right.apply(rmp_serde::from_slice(&bytes).unwrap()));
             if index == 9 {
                 assert_eq!(outcome.reply, Reply::Stale);
             }
@@ -5439,11 +5220,9 @@ mod tests {
         assert_eq!(left.sessions.len(), 1);
     }
 
-    // lib/handle_pubrec.c: PUBREC for a queued id. Historical `Ack` entries
-    // keep marking the queued message received on replay; the new command
-    // leaves it to be sent once promoted, as Mosquitto does.
+    // lib/handle_pubrec.c: a PUBREC for a queued id must leave it unsent.
     #[test]
-    fn pubrec_for_a_queued_id_keeps_the_meaning_of_each_command() {
+    fn replayed_pubrec_leaves_a_queued_message_unsent_until_promotion() {
         let config = Arc::new(BrokerConfig {
             max_inflight_messages: 1,
             ..BrokerConfig::default()
@@ -5469,56 +5248,44 @@ mod tests {
             retain: false,
             properties: Vec::new(),
             expires: None,
-            broker_expires: None,
+            broker_expires: Some(crate::inbox::MAX_MESSAGE_AGE),
         });
         let act = |operation| Command::Act(subscriber.clone(), operation);
-        for (pubrec, resent) in [
-            (Operation::Ack(queued, Ack::Received), false),
-            (Operation::ReceivedInFlight(queued), true),
+        let mut state = State::new(config);
+        for command in [
+            claim(subscriber.id.clone(), false),
+            act(Operation::Subscribe(
+                vec![SubscriptionRequest::legacy((
+                    "topic".into(),
+                    QoS::ExactlyOnce,
+                ))],
+                Duration::ZERO,
+            )),
+            act(Operation::Forward(message.clone(), Duration::ZERO)),
+            act(Operation::Forward(message, Duration::ZERO)),
+            act(Operation::NextOutbound(Duration::ZERO)),
         ] {
-            let mut state = State::new(config.clone());
-            for command in [
-                claim(subscriber.id.clone(), false),
-                act(Operation::Subscribe(
-                    vec![SubscriptionRequest::legacy((
-                        "topic".into(),
-                        QoS::ExactlyOnce,
-                    ))],
-                    Duration::ZERO,
-                )),
-                act(Operation::Forward(message.clone(), Duration::ZERO)),
-                act(Operation::Forward(message.clone(), Duration::ZERO)),
-                act(Operation::NextOutbound(Duration::ZERO)),
-            ] {
-                state.apply(command);
-            }
-            assert!(matches!(
-                state.pubrec(&subscriber, first),
-                Operation::Ack(id, Ack::Received) if id == first
-            ));
-            assert!(matches!(
-                state.pubrec(&subscriber, queued),
-                Operation::ReceivedInFlight(id) if id == queued
-            ));
-            for command in [
-                act(pubrec),
-                act(Operation::Ack(first, Ack::Received)),
-                act(Operation::Ack(first, Ack::Completed)),
-            ] {
-                assert_eq!(state.apply(command).reply, Reply::NoChange);
-            }
-            let next = state.apply(act(Operation::NextOutbound(Duration::ZERO)));
-            assert_eq!(
-                matches!(
-                    next.reply,
-                    Reply::Outbound(Some(Outbound::Publish { id: Some(id), dup: false, .. }))
-                        if id == queued
-                ),
-                resent,
-                "{:?}",
-                next.reply
-            );
+            state.apply(command);
         }
+        for command in [
+            act(Operation::Ack(queued, Ack::Received)),
+            act(Operation::Ack(first, Ack::Received)),
+            act(Operation::Ack(first, Ack::Completed)),
+        ] {
+            let bytes = rmp_serde::to_vec(&command).unwrap();
+            let command = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(state.apply(command).reply, Reply::NoChange);
+        }
+        let next = state.apply(act(Operation::NextOutbound(Duration::ZERO)));
+        assert!(
+            matches!(
+                next.reply,
+                Reply::Outbound(Some(Outbound::Publish { id: Some(id), dup: false, .. }))
+                    if id == queued
+            ),
+            "{:?}",
+            next.reply
+        );
     }
 
     #[test]
@@ -5741,7 +5508,7 @@ mod tests {
                     6 => Command::Act(lease, Operation::NextOutbound(now)),
                     7 => Command::Act(lease, Operation::Ack(mid, Ack::Acknowledged)),
                     8 => Command::Act(lease, Operation::Disconnect { graceful: value % 2 == 0, now, expiry: None }),
-                    9 => Command::Expire(now),
+                    9 => Command::AdvanceClock { previous: a.clock, now },
                     10 => Command::SetAcl {
                         security: 1, initial: false,
                         text: Some(Bytes::from_static(if value % 2 == 0 { b"topic readwrite #\n" } else { b"topic readwrite a/#\n" })),

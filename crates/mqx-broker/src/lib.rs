@@ -82,8 +82,6 @@ pub struct BrokerConfig {
     pub global_max_connections: usize,
     pub global_max_clients: usize,
     pub connection_messages: bool,
-    /// Emit guarded replay-window commands only after all replicas can read them.
-    pub cluster_qos1_replay_batch: bool,
     /// Global plugin callbacks also receive publications from outgoing bridges.
     pub sparkplug_aware: bool,
     /// Local AWS IoT scope (region, account). Keep unset for ordinary MQTT.
@@ -104,7 +102,6 @@ pub struct ReloadableLimits {
     pub upgrade_outgoing_qos: bool,
     pub allow_duplicate_messages: bool,
     pub clientid_prefixes: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain_max_age: Option<Duration>,
 }
 
@@ -146,7 +143,6 @@ impl BrokerConfig {
             global_max_connections: self.global_max_connections,
             global_max_clients: self.global_max_clients,
             connection_messages: self.connection_messages,
-            cluster_qos1_replay_batch: self.cluster_qos1_replay_batch,
             sparkplug_aware: self.sparkplug_aware,
             iot: self.iot.clone(),
             iot_logging: self.iot_logging.clone(),
@@ -181,7 +177,6 @@ impl Default for BrokerConfig {
             global_max_connections: 0,
             global_max_clients: 0,
             connection_messages: true,
-            cluster_qos1_replay_batch: false,
             sparkplug_aware: false,
             iot: None,
             iot_logging: None,

@@ -59,6 +59,8 @@ use crate::{
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_WINDOW: usize = 256;
 const HEALTHY_RECOVERY_SWEEP: Duration = Duration::from_secs(30);
+// MessagePack nil distinguishes a plain join from bootstrap peers or an empty recovery header.
+const JOIN_IDENTITY: &[u8] = b"\xc0";
 pub(crate) type Leadership = LeaderIdOf<Types>;
 pub(crate) type LogId = LogIdOf<Types>;
 type WriteResponse = Result<Option<Bytes>, String>;
@@ -225,11 +227,6 @@ impl<S: StateMachine> Cluster<S> {
     ) -> Result<Self, ClusterError> {
         let raft_config = Arc::new(config.raft_config()?);
         version::check_app::<S>("application write", S::WRITE_VERSION)?;
-        if config.state_format == 1 && S::WRITE_VERSION != 1 {
-            return Err(ClusterError::InvalidConfig(
-                "legacy state format requires application write version 1".into(),
-            ));
-        }
         let listener = TcpListener::bind(config.raft_addr).await?;
         let ClusterConfig {
             node_id,
@@ -240,7 +237,6 @@ impl<S: StateMachine> Cluster<S> {
             peers,
             join,
             membership_generation,
-            state_format,
             auto_recover,
             auto_recover_timeout,
             heartbeat_interval,
@@ -279,7 +275,7 @@ impl<S: StateMachine> Cluster<S> {
                 // RaftLog acquires its WAL lock and starts writing in one call.
                 // The outer lock also fences plain nodes so we can safely make
                 // space and resolve any switch journal before entering that call.
-                let lock = survivor::lock(&data_dir, true)?;
+                let lock = survivor::lock(&data_dir)?;
                 at_rest::check_or_init(&data_dir, storage_key.as_ref())?;
                 if storage_key.is_none() {
                     Switch::recover(&data_dir, auto_recover.then_some(node_id))?;
@@ -319,13 +315,8 @@ impl<S: StateMachine> Cluster<S> {
                 }
                 let storage = Storage::start(data_dir.clone(), storage_reserve, read_space);
                 let recover = |error| unusable_state(&data_dir, node_id, auto_recover, error);
-                let wal = Wal::open(
-                    &data_dir.join("wal"),
-                    max_append_size,
-                    state_format,
-                    storage_key.clone(),
-                )
-                .map_err(|error| recover(error.into()))?;
+                let wal = Wal::open(&data_dir.join("wal"), max_append_size, storage_key.clone())
+                    .map_err(|error| recover(error.into()))?;
                 // The WAL lock fences both recovery-enabled and plain nodes.
                 // Unlink only uncommitted staging files and never archive live
                 // state if cleanup itself fails.
@@ -340,17 +331,12 @@ impl<S: StateMachine> Cluster<S> {
                         &wal,
                         auto_recover,
                     )?;
-                    if record.is_some() && state_format != 2 {
-                        return Err(ClusterError::InvalidConfig(
-                            "a recovery incarnation requires 'cluster_state_format 2'".into(),
-                        ));
-                    }
                     Ok((
                         initial,
                         digest,
                         existing,
                         record,
-                        Store::open(state_machine, data_dir.clone(), state_format, storage_key)?,
+                        Store::open(state_machine, data_dir.clone(), storage_key)?,
                     ))
                 })();
                 let (initial, digest, existing, record, store) = match loaded {
@@ -569,7 +555,7 @@ impl<S: StateMachine> Cluster<S> {
                 }
             }
         }
-        if existing && state_format == 2 && cluster.0.core.probe_retired().await {
+        if existing && cluster.0.core.probe_retired().await {
             cluster.0.core.retire().await?;
             let _ = cluster.shutdown().await;
             return Err(ClusterError::Removed(node_id));
@@ -584,11 +570,7 @@ impl<S: StateMachine> Cluster<S> {
     ///
     /// The encoded command must fit in `ClusterConfig::max_command_size`.
     pub async fn submit(&self, command: S::Command) -> Result<S::Response, ClusterError> {
-        let body = encode_command::<S>(
-            command,
-            self.0.core.mesh.endpoint.limits.command,
-            self.0.core.store.format,
-        )?;
+        let body = encode_command::<S>(command, self.0.core.mesh.endpoint.limits.command)?;
         let core = &self.0.core;
         let deadline = Instant::now() + core.request_timeout;
         let mut hint = None;
@@ -636,11 +618,7 @@ impl<S: StateMachine> Cluster<S> {
     ) -> Result<Option<S::Response>, ClusterError> {
         let core = &self.0.core;
         core.check_running()?;
-        let body = encode_command::<S>(
-            command,
-            core.mesh.endpoint.limits.command,
-            core.store.format,
-        )?;
+        let body = encode_command::<S>(command, core.mesh.endpoint.limits.command)?;
         let deadline = Instant::now() + core.request_timeout;
         match core.write_local(body, deadline).await? {
             Route::Value(response) => decode_response(response).map(Some),
@@ -781,7 +759,6 @@ impl<S: StateMachine> Cluster<S> {
             stop: core.mesh.stop.subscribe(),
             restart: core.restart.subscribe(),
             leader: Arc::new(move || weak.upgrade().and_then(|core| core.current_leader())),
-            dynamic: core.store.format == 2,
         }
     }
 
@@ -1086,10 +1063,7 @@ impl<S: StateMachine> Core<S> {
                         changed
                     });
                 }
-                if self.store.format == 2
-                    && self.mesh.endpoint.recovery_timeout().is_none()
-                    && Instant::now() >= next_probe
-                {
+                if self.mesh.endpoint.recovery_timeout().is_none() && Instant::now() >= next_probe {
                     next_probe =
                         Instant::now() + self.lease_interval.max(Duration::from_millis(200));
                     if self.probe_retired().await {
@@ -1552,7 +1526,7 @@ impl<S: StateMachine> Core<S> {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
-            if self.store.format != 2 || self.leadership().is_none() {
+            if self.leadership().is_none() {
                 continue;
             }
             let error = match timeout(self.request_timeout, self.reconcile()).await {
@@ -1976,7 +1950,7 @@ impl<S: StateMachine> Core<S> {
         self: Arc<Self>,
         listener: TcpListener,
         mut wal: Wal,
-        _lock: Option<File>,
+        _lock: File,
         storage: Storage<impl Fn(&Path) -> io::Result<Space> + Send + 'static>,
     ) -> Result<(), ClusterError> {
         let mut stop = self.mesh.stop.subscribe();
@@ -2339,6 +2313,9 @@ impl<S: StateMachine> Core<S> {
             Op::Incarnation => timeout_at(deadline, async {
                 let endpoint = &self.mesh.endpoint;
                 let request: ProbeRequest = endpoint.limits.read_control(&mut stream).await?;
+                if !request.reuse_digest {
+                    return Err(invalid_data("unsupported cluster recovery probe"));
+                }
                 endpoint.observe_recovery_timeout(from, request.timeout);
                 let mut probe = self.incarnation_probe(Some(from));
                 if request.repair && probe.learner_at.is_some() {
@@ -2545,16 +2522,8 @@ impl<S: StateMachine> Core<S> {
                 let request: AppendEntriesRequest<Types> = decode(frame)?;
                 check_vote_sender(request.vote, from)?;
                 for entry in &request.entries {
-                    match &entry.payload {
-                        EntryPayloadOf::<Types>::Normal(Command::App(body)) => {
-                            version::command_version::<S>(body).map_err(invalid_data)?;
-                        }
-                        EntryPayloadOf::<Types>::Normal(Command::Desired(_))
-                            if self.store.format == 1 =>
-                        {
-                            return Err(invalid_data("dynamic membership requires state format 2"));
-                        }
-                        _ => {}
+                    if let EntryPayloadOf::<Types>::Normal(Command::App(body)) = &entry.payload {
+                        version::command_version::<S>(body).map_err(invalid_data)?;
                     }
                 }
                 let result = self
@@ -2736,35 +2705,37 @@ fn load_identity(
             if prior_id != node_id {
                 return Err(unusable("data directory belongs to another node ID".into()));
             }
-            match version {
-                1 => Ok((
+            if version != IDENTITY_VERSION {
+                return Err(ClusterError::UnsupportedVersion {
+                    kind: "node identity",
+                    version: u16::from(version),
+                });
+            }
+            // The bootstrap field contains peer metadata, a join marker, or
+            // an empty body that requires a separate survivor record.
+            if !bootstrap.is_empty() && bootstrap.as_ref() != JOIN_IDENTITY {
+                return Ok((
                     Some(decode(&bootstrap)?),
                     Some(Sha256::digest(&bootstrap).into()),
                     true,
                     None,
-                )),
-                2 | IDENTITY_VERSION => {
-                    let digest = match read(&dir.join(CLUSTER_ID_FILE)) {
-                        Ok(bytes) => Some(
-                            bytes
-                                .try_into()
-                                .map_err(|_| invalid_data("invalid cluster identity"))?,
-                        ),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                        Err(error) => return Err(error.into()),
-                    };
-                    let record = if version == IDENTITY_VERSION {
-                        Some(Record::read(dir, digest)?)
-                    } else {
-                        None
-                    };
-                    Ok((None, digest, true, record))
-                }
-                version => Err(ClusterError::UnsupportedVersion {
-                    kind: "node identity",
-                    version: u16::from(version),
-                }),
+                ));
             }
+            let digest = match read(&dir.join(CLUSTER_ID_FILE)) {
+                Ok(bytes) => Some(
+                    bytes
+                        .try_into()
+                        .map_err(|_| invalid_data("invalid cluster identity"))?,
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let record = if bootstrap.is_empty() {
+                Some(Record::read(dir, digest)?)
+            } else {
+                None
+            };
+            Ok((None, digest, true, record))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let has_snapshot = match dir.join(SNAPSHOT_FILE).symlink_metadata() {
@@ -2784,12 +2755,12 @@ fn load_identity(
                 return Err(ClusterError::InvalidConfig("empty nodes require self in cluster_peer, generation zero for bootstrap, and an existing seed for join".into()));
             }
             let bootstrap = if join {
-                Bytes::new()
+                Bytes::from_static(JOIN_IDENTITY)
             } else {
                 encode(peers)?.into()
             };
             let digest = (!join).then(|| Sha256::digest(&bootstrap).into());
-            let identity = encode(&(if join { 2u8 } else { 1u8 }, node_id, bootstrap))?;
+            let identity = encode(&(IDENTITY_VERSION, node_id, bootstrap))?;
             atomic_write(dir, IDENTITY_FILE, |file| file.write_all(&identity))?;
             Ok(((!join).then(|| peers.clone()), digest, false, None))
         }
@@ -2829,12 +2800,8 @@ async fn reply_to_appends<T, F>(
     while let Some(Ok(())) = pipeline.next().await {}
 }
 
-fn encode_command<S: StateMachine>(
-    command: S::Command,
-    max: usize,
-    format: u16,
-) -> Result<Bytes, ClusterError> {
-    let body = version::encode(&command, S::WRITE_VERSION, format == 2)?;
+fn encode_command<S: StateMachine>(command: S::Command, max: usize) -> Result<Bytes, ClusterError> {
+    let body = version::encode(&command, S::WRITE_VERSION)?;
     if body.len() > max {
         return Err(
             invalid_data("encoded application command exceeds configured size limit").into(),
@@ -2874,6 +2841,56 @@ mod tests {
     use crate::ClusterSecurity;
     use openraft::alias::EntryOf;
     use openraft::storage::{RaftLogStorage, RaftStateMachine};
+
+    #[test]
+    fn current_node_identity_distinguishes_bootstrap_join_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let peers = BTreeMap::from([
+            (1, "127.0.0.1:1234".parse().unwrap()),
+            (2, "127.0.0.1:1235".parse().unwrap()),
+        ]);
+        let wal = Wal::open(&path.join("wal"), crate::DEFAULT_MAX_APPEND_SIZE, None).unwrap();
+        let load = |join| load_identity(path, 1, &peers, join, 0, &wal, false);
+        let file = path.join(IDENTITY_FILE);
+
+        let (initial, digest, existing, record) = load(false).unwrap();
+        assert_eq!(initial.as_ref(), Some(&peers));
+        assert!(digest.is_some() && !existing && record.is_none());
+        let (restarted, pinned, existing, record) = load(false).unwrap();
+        assert_eq!(restarted, initial);
+        assert_eq!(pinned, digest);
+        assert!(existing && record.is_none());
+
+        std::fs::remove_file(&file).unwrap();
+        let (initial, digest, existing, record) = load(true).unwrap();
+        assert!(initial.is_none() && digest.is_none() && !existing && record.is_none());
+        let (initial, digest, existing, record) = load(true).unwrap();
+        assert!(initial.is_none() && digest.is_none() && existing && record.is_none());
+
+        std::fs::write(
+            &file,
+            encode(&(IDENTITY_VERSION, 1u64, Bytes::new())).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load(true).is_err(),
+            "a missing recovery record must not admit an ordinary join"
+        );
+        let record = Record::new(None, SurvivorReason::UnusableState, None);
+        std::fs::write(path.join(survivor::RECORD_FILE), encode(&record).unwrap()).unwrap();
+        let (initial, digest, existing, record) = load(true).unwrap();
+        assert!(initial.is_none() && digest.is_none() && existing && record.is_some());
+
+        for version in [1u8, 2, 4] {
+            std::fs::write(&file, encode(&(version, 1u64, Bytes::new())).unwrap()).unwrap();
+            assert!(matches!(
+                load(true),
+                Err(ClusterError::UnsupportedVersion { kind: "node identity", version: rejected })
+                    if rejected == u16::from(version)
+            ));
+        }
+    }
 
     #[test]
     fn voter_lookup_matches_the_joint_configuration_union() {
@@ -3023,7 +3040,7 @@ mod tests {
             (1, "127.0.0.1:1234".parse::<SocketAddr>().unwrap()),
             (2, "127.0.0.1:1235".parse::<SocketAddr>().unwrap()),
         ]);
-        let mut store = Store::open(Counter::default(), old, 2, None).unwrap();
+        let mut store = Store::open(Counter::default(), old, None).unwrap();
         let log_id = LogId::new(
             Leadership {
                 term: 1,
@@ -3055,7 +3072,7 @@ mod tests {
             .await
             .unwrap();
         store.fork_snapshot(&new, 1, peers.clone(), 2).unwrap();
-        let forked = Store::open(Counter::default(), new, 2, None).unwrap();
+        let forked = Store::open(Counter::default(), new, None).unwrap();
         let s = forked.status.borrow();
         assert!(s.retired.is_empty());
         assert_eq!(s.members.keys().copied().collect::<Vec<_>>(), [1]);
@@ -3430,26 +3447,17 @@ mod tests {
         );
         config.storage_reserve = Some(0);
         config.join = true;
-        let wal = Wal::open(
-            &config.data_dir.join("wal"),
-            config.max_append_size,
-            2,
-            None,
-        )
-        .unwrap();
+        let wal = Wal::open(&config.data_dir.join("wal"), config.max_append_size, None).unwrap();
         let (_, staged) = crate::snapshot::private_tempfile(&config.data_dir)
             .unwrap()
             .keep()
             .unwrap();
-        let legacy = config.data_dir.join(".mqx-Ab12Xy");
-        std::fs::write(&legacy, b"partial identity").unwrap();
         let locked = Cluster::start(config.clone(), Counter::default()).await;
         assert!(matches!(
             locked,
             Err(ClusterError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
         ));
         assert!(staged.is_file());
-        assert!(legacy.is_file());
         wal.close().await.unwrap();
         let reserve = config.data_dir.join(RESERVE_FILE);
         let interrupted_reserve = config.data_dir.join(STAGED_RESERVE_FILE);
@@ -3460,22 +3468,14 @@ mod tests {
             .await
             .unwrap();
         assert!(!staged.exists());
-        assert!(!legacy.exists());
         assert!(!interrupted_reserve.exists());
         assert!(!reserve.exists());
         assert!(config.data_dir.join(IDENTITY_FILE).is_file());
         assert!(node.members().is_empty());
         node.shutdown().await.unwrap();
-        // Older plain nodes use `enabled = false` and acquire the lock if it
-        // exists. After this node shuts down they can open the same state.
-        let old_lock = survivor::lock(&config.data_dir, false).unwrap().unwrap();
-        let old_wal = Wal::open(
-            &config.data_dir.join("wal"),
-            config.max_append_size,
-            2,
-            None,
-        )
-        .unwrap();
+        let lock = survivor::lock(&config.data_dir).unwrap();
+        let reopened =
+            Wal::open(&config.data_dir.join("wal"), config.max_append_size, None).unwrap();
         assert!(
             load_identity(
                 &config.data_dir,
@@ -3483,23 +3483,18 @@ mod tests {
                 &config.peers,
                 true,
                 0,
-                &old_wal,
+                &reopened,
                 false
             )
             .unwrap()
             .2
         );
-        old_wal.close().await.unwrap();
-        drop(old_lock);
+        reopened.close().await.unwrap();
+        drop(lock);
 
         config.data_dir = root.path().join("unidentified");
-        let mut wal = Wal::open(
-            &config.data_dir.join("wal"),
-            config.max_append_size,
-            2,
-            None,
-        )
-        .unwrap();
+        let mut wal =
+            Wal::open(&config.data_dir.join("wal"), config.max_append_size, None).unwrap();
         wal.save_vote(&VoteOf::<Types>::new_committed(1, 1))
             .await
             .unwrap();
@@ -3787,12 +3782,12 @@ mod tests {
             let file = file.unwrap();
             std::fs::copy(file.path(), image.join("wal").join(file.file_name())).unwrap();
         }
-        let mut wal = Wal::open(&image.join("wal"), max_append_size, 2, None).unwrap();
+        let mut wal = Wal::open(&image.join("wal"), max_append_size, None).unwrap();
         assert_eq!(
             wal.read_committed().await.unwrap().unwrap().index,
             downs[1].index
         );
-        let mut replay = Store::open(Counter::default(), image, 2, None).unwrap();
+        let mut replay = Store::open(Counter::default(), image, None).unwrap();
         let mut replayed_events = replay.events.subscribe();
         openraft::storage::StorageHelper::new(&mut wal, &mut replay)
             .with_id(1)
@@ -3839,9 +3834,13 @@ mod tests {
         assert_eq!(total, 1);
         let core = &node.0.core;
         let response = core
-            .write_remote(1, encode(&"not a counter command").unwrap().into())
+            .write_remote(1, version::encode(&"not a counter command", 1).unwrap())
             .await;
         assert!(matches!(response, Route::Rejected));
+        let response = core
+            .write_remote(1, version::encode(&999u64, 50).unwrap())
+            .await;
+        assert!(matches!(response, Route::UnsupportedVersion(50)));
         assert_eq!(node.submit(2).await.unwrap(), (index + 1, 3));
         node.shutdown().await.unwrap();
     }
@@ -3849,8 +3848,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_application_version_stops_replay_before_mutating_state() {
         let root = tempfile::tempdir().unwrap();
-        let mut store =
-            Store::open(Counter::default(), root.path().to_path_buf(), 2, None).unwrap();
+        let mut store = Store::open(Counter::default(), root.path().to_path_buf(), None).unwrap();
         let leader = Leadership {
             term: 1,
             node_id: 1,
@@ -3866,9 +3864,9 @@ mod tests {
         };
         let error = store
             .apply(futures_util::stream::iter([
-                entry(1, encode(&1u64).unwrap()),
-                entry(2, version::encode(&999u64, 50, true).unwrap().to_vec()),
-                entry(3, encode(&2u64).unwrap()),
+                entry(1, version::encode(&1u64, 1).unwrap().to_vec()),
+                entry(2, version::encode(&999u64, 50).unwrap().to_vec()),
+                entry(3, version::encode(&2u64, 1).unwrap().to_vec()),
             ]))
             .await
             .unwrap_err();
@@ -3890,11 +3888,11 @@ mod tests {
             &SnapshotMeta::default(),
             Bytes::new(),
             crate::snapshot_file::SnapshotBody::Encoded(&[]),
-            (2, 50),
+            50,
             None,
         )
         .unwrap();
-        let error = Store::open(Counter::default(), root.path().to_path_buf(), 2, None)
+        let error = Store::open(Counter::default(), root.path().to_path_buf(), None)
             .err()
             .expect("the unknown application snapshot must refuse startup");
         assert!(
@@ -3905,7 +3903,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_encrypted_cluster_refuses_plain_startup_downgrade_and_recovery() {
+    async fn encrypted_cluster_refuses_key_changes_and_automatic_recovery() {
         let root = tempfile::tempdir().unwrap();
         let mut config = ClusterConfig::new(
             1,
@@ -3943,12 +3941,6 @@ mod tests {
                 Err(ClusterError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
             ));
         }
-        let mut incompatible = config.clone();
-        incompatible.state_format = 1;
-        assert!(matches!(
-            Cluster::start(incompatible, Counter::default()).await,
-            Err(ClusterError::InvalidConfig(error)) if error.contains("cluster_state_format 2")
-        ));
         let mut incompatible = config.clone();
         incompatible.auto_recover = true;
         assert!(matches!(

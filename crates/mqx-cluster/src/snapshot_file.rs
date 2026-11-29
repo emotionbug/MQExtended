@@ -19,6 +19,9 @@ use crate::snapshot::SnapshotMeta;
 use crate::transport::{MAX_CONTROL_FRAME, decode, encode, invalid_data};
 
 const MAGIC: &[u8; 7] = b"MQXSNAP";
+const FORMAT_VERSION: u8 = b'2';
+// This section includes the permanent retired IDs as well as live leases.
+const MEMBERSHIP_LIMIT: u64 = 256 * 1024 * 1024;
 const TRANSFER_CHUNK: usize = 256 * 1024;
 const ENCRYPTED_MAGIC: &[u8; 8] = b"MQXSENC1";
 const SEALED_LENGTH: usize = 8 + OVERHEAD;
@@ -33,7 +36,6 @@ pub(crate) struct SnapshotData {
     stage: Option<Arc<Staged>>,
     // Offsets refer to the logical wire image, independently of disk encoding.
     app_start: u64,
-    pub(crate) format: u16,
     pub(crate) app_version: u16,
     pub(crate) leases: Bytes,
 }
@@ -141,23 +143,17 @@ impl SnapshotData {
         if &magic != MAGIC {
             return Err(invalid_data("unknown snapshot format"));
         }
-        let format = match read_byte(&mut reader)? {
-            version @ (b'1' | b'2') => u16::from(version - b'0'),
-            version => {
-                return Err(invalid_data(format!(
-                    "unsupported snapshot format version byte {version}"
-                )));
-            }
-        };
-        let app_version = if format == 1 {
-            1
-        } else {
-            let mut version = [0; 2];
-            reader.read_exact(&mut version)?;
-            u16::from_be_bytes(version)
-        };
+        let version = read_byte(&mut reader)?;
+        if version != FORMAT_VERSION {
+            return Err(invalid_data(format!(
+                "unsupported snapshot format version byte {version}"
+            )));
+        }
+        let mut version = [0; 2];
+        reader.read_exact(&mut version)?;
+        let app_version = u16::from_be_bytes(version);
         let meta = decode(&read_bounded(&mut reader, MAX_CONTROL_FRAME as u64)?)?;
-        let leases = read_bounded(&mut reader, lease_limit(format))?;
+        let leases = read_bounded(&mut reader, MEMBERSHIP_LIMIT)?;
         let len = read_u64(&mut reader)?;
         let app_start = reader.offset;
         if app_start.checked_add(len) != Some(size) {
@@ -169,7 +165,6 @@ impl SnapshotData {
                 file: Arc::new(file),
                 stage: None,
                 app_start,
-                format,
                 app_version,
                 leases,
             },
@@ -182,7 +177,7 @@ impl SnapshotData {
         meta: &SnapshotMeta,
         leases: Bytes,
         app: SnapshotBody<'_>,
-        (format, app_version): (u16, u16),
+        app_version: u16,
         key: Option<DataKey>,
     ) -> io::Result<Self> {
         let meta = encode(meta)?;
@@ -190,11 +185,11 @@ impl SnapshotData {
         let app_version_bytes = app_version.to_be_bytes();
         let header: [&[u8]; 8] = [
             MAGIC,
-            &[b'0' + format as u8],
-            if format == 1 { &[] } else { &app_version_bytes },
+            &[FORMAT_VERSION],
+            &app_version_bytes,
             &checked_len(meta.len(), MAX_CONTROL_FRAME as u64)?.to_be_bytes(),
             &meta,
-            &checked_len(leases.len(), lease_limit(format))?.to_be_bytes(),
+            &checked_len(leases.len(), MEMBERSHIP_LIMIT)?.to_be_bytes(),
             &leases,
             &app_len.to_be_bytes(),
         ];
@@ -257,7 +252,6 @@ impl SnapshotData {
             file: Arc::new(SnapshotFile::new(file, size, encrypted)),
             stage: None,
             app_start,
-            format,
             app_version,
             leases,
         })
@@ -698,15 +692,6 @@ fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-fn lease_limit(format: u16) -> u64 {
-    if format == 1 {
-        MAX_CONTROL_FRAME as u64
-    } else {
-        // This section includes the permanent retired IDs as well as live leases.
-        256 * 1024 * 1024
-    }
-}
-
 fn read_bounded(reader: &mut SnapshotReader<'_>, limit: u64) -> io::Result<Bytes> {
     let len = read_u64(reader)?;
     if len > limit {
@@ -840,8 +825,6 @@ mod tests {
                 .unwrap(),
             largest
         );
-        assert_eq!(lease_limit(1), 64 * 1024);
-        assert_eq!(lease_limit(2), 256 * 1024 * 1024);
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -867,15 +850,17 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unknown_snapshot_format_before_decoding_fields() {
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"MQXSNAP9").unwrap();
-        assert!(
-            SnapshotData::open(file, None)
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported snapshot format version")
-        );
+    fn refuses_other_snapshot_formats_before_decoding_fields() {
+        for header in [b"MQXSNAP1", b"MQXSNAP9"] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(header).unwrap();
+            assert!(
+                SnapshotData::open(file, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported snapshot format version")
+            );
+        }
     }
 
     #[test]
@@ -916,7 +901,7 @@ mod tests {
             &meta,
             Bytes::new(),
             SnapshotBody::Encoded(&app),
-            (2, 1),
+            1,
             Some(sender_key.clone()),
         )
         .unwrap();
@@ -926,7 +911,7 @@ mod tests {
             &meta,
             leases.clone(),
             SnapshotBody::Previous(&previous),
-            (2, 1),
+            1,
             Some(sender_key.clone()),
         )
         .unwrap();
@@ -987,7 +972,7 @@ mod tests {
                 &SnapshotMeta::default(),
                 Bytes::new(),
                 SnapshotBody::Encoded(&app),
-                (2, 1),
+                1,
                 Some(key.clone()),
             )
             .unwrap();

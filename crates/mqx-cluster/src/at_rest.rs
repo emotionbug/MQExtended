@@ -124,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn encryption_does_not_adopt_legacy_or_plain_staging_files() {
+    fn encryption_does_not_adopt_plain_state_or_staging_files() {
         let key = DataKey::new(&[1; 32]);
         for name in ["node.mpk", "snapshot.mpk", ".mqx-stage-Ab12Xy"] {
             let dir = tempfile::tempdir().unwrap();

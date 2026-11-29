@@ -17,7 +17,6 @@ pub(crate) struct DynamicControl {
     pub(crate) payload_len: usize,
     pub(crate) qos: QoS,
     pub(crate) now: Duration,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) verdicts: Vec<ResolvedVerdict>,
 }
 

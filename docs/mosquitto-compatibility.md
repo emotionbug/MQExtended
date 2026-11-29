@@ -72,7 +72,7 @@ The `path` in a `plugins` entry selects a built-in implementation by filename; M
 
 Password and ACL plugins can be used together. Both [automatic reload and SIGHUP](#deliberate-deviations) reread these plugins' **startup file paths**. MQExtended refuses different password files or different ACL files serving the same listener, and refuses an explicit file plugin and Dynamic Security on the same listener, rather than dropping a callback.
 
-Use at most one Sparkplug-aware instance per listener. A certificate is not emitted if its prefixed topic cannot fit an MQTT topic name. In a cluster, [upgrade all nodes before enabling the plugin](cluster.md#upgrades).
+Use at most one Sparkplug-aware instance per listener. A certificate is not emitted if its prefixed topic cannot fit an MQTT topic name.
 
 ### Broker (`mqx-broker` ← `src/handle_*.c`, `src/subs.c`, `src/database.c`)
 
@@ -129,9 +129,9 @@ MQExtended limits how much state an unattended broker keeps. The last column lis
 | `retain_expiry_interval` | off | 60 minutes: retained messages whose MQTT 5 expiry has passed are removed from memory and storage | Turning off the periodic sweep does not disable expiry on replay; see the retained topic differences below |
 | Message lifetime | no broker-wide ceiling | 90 days from publication; some retained `$SYS/` values are refreshed as described below | no opt-out |
 | `retain_max_age` | kept until replaced, cleared or expired | 90 days; a shorter value limits retained replay further | `"retain_max_age": "never"` or `"retain_max_age": 0` disables only this additional limit |
-| `auto_recover` | (no such option) | true when the configuration allows it (`cluster.state_format` is `2` and `cluster.peers` includes this node); see [automatic recovery](cluster.md#automatic-recovery) and [deliberate deviations](#deliberate-deviations) for persistence | `"auto_recover": false` |
+| `auto_recover` | (no such option) | true in standalone mode, and in a cluster when `cluster.peers` includes this node; see [automatic recovery](cluster.md#automatic-recovery) and [deliberate deviations](#deliberate-deviations) for persistence | `"auto_recover": false` |
 
-For a session saved to `.mqx` while its client is still connected, MQExtended calculates the expiry deadline from the save time and applies `persistent_client_expiration`. Mosquitto's autosave writer does not apply the server cap to these sessions. This does not expire live connections: after a crash the last save may predate the actual disconnect, and downtime counts toward the saved deadline. A session already offline keeps its existing deadline, or stays unlimited if it had none. Restarting does not start a new clock for a native snapshot, even an older one with no recorded deadline. This does not change [Mosquitto imports](migration.md#5-carry-state-over) or cap outgoing bridges' local sessions.
+For a session saved to `.mqx` while its client is still connected, MQExtended calculates the expiry deadline from the save time and applies `persistent_client_expiration`. Mosquitto's autosave writer does not apply the server cap to these sessions. This does not expire live connections: after a crash the last save may predate the actual disconnect, and downtime counts toward the saved deadline. A session already offline keeps its existing deadline, or stays unlimited if it had none. Restarting does not start a new clock for a native snapshot. This does not change [Mosquitto imports](migration.md#5-carry-state-over) or cap outgoing bridges' local sessions.
 
 The earlier deadline wins. For example, an MQTT 5 message with a one-day expiry lasts at most one day; a one-year expiry or no expiry lasts at most 90 days. A reconnect, QoS retry or broker restart does not renew a stored message. A new publication replacing a retained value starts a new lifetime. If you need an ordinary retained setting to remain available, republish it before it expires.
 

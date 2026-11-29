@@ -176,7 +176,7 @@ check_config() {
                     and .protocol == "http_api" and .listener_allow_anonymous == true)
                 and (if $release == "single" then
                     .sys_interval == 10 and .retain_available == true and .retain_max_age == "30d"
-                    and .set_tcp_nodelay == true and .cluster.qos1_replay_batch == false
+                    and .set_tcp_nodelay == true
                     and .cluster.storage_reserve == 1048576
                 else true end)
             ' >/dev/null; then
@@ -198,7 +198,7 @@ install() {
 }
 install single 1 false \
     --set brokerOptions.sys_interval=10,brokerOptions.retain_available=true,brokerOptions.cluster_storage_reserve=1048576 \
-    --set setTcpNoDelay=true,qos1ReplayBatch.enabled=false --set-string brokerOptions.retain_max_age=30d
+    --set setTcpNoDelay=true --set-string brokerOptions.retain_max_age=30d
 # A renewed listener certificate is served without restarting the broker.
 pod_uid=$("${k[@]}" get pod single-node-1-0 -o jsonpath='{.metadata.uid}')
 before=$(served_certificate)

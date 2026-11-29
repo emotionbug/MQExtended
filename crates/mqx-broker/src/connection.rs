@@ -1238,7 +1238,7 @@ impl Active<'_> {
                     .map(SubscriptionRequest::legacy)
                     .collect();
                 match self
-                    .act(Operation::subscribe(filters, self.broker.now()))
+                    .act(Operation::Subscribe(filters, self.broker.now()))
                     .await?
                 {
                     Reply::Subscribed(codes) if codes.is_empty() => {
@@ -1424,12 +1424,7 @@ impl Active<'_> {
                 Err(BrokerError::Protocol)
             }
         } else {
-            let operation = if ack == Ack::Received {
-                self.broker.pubrec(&self.live, id)
-            } else {
-                Operation::Ack(id, ack)
-            };
-            action_result(self.act(operation).await?)
+            action_result(self.act(Operation::Ack(id, ack)).await?)
         }
     }
 }
@@ -2600,7 +2595,7 @@ mod tests {
                     retain: false,
                     properties,
                     expires: None,
-                    broker_expires: None,
+                    broker_expires: Some(crate::inbox::MAX_MESSAGE_AGE),
                 }),
                 qos: QoS::AtLeastOnce,
                 retain: false,
@@ -2854,7 +2849,7 @@ mod tests {
         };
         let subscription = SubscriptionRequest::legacy(("mount/queue".into(), QoS::AtLeastOnce));
         session
-            .act(Operation::subscribe(vec![subscription], broker.now()))
+            .act(Operation::Subscribe(vec![subscription], broker.now()))
             .await
             .unwrap();
         let mid = |id| PacketId::new(id).unwrap();

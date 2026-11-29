@@ -263,14 +263,13 @@ async fn adaptive_snapshot_counts_replayed_writes_and_restores_the_compacted_sta
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn versioned_reader_restores_legacy_snapshot_and_versioned_wal_tail() {
+async fn restart_restores_snapshot_and_replays_wal_tail() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = configs(&root, 1, SnapshotPolicy::LogsSinceLast(8))
         .remove(&1)
         .unwrap();
     cfg.lease_interval = Duration::from_secs(30);
     cfg.lease_timeout = Duration::from_secs(60);
-    cfg.state_format = 1;
     let node = Cluster::start(cfg.clone(), Kv::default()).await.unwrap();
     let mut last = 0;
     for i in 0..8 {
@@ -319,7 +318,6 @@ async fn versioned_reader_restores_legacy_snapshot_and_versioned_wal_tail() {
     node.shutdown().await.unwrap();
 
     cfg.snapshot_policy = SnapshotPolicy::Never;
-    cfg.state_format = 2;
     let node = Cluster::start(cfg.clone(), Kv::default()).await.unwrap();
     assert_eq!(node.read(|kv| kv.durable.clone()), initial);
     let tail = put(&node, "0", "after snapshot").await;
@@ -1203,12 +1201,22 @@ async fn replaces_a_killed_voter_without_stopping_writes_and_refuses_its_wal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_reforms_the_committed_pair_after_online_expansion() {
-    async fn restart(config: &ClusterConfig) -> Node {
+    async fn start_and_follow_recovery(config: &ClusterConfig) -> Node {
         timeout(WAIT, async {
             loop {
-                match Node::start(config.clone(), Kv::default()).await {
+                let node = match Node::start(config.clone(), Kv::default()).await {
                     Err(ClusterError::Restart) => continue,
-                    result => return result.unwrap(),
+                    result => result.unwrap(),
+                };
+                match node.membership_control().wait_serving().await {
+                    Ok(()) => return node,
+                    Err(ClusterError::Shutdown) => match node.shutdown().await {
+                        Err(ClusterError::Restart) => continue,
+                        outcome => {
+                            panic!("node stopped before serving without restarting: {outcome:?}")
+                        }
+                    },
+                    Err(error) => panic!("node failed to start serving: {error}"),
                 }
             }
         })
@@ -1226,13 +1234,13 @@ async fn recovery_reforms_the_committed_pair_after_online_expansion() {
     second.auto_recover = true;
     second.join = true;
 
-    let founder = restart(&first).await;
+    let founder = Node::start(first.clone(), Kv::default()).await.unwrap();
     serving([&founder]).await;
     let membership = founder.membership_control();
     membership.configure(1, desired.clone()).unwrap();
     until(|| (membership.status().desired == desired).then_some(())).await;
-    let joiner = restart(&second).await;
-    serving([&joiner]).await;
+    // Branch selection can happen on a live probe if the startup probe missed it.
+    let joiner = start_and_follow_recovery(&second).await;
     assert_eq!(founder.voter_ids(), [1, 2]);
 
     joiner.shutdown().await.unwrap();
@@ -1241,14 +1249,13 @@ async fn recovery_reforms_the_committed_pair_after_online_expansion() {
         founder.shutdown().await,
         Err(ClusterError::Restart)
     ));
-    let survivor = restart(&first).await;
+    let survivor = Node::start(first, Kv::default()).await.unwrap();
     serving([&survivor]).await;
     let status = survivor.membership_control().status();
     assert_eq!((status.generation, &status.desired), (1, &desired));
     put(&survivor, "during-outage", "committed").await;
 
-    let returning = restart(&second).await;
-    serving([&returning]).await;
+    let returning = start_and_follow_recovery(&second).await;
     assert_eq!(returning.voter_ids(), [1, 2]);
     assert_eq!(
         put(&returning, "during-outage", "updated")
@@ -1334,16 +1341,16 @@ async fn adds_mtls_voters_then_refuses_a_quorum_losing_removal() {
     stop(nodes).await;
 }
 
-struct NextSchema(Kv);
+struct ForeignSchema(Kv);
 
-impl StateMachine for NextSchema {
+impl StateMachine for ForeignSchema {
     type Command = Insert;
     type Response = Reply;
 
     const WRITE_VERSION: u16 = 2;
 
     fn supports_version(version: u16) -> bool {
-        matches!(version, 1 | 2)
+        version == Self::WRITE_VERSION
     }
 
     fn apply(&mut self, index: u64, command: Insert) -> Reply {
@@ -1394,57 +1401,17 @@ async fn automatic_recovery_distinguishes_replay_io_from_invalid_wal_data() {
     assert!(matches!(result, Err(ClusterError::Raft(_))));
     assert!(!cfg.data_dir.join("discarded").exists());
 
-    let writer = Cluster::start(cfg.clone(), NextSchema(Kv::default()))
+    cfg.data_dir = root.path().join("foreign-application");
+    let writer = Cluster::start(cfg.clone(), ForeignSchema(Kv::default()))
         .await
         .unwrap();
-    let reply = writer
+    writer
         .submit(Insert("key".into(), "schema 2".into()))
         .await
         .unwrap();
-    assert_eq!(reply.previous.as_deref(), Some("committed"));
     writer.shutdown().await.unwrap();
     // This time replay detects a payload the application really cannot read.
     let result = Cluster::start(cfg.clone(), Kv::default()).await;
     assert!(matches!(result, Err(ClusterError::Restart)));
     assert!(cfg.data_dir.join("discarded/wal").is_dir());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mixed_readers_refuse_new_payloads_without_losing_old_writes() {
-    let root = tempfile::tempdir().unwrap();
-    let configs = configs(&root, 3, SnapshotPolicy::Never);
-    let nodes = start(&BTreeMap::from([
-        (1, configs[&1].clone()),
-        (2, configs[&2].clone()),
-    ]))
-    .await;
-    let leader = &nodes[&elected(&nodes).await];
-    let newer = Cluster::start(configs[&3].clone(), NextSchema(Kv::default()))
-        .await
-        .unwrap();
-    timeout(WAIT, newer.membership_control().wait_serving())
-        .await
-        .unwrap()
-        .unwrap();
-    let error = newer
-        .submit(Insert("future".into(), "must not commit".into()))
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        ClusterError::UnsupportedVersion {
-            kind: "application command",
-            version: 2
-        }
-    ));
-    put(leader, "old", "committed").await;
-    newer
-        .linearizable_read(|state| {
-            assert!(!state.0.durable.values.contains_key("future"));
-            assert_eq!(state.0.durable.values["old"], "committed");
-        })
-        .await
-        .unwrap();
-    newer.shutdown().await.unwrap();
-    stop(nodes).await;
 }

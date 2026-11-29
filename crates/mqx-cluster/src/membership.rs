@@ -106,7 +106,6 @@ pub struct MembershipControl {
     pub(crate) stop: watch::Receiver<bool>,
     pub(crate) restart: watch::Receiver<bool>,
     pub(crate) leader: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
-    pub(crate) dynamic: bool,
 }
 
 impl MembershipControl {
@@ -124,9 +123,9 @@ impl MembershipControl {
         if *self.stop.borrow() {
             return Err(ClusterError::Shutdown);
         }
-        if !self.dynamic || generation == 0 {
+        if generation == 0 {
             return Err(ClusterError::Membership(
-                "dynamic membership requires state format 2 and a positive generation".into(),
+                "dynamic membership requires a positive generation".into(),
             ));
         }
         let desired = Desired { generation, peers };

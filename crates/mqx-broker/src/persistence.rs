@@ -4,7 +4,7 @@ mod encrypted;
 mod mosquitto;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::File,
     hash::{BuildHasherDefault, DefaultHasher},
     io::{self, BufReader, BufWriter, Read, Write},
@@ -16,7 +16,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use mqx_atrest::DataKey;
 use mqx_codec::{PacketId, QoS};
-use serde::{Deserialize, Serialize, ser::SerializeStruct};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     inbox::{Message, Publisher},
@@ -26,7 +26,7 @@ use crate::{
 const HEADER: &[u8] = b"MQXPERSIST\0\x01";
 
 /// MQTT data that survives a broker process restart, without process or Raft ownership.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PersistentState {
     pub(crate) messages: Vec<Arc<Message>>,
     pub(crate) retained: Vec<usize>,
@@ -34,39 +34,8 @@ pub struct PersistentState {
     // Import provenance is local; the Raft import command identifies it on replay.
     #[serde(skip)]
     pub(crate) from_mosquitto: bool,
-    // Sparse entries keyed by position in `retained`, in position order.
-    // These appended fields are optional in the on-disk array.
-    #[serde(default)]
-    pub(crate) retained_store_times: Vec<(usize, Duration)>,
-    #[serde(default)]
     pub(crate) iot: Option<Box<mqx_iot::Store>>,
-    #[serde(default)]
     pub(crate) last_iot_epoch: u64,
-}
-
-impl Serialize for PersistentState {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let epoch = self.last_iot_epoch != 0;
-        let iot = epoch || self.iot.is_some();
-        let retained_times = iot || !self.retained_store_times.is_empty();
-        let mut image = serializer.serialize_struct(
-            "PersistentState",
-            3 + usize::from(retained_times) + usize::from(iot) + usize::from(epoch),
-        )?;
-        image.serialize_field("messages", &self.messages)?;
-        image.serialize_field("retained", &self.retained)?;
-        image.serialize_field("sessions", &self.sessions)?;
-        if retained_times {
-            image.serialize_field("retained_store_times", &self.retained_store_times)?;
-        }
-        if iot {
-            image.serialize_field("iot", &self.iot)?;
-        }
-        if epoch {
-            image.serialize_field("last_iot_epoch", &self.last_iot_epoch)?;
-        }
-        image.end()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,7 +88,6 @@ pub struct PersistenceCounts {
 pub(crate) struct PendingImport {
     pub(crate) length: usize,
     pub(crate) parts: Vec<Bytes>,
-    #[serde(default)]
     pub(crate) received_at: Duration,
 }
 
@@ -182,31 +150,13 @@ impl PersistentState {
         }
     }
 
-    /// Older snapshots lack a broker deadline and must be replaced before serving.
-    pub fn needs_message_age_upgrade(&self) -> bool {
-        self.messages
-            .iter()
-            .any(|message| message.broker_expires.is_none())
-    }
-
-    pub(crate) fn cap_message_ages(&mut self, now: Duration) {
-        let mut stored_by_message = HashMap::<usize, Duration>::new();
-        for &(position, at) in &self.retained_store_times {
-            let index = self.retained[position];
-            if self.messages[index].broker_expires.is_none() {
-                stored_by_message
-                    .entry(index)
-                    .and_modify(|oldest| *oldest = (*oldest).min(at))
-                    .or_insert(at);
-            }
-        }
-        // Mosquitto does not record a publication time. Old native snapshots
-        // may have a retained store time; otherwise use the first restore.
-        // Do this before sharing the Arcs with the retained tree or inboxes.
-        for (index, message) in self.messages.iter_mut().enumerate() {
+    pub(crate) fn date_mosquitto_messages(&mut self, now: Duration) {
+        debug_assert!(self.from_mosquitto);
+        // Mosquitto stores expiry but not publication time. Stamp each base
+        // message once, before the retained tree and inboxes share its Arc.
+        for message in &mut self.messages {
             if message.broker_expires.is_none() {
-                let published_at = stored_by_message.get(&index).copied().unwrap_or(now);
-                Arc::make_mut(message).cap_age(published_at);
+                Arc::make_mut(message).cap_age(now);
             }
         }
     }
@@ -246,6 +196,13 @@ impl PersistentState {
             return Err(invalid("trailing data in MQExtended persistence file"));
         }
         state.validate()?;
+        if state
+            .messages
+            .iter()
+            .any(|message| message.broker_expires.is_none())
+        {
+            return Err(invalid("native persistence message has no broker deadline"));
+        }
         Ok(state)
     }
 
@@ -289,6 +246,11 @@ impl PersistentState {
         key: Option<&DataKey>,
         initialize: bool,
     ) -> io::Result<()> {
+        if self.from_mosquitto {
+            return Err(invalid(
+                "restore Mosquitto data before saving a native image",
+            ));
+        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -382,17 +344,6 @@ impl PersistentState {
         {
             return Err(invalid("duplicate persisted client ID"));
         }
-        if self
-            .retained_store_times
-            .last()
-            .is_some_and(|&(position, _)| position >= self.retained.len())
-            || self
-                .retained_store_times
-                .windows(2)
-                .any(|pair| pair[0].0 >= pair[1].0)
-        {
-            return Err(invalid("invalid persisted retained store time position"));
-        }
         Ok(())
     }
 }
@@ -433,7 +384,7 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Er
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{collections::HashMap, fs};
 
     use crate::{BrokerConfig, inbox::MAX_MESSAGE_AGE, state::State};
 
@@ -460,7 +411,7 @@ mod tests {
                 retain: true,
                 properties: Vec::new(),
                 expires: None,
-                broker_expires: None,
+                broker_expires: Some(MAX_MESSAGE_AGE),
             })],
             retained: vec![0],
             ..PersistentState::default()
@@ -519,12 +470,12 @@ mod tests {
     #[test]
     fn native_message_deadlines_survive_restart_without_refreshing() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.mqx");
+        let path = dir.path().join("current.mqx");
         let known = Duration::from_secs(100);
         let first_restore = Duration::from_secs(200);
         let short = first_restore + Duration::from_secs(10);
         let stamped = known + MAX_MESSAGE_AGE + Duration::from_secs(10);
-        let fallback = first_restore + MAX_MESSAGE_AGE;
+        let deadline = first_restore + MAX_MESSAGE_AGE;
         let publisher = |id: &str| Publisher {
             id: id.into(),
             username: None,
@@ -566,30 +517,28 @@ mod tests {
                 .collect(),
             incoming: vec![(PacketId::new(5).unwrap(), Some(0))],
         };
-        let legacy = PersistentState {
+        let image = PersistentState {
             messages: vec![
-                message("dated", None, None),
-                message("undated", Some(fallback + MAX_MESSAGE_AGE), None),
-                message("short", Some(short), None),
+                message("dated", None, Some(known + MAX_MESSAGE_AGE)),
+                message("capped", Some(deadline), Some(deadline)),
+                message("short", Some(short), Some(deadline)),
                 message("stamped", None, Some(stamped)),
             ],
             retained: vec![0, 1, 2, 3],
-            retained_store_times: vec![(0, known), (3, first_restore)],
             sessions: vec![session("a"), session("b")],
             ..PersistentState::default()
         };
-        legacy.write_snapshot(&path).unwrap();
+        image.write_snapshot(&path).unwrap();
         let read = || PersistentState::read_snapshot(&path).unwrap().unwrap();
         let restore = |now| {
             let mut state = State::new(Arc::new(BrokerConfig::default()));
             assert!(state.restore_persistence(read(), now));
             state
         };
-        assert!(read().needs_message_age_upgrade());
         let first = restore(first_restore);
-        let upgraded = first.persistent_snapshot(first_restore);
-        assert_eq!(upgraded.counts().client_messages, 10);
-        let deadlines: HashMap<_, _> = upgraded
+        let resaved = first.persistent_snapshot(first_restore);
+        assert_eq!(resaved.counts().client_messages, 10);
+        let deadlines: HashMap<_, _> = resaved
             .messages
             .iter()
             .map(|msg| (msg.topic.as_ref(), (msg.expires, msg.broker_expires)))
@@ -598,18 +547,17 @@ mod tests {
             deadlines,
             HashMap::from([
                 ("dated", (None, Some(known + MAX_MESSAGE_AGE))),
-                ("undated", (Some(fallback), Some(fallback))),
-                ("short", (Some(short), Some(fallback))),
+                ("capped", (Some(deadline), Some(deadline))),
+                ("short", (Some(short), Some(deadline))),
                 ("stamped", (None, Some(stamped))),
             ])
         );
-        upgraded.write_snapshot(&path).unwrap();
-        assert!(!read().needs_message_age_upgrade());
+        resaved.write_snapshot(&path).unwrap();
         for (now, messages, references) in [
             (short + Duration::from_secs(1), 3, 8),
             (known + MAX_MESSAGE_AGE, 2, 6),
             (stamped, 1, 4),
-            (fallback, 0, 2),
+            (deadline, 0, 2),
         ] {
             // Compare saving aged state with restoring the untouched file.
             for state in [&first, &restore(now)] {

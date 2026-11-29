@@ -130,14 +130,6 @@ impl Incarnation {
         Ok(self)
     }
 
-    fn bound_history(&mut self) {
-        if self.lineage.len() > MAX_FORK_POINTS {
-            let excess = self.lineage.len() - MAX_FORK_POINTS;
-            Arc::make_mut(&mut self.lineage).drain(1..=excess);
-            self.omitted += excess as u64;
-        }
-    }
-
     fn root(&self) -> [u8; 32] {
         self.lineage.front().map_or(self.digest, |fork| fork.parent)
     }
@@ -147,7 +139,8 @@ impl Incarnation {
     }
 
     fn is_valid(&self) -> bool {
-        self.number.checked_sub(self.omitted) == Some(self.lineage.len() as u64)
+        self.lineage.len() <= MAX_FORK_POINTS
+            && self.number.checked_sub(self.omitted) == Some(self.lineage.len() as u64)
             && (self.omitted == 0 || self.lineage.len() == MAX_FORK_POINTS)
             && self.lineage.back().map_or(self.founder == 0, |fork| {
                 self.founder != 0 && fork.founder == self.founder
@@ -160,7 +153,6 @@ pub(crate) struct ProbeRequest {
     pub(crate) timeout: Option<Duration>,
     pub(crate) digest: Option<[u8; 32]>,
     pub(crate) repair: bool,
-    #[serde(default)]
     pub(crate) reuse_digest: bool,
 }
 
@@ -182,11 +174,10 @@ pub(crate) struct Probe {
 
 impl Probe {
     pub(crate) fn for_request(&mut self, request: &ProbeRequest) {
-        if request.reuse_digest
-            && self
-                .identity
-                .as_ref()
-                .is_some_and(|id| Some(id.digest) == request.digest)
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|id| Some(id.digest) == request.digest)
         {
             self.identity = None;
             self.shared_digest = request.digest;
@@ -208,11 +199,12 @@ impl Probe {
             );
             return Ok(());
         }
-        if let Some(identity) = &mut self.identity {
-            if !identity.is_valid() {
-                return Err(invalid_data("invalid peer recovery incarnation"));
-            }
-            identity.bound_history();
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|identity| !identity.is_valid())
+        {
+            return Err(invalid_data("invalid peer recovery incarnation"));
         }
         Ok(())
     }
@@ -276,12 +268,11 @@ impl Record {
                 }
             })?
             .read_to_end(&mut body)?;
-        let mut record: Self = decode(&body)?;
-        if let Some(identity) = &mut record.identity {
+        let record: Self = decode(&body)?;
+        if let Some(identity) = &record.identity {
             if Some(identity.digest) != digest || !identity.is_valid() {
                 return Err(invalid_data("invalid recovery incarnation record"));
             }
-            identity.bound_history();
         } else if digest.is_some() || record.event.reason != SurvivorReason::UnusableState {
             return Err(invalid_data("missing recovery incarnation identity"));
         }
@@ -309,11 +300,8 @@ pub(crate) fn join_complete(dir: &Path, applied: Option<u64>) -> io::Result<bool
 
 // The WAL lock lives inside the directory that gets renamed. Keep a separate
 // lock across recovery and the switch so another process cannot open a half-install.
-pub(crate) fn lock(dir: &Path, enabled: bool) -> io::Result<Option<File>> {
+pub(crate) fn lock(dir: &Path) -> io::Result<File> {
     let path = dir.join(LOCK_FILE);
-    if !enabled && !path.try_exists()? {
-        return Ok(None);
-    }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -324,7 +312,7 @@ pub(crate) fn lock(dir: &Path, enabled: bool) -> io::Result<Option<File>> {
     let file = options.open(path)?;
     file.try_lock().map_err(io::Error::from)?;
     File::open(dir)?.sync_all()?;
-    Ok(Some(file))
+    Ok(file)
 }
 
 pub(crate) struct Switch {
@@ -619,29 +607,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_long_histories_still_fit_peer_probes_and_choose_a_winner() {
+    fn bounded_lineage_survives_restart_and_fits_peer_probes() {
         let dir = tempfile::tempdir().unwrap();
         let root = Incarnation::original([0xff; 32]);
         let mut identity = root.clone();
-        let mut legacy_points = VecDeque::new();
         let mut old_ancestor = None;
-        for index in 0..4096 {
+        for index in 0..(MAX_FORK_POINTS as u64 + 3) {
             identity = identity.fork(u64::MAX, Some(index)).unwrap();
-            legacy_points.push_back(identity.lineage.back().unwrap().clone());
             if index == 1 {
                 old_ancestor = Some(identity.clone());
             }
         }
-        let mut legacy = identity.clone();
-        legacy.lineage = Arc::new(legacy_points);
-        legacy.omitted = 0;
+        assert_eq!(identity.lineage.len(), MAX_FORK_POINTS);
+        assert_eq!(identity.omitted, 3);
         let path = dir.path().join(RECORD_FILE);
-        let record = Record::new(Some(legacy), SurvivorReason::PeerUnreachable, None);
+        let record = Record::new(
+            Some(identity.clone()),
+            SurvivorReason::PeerUnreachable,
+            None,
+        );
         let bytes = encode(&record).unwrap();
-        assert!(bytes.len() > crate::transport::MAX_CONTROL_FRAME);
-        fs::write(path, bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
         let loaded = Record::read(dir.path(), Some(identity.digest)).unwrap();
         assert_eq!(loaded.identity.as_ref(), Some(&identity));
+        let mut oversized = identity.clone();
+        oversized.number += 1;
+        let extra = oversized.lineage.back().unwrap().clone();
+        Arc::make_mut(&mut oversized.lineage).push_back(extra);
+        let record = Record::new(Some(oversized), SurvivorReason::PeerUnreachable, None);
+        fs::write(path, encode(&record).unwrap()).unwrap();
+        assert!(Record::read(dir.path(), Some(identity.digest)).is_err());
 
         let remote = Probe {
             identity: loaded.identity,

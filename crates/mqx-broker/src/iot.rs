@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     BrokerError,
-    inbox::{MAX_MESSAGE_AGE, Message, PublishProperty, Publisher},
+    inbox::{Message, PublishProperty, Publisher},
     retained::Retained,
 };
 
@@ -436,14 +436,8 @@ fn visible_topic(topic: &str) -> bool {
         && !topic.starts_with(crate::control::PREFIX)
 }
 
-fn last_modified(message: &Message, stored_at: Option<Duration>) -> u64 {
-    stored_at
-        .or_else(|| {
-            message
-                .broker_expires
-                .map(|expires| expires.saturating_sub(MAX_MESSAGE_AGE))
-        })
-        .unwrap_or_default()
+fn last_modified(message: &Message) -> u64 {
+    Retained::published_at(message)
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
@@ -462,19 +456,14 @@ pub(crate) fn get_retained(
         return invalid("Invalid MQTT topic");
     }
     if retained_topic_visible(&topic)
-        && let Some((message, stored_at)) = retained.get_stored(&topic)
-        && !Retained::expired(
-            message,
-            stored_at,
-            Duration::from_secs(request.now),
-            max_age,
-        )
+        && let Some(message) = retained.get(&topic)
+        && !Retained::expired(message, Duration::from_secs(request.now), max_age)
     {
         let mut response = json!({
             "topic": topic,
             "qos": message.qos as u8,
             "payload": STANDARD.encode(&message.payload),
-            "lastModifiedTime": last_modified(message, stored_at),
+            "lastModifiedTime": last_modified(message),
         });
         let user_properties: Vec<_> = message
             .properties
@@ -536,18 +525,18 @@ pub(crate) fn list_retained(
     let now = Duration::from_secs(request.now);
     let mut entries = retained
         .stored_after(&cursor)
-        .filter(|(message, stored_at)| !Retained::expired(message, *stored_at, now, max_age));
+        .filter(|message| !Retained::expired(message, now, max_age));
     let mut last = "";
     let topics: Vec<_> = entries
         .by_ref()
         .take(limit)
-        .map(|(message, stored_at)| {
+        .map(|message| {
             last = &message.topic;
             json!({
                 "topic": message.topic,
                 "qos": message.qos as u8,
                 "payloadSize": message.payload.len(),
-                "lastModifiedTime": last_modified(message, stored_at),
+                "lastModifiedTime": last_modified(message),
             })
         })
         .collect();
@@ -582,7 +571,7 @@ mod tests {
                 broker_expires: None,
             }
             .published(Duration::from_millis(1500));
-            retained.store(&message, Some(Duration::from_millis(1500)));
+            retained.store(&message);
         }
         let snapshot = rmp_serde::to_vec(&retained).unwrap();
         let restored: Retained = rmp_serde::from_slice(&snapshot).unwrap();

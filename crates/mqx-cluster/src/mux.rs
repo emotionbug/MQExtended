@@ -532,7 +532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_empty_replies_keep_legacy_boundaries_around_payloads() {
+    async fn ready_empty_replies_keep_frame_boundaries_around_payloads() {
         let (responses, replies) = mpsc::channel(5);
         for (id, body) in [
             (4, Bytes::new()),

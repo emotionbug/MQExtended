@@ -4,28 +4,6 @@ use crate::persistence::{PersistentSession, PersistentState, PersistentSubscript
 
 use super::*;
 
-pub(super) mod dollar_roots {
-    use serde::{Deserializer, Serializer, de::IgnoredAny};
-
-    use super::*;
-
-    // Keep the snapshot sequence of names. The sessions are authoritative:
-    // old snapshots can contain roots with no live subscription.
-    pub(in crate::state) fn serialize<S: Serializer>(
-        roots: &BTreeMap<Arc<str>, usize>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(roots.keys())
-    }
-
-    pub(in crate::state) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<BTreeMap<Arc<str>, usize>, D::Error> {
-        IgnoredAny::deserialize(deserializer)?;
-        Ok(BTreeMap::new())
-    }
-}
-
 pub(super) mod shared_members {
     use std::fmt;
 
@@ -36,8 +14,7 @@ pub(super) mod shared_members {
 
     use super::SharedMembers;
 
-    // Raft snapshots use the original VecDeque sequence of (client ID, subscription)
-    // pairs, in round-robin order, rather than a serialized map.
+    // Store members in round-robin order, not hash order.
     pub(in crate::state) fn serialize<S: Serializer>(
         members: &SharedMembers,
         serializer: S,
@@ -135,15 +112,10 @@ impl State {
         };
         // persist_write.c: persist__retain_save omits $SYS retained values
         // but persist__client_messages_save keeps queued $SYS publications.
-        self.retained.for_each_stored(|message, stored_at| {
+        self.retained.for_each(|message| {
             if !message.topic.starts_with("$SYS")
-                && !Retained::expired(message, stored_at, now, self.config.retain_max_age)
+                && !Retained::expired(message, now, self.config.retain_max_age)
             {
-                if let Some(stored_at) = stored_at {
-                    output
-                        .retained_store_times
-                        .push((output.retained.len(), stored_at));
-                }
                 output.retained.push(intern(message));
             }
         });
@@ -220,7 +192,9 @@ impl State {
         if !self.can_import_persistence() {
             return false;
         }
-        input.cap_message_ages(now);
+        if input.from_mosquitto {
+            input.date_mosquitto_messages(now);
+        }
         // The epoch is a replicated, durable one-time gate, even for an empty image.
         self.last_epoch += 1;
         let PersistentState {
@@ -228,22 +202,16 @@ impl State {
             retained,
             sessions,
             from_mosquitto,
-            retained_store_times,
             iot,
             last_iot_epoch,
         } = input;
         self.iot = iot;
         self.last_iot_epoch = last_iot_epoch;
         self.last_epoch = self.last_epoch.max(last_iot_epoch);
-        let mut store_times = retained_store_times.into_iter().peekable();
-        for (position, index) in retained.into_iter().enumerate() {
-            let stored_at = store_times
-                .next_if(|&(entry, _)| entry == position)
-                .map(|(_, stored_at)| stored_at)
-                .or(from_mosquitto.then_some(now));
+        for index in retained {
             let message = &messages[index];
-            if !Retained::expired(message, stored_at, now, self.config.retain_max_age) {
-                self.store_retained(message, now, stored_at);
+            if !Retained::expired(message, now, self.config.retain_max_age) {
+                self.store_retained(message, now);
             }
         }
         let mut subscriptions = Vec::new();
@@ -379,7 +347,7 @@ impl State {
         // mosquitto.c: post_shutdown_cleanup calls will_delay__send_all before backup.
         while let Some((_, id)) = self.wills.first_key_value() {
             let id = id.clone();
-            if let Some(will) = self.take_will(&id) {
+            if let Some(will) = self.take_will(&id, now) {
                 self.publish_will(will, now, effects);
             }
         }

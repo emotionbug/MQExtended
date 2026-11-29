@@ -469,10 +469,9 @@ impl<'a> Directive<'a> {
                 json!(times)
             }
             "kubernetes_rollout" => json!(self.arguments(1, usize::MAX)?),
-            "join" | "insecure_plaintext" | "qos1_replay_batch" => self.scalar(Boolean)?,
+            "join" | "insecure_plaintext" => self.scalar(Boolean)?,
             "node_id"
             | "membership_generation"
-            | "state_format"
             | "heartbeat_interval"
             | "lease_interval"
             | "lease_timeout"

@@ -138,7 +138,7 @@ fn receive(topic: &str, retain: bool) -> Operation {
 }
 
 fn subscribe(filters: &[&str]) -> Operation {
-    Operation::subscribe(
+    Operation::Subscribe(
         filters
             .iter()
             .map(|filter| SubscriptionRequest::legacy(((*filter).into(), QoS::ExactlyOnce)))
@@ -679,25 +679,6 @@ fn single_use_and_error_verdicts_do_not_escape_their_act_on_replay() {
     );
     assert_eq!(state.retained.count(), 1);
     assert!(state.verdicts.entries.is_empty());
-}
-
-#[test]
-fn old_messagepack_claim_defaults_the_external_binding_and_verdicts() {
-    let legacy_publisher = ("source", Some("user"), 42_u64);
-    let legacy_claim = (
-        legacy_publisher,
-        false,
-        false,
-        QoS::ExactlyOnce,
-        None::<LastWill>,
-    );
-    let bytes = rmp_serde::to_vec(&legacy_claim).unwrap();
-    let claim: Claim = rmp_serde::from_slice(&bytes).unwrap();
-    assert_eq!(claim.publisher.id.as_ref(), "source");
-    assert_eq!(claim.publisher.security, 42);
-    assert!(claim.publisher.dynamic_security.is_none());
-    assert!(claim.publisher.external.is_none());
-    assert!(claim.verdicts.is_empty());
 }
 
 #[test]

@@ -75,7 +75,6 @@ pub(crate) struct Store<S> {
     disk_open: Arc<SyncMutex<bool>>,
     pub(crate) events: broadcast::Sender<NodeEvent>,
     pub(crate) status: watch::Sender<MembershipStatus>,
-    pub(crate) format: u16,
     pub(crate) storage_key: Option<DataKey>,
 }
 
@@ -91,19 +90,13 @@ impl<S> Clone for Store<S> {
             disk_open: self.disk_open.clone(),
             events: self.events.clone(),
             status: self.status.clone(),
-            format: self.format,
             storage_key: self.storage_key.clone(),
         }
     }
 }
 
 impl<S: StateMachine> Store<S> {
-    pub(crate) fn open(
-        app: S,
-        dir: PathBuf,
-        format: u16,
-        storage_key: Option<DataKey>,
-    ) -> io::Result<Self> {
+    pub(crate) fn open(app: S, dir: PathBuf, storage_key: Option<DataKey>) -> io::Result<Self> {
         let mut state = Applied {
             app,
             leases: Leases::new(std::iter::empty()),
@@ -125,11 +118,6 @@ impl<S: StateMachine> Store<S> {
         };
         if let Some(snapshot) = &snapshot {
             let control = decode_membership::<S>(&snapshot.snapshot)?;
-            if format == 1 && control.desired.generation != 0 {
-                return Err(invalid_data(
-                    "cannot downgrade dynamic membership to state format 1",
-                ));
-            }
             state.restore(
                 &snapshot.meta,
                 control,
@@ -150,7 +138,6 @@ impl<S: StateMachine> Store<S> {
             disk_open: Arc::new(SyncMutex::new(true)),
             events,
             status,
-            format,
             storage_key,
         })
     }
@@ -160,11 +147,7 @@ impl<S: StateMachine> Store<S> {
     }
 
     pub(crate) fn validate_snapshot(&self, data: &SnapshotData) -> io::Result<()> {
-        let control = decode_membership::<S>(data)?;
-        if self.format == 1 && control.desired.generation != 0 {
-            return Err(invalid_data("dynamic membership requires state format 2"));
-        }
-        Ok(())
+        decode_membership::<S>(data).map(drop)
     }
 
     pub(crate) fn expire(
@@ -207,7 +190,7 @@ impl<S: StateMachine> Store<S> {
     pub(crate) fn replay_for_fork(&self, entries: Vec<EntryOf<Types>>) -> io::Result<()> {
         let mut state = self.state.write().unwrap();
         for entry in entries {
-            let _ = state.apply_entry(&self.status, &self.events, self.format, entry, false)?;
+            let _ = state.apply_entry(&self.status, &self.events, entry, false)?;
         }
         Ok(())
     }
@@ -270,7 +253,7 @@ impl<S: StateMachine> Store<S> {
             &meta,
             leases,
             SnapshotBody::Encoded(&app),
-            (2, S::WRITE_VERSION),
+            S::WRITE_VERSION,
             self.storage_key.clone(),
         )?;
         Ok(())
@@ -297,15 +280,7 @@ fn application_data_error(error: crate::ClusterError) -> io::Error {
 
 fn decode_membership<S: StateMachine>(snapshot: &SnapshotData) -> io::Result<MembershipState> {
     version::check_app::<S>("application snapshot", snapshot.app_version).map_err(invalid_data)?;
-    if snapshot.format == 1 {
-        Ok(MembershipState {
-            leases: decode(&snapshot.leases)?,
-            desired: Desired::default(),
-            retired: BTreeSet::new(),
-        })
-    } else {
-        decode(&snapshot.leases)
-    }
+    decode(&snapshot.leases)
 }
 
 impl<S: StateMachine> Applied<S> {
@@ -376,7 +351,6 @@ impl<S: StateMachine> Applied<S> {
         &mut self,
         status: &watch::Sender<MembershipStatus>,
         events: &broadcast::Sender<NodeEvent>,
-        format: u16,
         entry: EntryOf<Types>,
         respond: bool,
     ) -> io::Result<Result<Option<Bytes>, String>> {
@@ -464,9 +438,6 @@ impl<S: StateMachine> Applied<S> {
                 }
             }
             EntryPayload::Normal(Command::Desired(desired)) => {
-                if format == 1 {
-                    return Err(invalid_data("dynamic membership requires state format 2"));
-                }
                 if desired.generation > self.desired.generation {
                     self.desired = desired;
                     self.publish_membership(status)?;
@@ -497,13 +468,8 @@ impl<S: StateMachine> RaftStateMachine<Types> for Store<S> {
             if state.sealed {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            let reply = state.apply_entry(
-                &self.status,
-                &self.events,
-                self.format,
-                entry,
-                responder.is_some(),
-            )?;
+            let reply =
+                state.apply_entry(&self.status, &self.events, entry, responder.is_some())?;
             if let Some(responder) = responder {
                 // A response serialization error must not stop Raft after the
                 // application command has already taken effect.
@@ -643,15 +609,11 @@ impl<S: StateMachine> Store<S> {
                 }
                 (
                     meta,
-                    Bytes::from(if store.format == 1 {
-                        encode(&state.leases)?
-                    } else {
-                        encode(&MembershipState {
-                            leases: &state.leases,
-                            desired: &state.desired,
-                            retired: &state.retired,
-                        })?
-                    }),
+                    Bytes::from(encode(&MembershipState {
+                        leases: &state.leases,
+                        desired: &state.desired,
+                        retired: &state.retired,
+                    })?),
                     state.app_bytes_since_snapshot,
                     state.app_dirty_at,
                     (state.app_dirty_at.is_some() || current.is_none())
@@ -669,7 +631,7 @@ impl<S: StateMachine> Store<S> {
                     Some(data) => SnapshotBody::Encoded(data),
                     None => SnapshotBody::Previous(&current.as_ref().unwrap().snapshot),
                 },
-                (store.format, S::WRITE_VERSION),
+                S::WRITE_VERSION,
                 store.storage_key.clone(),
             )?;
             let snapshot = Snapshot { meta, snapshot };
@@ -739,9 +701,7 @@ pub(crate) fn private_tempfile(dir: &Path) -> io::Result<tempfile::NamedTempFile
 
 pub(crate) fn is_staged_tempfile(name: &OsStr) -> bool {
     let name = name.as_encoded_bytes();
-    // Older builds used tempfile's default six random characters and .mqx-.
     name.strip_prefix(TEMP_FILE_PREFIX.as_bytes())
-        .or_else(|| name.strip_prefix(b".mqx-"))
         .is_some_and(|suffix| {
             suffix.len() == TEMP_FILE_RANDOM_LEN && suffix.iter().all(u8::is_ascii_alphanumeric)
         })
@@ -869,11 +829,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
         let (_, staged) = private_tempfile(dir).unwrap().keep().unwrap();
-        let legacy = dir.join(".mqx-Ab12Xy");
-        fs::write(&legacy, b"partial snapshot").unwrap();
 
         let unrelated = [
             ".mqx-Ab12X",
+            ".mqx-Ab12Xy",
             ".mqx-Ab12XyZ",
             ".mqx-Ab12-y",
             ".mqx-stage-Ab12Xy~",
@@ -901,7 +860,6 @@ mod tests {
 
         remove_staged_tempfiles(dir).unwrap();
         assert!(!staged.exists());
-        assert!(!legacy.exists());
         for name in unrelated {
             assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
         }
@@ -934,7 +892,7 @@ mod tests {
                     &meta,
                     Bytes::new(),
                     SnapshotBody::Encoded(b"compacted"),
-                    (2, 1),
+                    1,
                     None,
                 )?;
                 Ok(Snapshot { meta, snapshot })
@@ -981,7 +939,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(Counts::default(), dir.path().into(), 2, None).unwrap();
+        let store = Store::open(Counts::default(), dir.path().into(), None).unwrap();
         let initial = store.build_snapshot().await.unwrap();
         let leader = Leadership {
             term: 1,
@@ -1011,7 +969,7 @@ mod tests {
                 },
             }))
         };
-        let app = EntryPayload::Normal(Command::App(version::encode(&8u8, 1, true).unwrap()));
+        let app = EntryPayload::Normal(Command::App(version::encode(&8u8, 1).unwrap()));
         for (index, (payload, expected)) in [
             (membership(&[1, 2]), 0), // only the snapshot header changes
             (heartbeat(1, 1), 1),     // node became alive
@@ -1055,7 +1013,6 @@ mod tests {
             .apply_entry(
                 &store.status,
                 &store.events,
-                2,
                 EntryOf::<Types> {
                     log_id: LogId::new(
                         Leadership {
@@ -1074,7 +1031,7 @@ mod tests {
             "a heartbeat stamped in the old term cannot renew"
         );
         assert_eq!(initial.snapshot.application().unwrap(), [0]);
-        let restarted = Store::open(Counts::default(), dir.path().into(), 2, None).unwrap();
+        let restarted = Store::open(Counts::default(), dir.path().into(), None).unwrap();
         assert_eq!(restarted.state.read().unwrap().app.0, 13);
         assert_eq!(restarted.status.borrow().retired, BTreeSet::from([2]));
         assert_eq!(
@@ -1117,12 +1074,11 @@ mod tests {
                 release: SyncMutex::new(wait),
             },
             dir.path().into(),
-            2,
             None,
         )
         .unwrap();
         assert_eq!(store.snapshot_size(), 0);
-        let body = version::encode(&(), 1, true).unwrap();
+        let body = version::encode(&(), 1).unwrap();
         let log_id = |index| {
             LogId::new(
                 Leadership {

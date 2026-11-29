@@ -871,39 +871,6 @@ async fn persistence_retries_failed_change_save_without_more_client_traffic() {
 }
 
 #[tokio::test]
-async fn persistence_upgrades_legacy_native_message_ages_before_ready() {
-    use mqx_broker::PersistentState;
-
-    let dir = tempfile::tempdir().unwrap();
-    let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();
-    let address = listen_address();
-    let old_source = dir.path().join("seed.db");
-    let native = dir.path().join("mosquitto.db.mqx");
-    fs::write(&old_source, mosquitto_v2_retained_database()).unwrap();
-    let old_image = PersistentState::read_mosquitto(&old_source, |_| 1)
-        .unwrap()
-        .unwrap();
-    assert!(old_image.needs_message_age_upgrade());
-    old_image.write_snapshot(&native).unwrap();
-    let old_inode = fs::metadata(&native).unwrap().ino();
-
-    let mut command = persistence_command(dir.path(), address, json!({"autosave_interval":0}));
-    let mut child = command.spawn().unwrap();
-    ready(&notify).await;
-    child.kill().await.unwrap();
-    let upgraded = PersistentState::read_snapshot(&native).unwrap().unwrap();
-    assert!(!upgraded.needs_message_age_upgrade());
-    assert_eq!(upgraded.counts().retained, 1);
-    let upgraded_inode = fs::metadata(&native).unwrap().ino();
-    assert_ne!(old_inode, upgraded_inode);
-
-    let mut child = command.spawn().unwrap();
-    ready(&notify).await;
-    child.kill().await.unwrap();
-    assert_eq!(fs::metadata(&native).unwrap().ino(), upgraded_inode);
-}
-
-#[tokio::test]
 async fn persistence_failed_final_save_exits_nonzero() {
     let dir = tempfile::tempdir().unwrap();
     let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();

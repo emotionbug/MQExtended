@@ -157,7 +157,7 @@ def exercise(root, server, cluster):
             peer_port = port()
         peer = f'127.0.0.1:{peer_port}'
         config.update(auto_recover=False, cluster={'node_id': 1, 'bind': peer, 'peers': {'1': peer}, 'data_dir': str(data),
-                                                   'state_format': 2, 'storage_reserve': 0, 'insecure_plaintext': True})
+                                                   'storage_reserve': 0, 'insecure_plaintext': True})
     else:
         config.update(persistence=True, persistence_location=str(data))
     path = work / 'broker.json'

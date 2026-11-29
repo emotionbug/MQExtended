@@ -184,9 +184,7 @@ impl Broker {
             | Operation::IotReceive(p, ..) => {
                 return self.resolve_write(lease, p).await;
             }
-            Operation::Subscribe(filters, at) | Operation::SubscribeDollarRoot(filters, at) => {
-                (filters, *at)
-            }
+            Operation::Subscribe(filters, at) => (filters, *at),
             _ => return Vec::new(),
         };
         let mut plan = SubscribePreflight {
@@ -197,7 +195,6 @@ impl Broker {
             verdicts: Vec::new(),
             reusable: BTreeMap::new(),
         };
-        let dollar_root = matches!(operation, Operation::SubscribeDollarRoot(..));
         let mut granted = BTreeSet::new();
         'filters: for filter in filters {
             match plan.allowed(SubscribeCheck::Filter(&filter.filter)).await {
@@ -207,7 +204,7 @@ impl Broker {
             }
             let previous = filters.len() > 1 && !granted.insert(filter.filter.as_str());
             let topics = self.read_state(|state| {
-                state.retained_check_topics(lease, filter, previous, subscribed_at, dollar_root)
+                state.retained_check_topics(lease, filter, previous, subscribed_at)
             });
             for topic in topics {
                 match plan.allowed(SubscribeCheck::Read(&topic)).await {
@@ -691,7 +688,7 @@ mod tests {
             broker
                 .act(
                     &sink,
-                    Operation::subscribe(
+                    Operation::Subscribe(
                         vec![SubscriptionRequest::legacy((
                             topic.clone(),
                             QoS::AtLeastOnce,
@@ -794,7 +791,7 @@ mod tests {
         let filters =
             ["db/#", "later"].map(|f| SubscriptionRequest::legacy((f.into(), QoS::AtMostOnce)));
         let reply = broker
-            .act(&reader, Operation::subscribe(filters.into(), broker.now()))
+            .act(&reader, Operation::Subscribe(filters.into(), broker.now()))
             .await
             .unwrap();
         assert_eq!(reply, Reply::RetainedAclError);
@@ -824,7 +821,7 @@ mod tests {
                 broker
                     .act(
                         &sink,
-                        Operation::subscribe(
+                        Operation::Subscribe(
                             vec![SubscriptionRequest::legacy((
                                 "topic".into(),
                                 QoS::AtLeastOnce
@@ -936,7 +933,7 @@ mod tests {
             broker
                 .act(
                     &sink,
-                    Operation::subscribe(
+                    Operation::Subscribe(
                         vec![SubscriptionRequest::legacy((
                             "topic".into(),
                             QoS::AtLeastOnce

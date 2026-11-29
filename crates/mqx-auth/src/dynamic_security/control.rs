@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_policy_indexes_match_legacy_compact_snapshot_and_follow_edits() {
+    fn dynamic_policy_indexes_survive_snapshot_restore_and_follow_edits() {
         use crate::Access::{Subscribe, Unsubscribe};
 
         let source = json!({
@@ -1132,27 +1132,8 @@ mod tests {
             "anonymousGroup": "open"
         });
         let original = DynamicSecurity::parse(source.to_string().as_bytes()).unwrap();
-        let legacy_groups: BTreeMap<_, _> = original
-            .groups
-            .iter()
-            .map(|(name, group)| (name, (&group.text, &group.roles)))
-            .collect();
-        let legacy_roles: BTreeMap<_, _> = original
-            .roles
-            .iter()
-            .map(|(name, role)| (name, (&role.text, role.allow_wildcards, &role.acls.entries)))
-            .collect();
-        let legacy = rmp_serde::to_vec(&(
-            &original.clients,
-            legacy_groups,
-            legacy_roles,
-            &original.anonymous_group,
-            original.defaults,
-            original.change_index,
-        ))
-        .unwrap();
-        assert_eq!(rmp_serde::to_vec(&original).unwrap(), legacy);
-        let mut state: DynamicSecurity = rmp_serde::from_slice(&legacy).unwrap();
+        let bytes = rmp_serde::to_vec(&original).unwrap();
+        let mut state: DynamicSecurity = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(state.to_json().unwrap(), original.to_json().unwrap());
         assert_eq!(
             state.groups["active"].members,

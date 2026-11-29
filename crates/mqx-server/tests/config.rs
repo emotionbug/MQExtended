@@ -705,28 +705,7 @@ fn cluster_membership_and_default_deadlines_reach_the_raft_config() {
 }
 
 #[test]
-fn cluster_replay_window_defaults_on_with_state_format_2() {
-    assert!(!parse(&json!({})).cluster_qos1_replay_batch);
-    for (extra, enabled) in [
-        (json!({}), true),
-        (json!({"state_format":2}), true),
-        (json!({"qos1_replay_batch":true}), true),
-        (json!({"qos1_replay_batch":false}), false),
-        (json!({"state_format":1}), false),
-        (json!({"state_format":1,"qos1_replay_batch":true}), true),
-        (json!({"state_format":1,"qos1_replay_batch":false}), false),
-    ] {
-        assert_eq!(
-            parse(&cluster_tls(extra)).cluster_qos1_replay_batch,
-            enabled
-        );
-    }
-    reject(&cluster_tls(json!({"qos1_replay_batch":"twice"})));
-    assert!(ServerConfig::parse(r#"{"cluster":{"node_id":1,"bind":"127.0.0.1:9001","data_dir":"state","peers":{"1":"127.0.0.1:9001"},"insecure_plaintext":true,"qos1_replay_batch":true,"qos1_replay_batch":false}}"#).is_err());
-}
-
-#[test]
-fn automatic_recovery_defaults_by_mode_and_validates_its_timeout_and_state_format() {
+fn automatic_recovery_defaults_by_mode_and_validates_its_timeout() {
     assert!(ServerConfig::default().auto_recover);
     assert!(!parse(&json!({"auto_recover":false})).auto_recover);
     let standalone = parse(&json!({"auto_recover_timeout":700}));
@@ -740,14 +719,10 @@ fn automatic_recovery_defaults_by_mode_and_validates_its_timeout_and_state_forma
         .as_object_mut()
         .unwrap()
         .remove("2");
-    for (input, enabled) in [
-        (single, true),
-        (cluster_tls(json!({"state_format":2})), true),
-        (cluster_tls(json!({"state_format":1})), false),
-    ] {
+    for input in [single, cluster_tls(json!({}))] {
         let config = parse(&input);
-        assert_eq!(config.auto_recover, enabled);
-        assert_eq!(config.cluster.unwrap().auto_recover, enabled);
+        assert!(config.auto_recover);
+        assert!(config.cluster.unwrap().auto_recover);
     }
     let mut disabled = cluster_tls(json!({}));
     disabled["auto_recover"] = json!(false);
@@ -767,9 +742,6 @@ fn automatic_recovery_defaults_by_mode_and_validates_its_timeout_and_state_forma
         );
     }
     reject(&json!({"auto_recover":false,"auto_recover_timeout":700}));
-    let mut invalid = cluster_tls(json!({"state_format":1}));
-    invalid["auto_recover"] = json!(true);
-    reject(&invalid);
 }
 
 #[test]
@@ -788,7 +760,6 @@ fn membership_generation_can_exclude_the_local_node_but_bootstrap_cannot() {
     reject(&input);
     let join = parse(&cluster_tls(json!({"join":true}))).cluster.unwrap();
     assert!(join.join && join.auto_recover);
-    reject(&cluster_tls(json!({"join":true,"state_format":1})));
 }
 
 #[test]
@@ -806,9 +777,21 @@ fn partial_or_conflicting_cluster_configuration_fails_at_startup() {
         json!({"peers":{"2":"0.0.0.0:9002"}}),
         json!({"election_timeout":[100]}),
         json!({"request_timeout":0}),
-        json!({"unknown":1}),
     ] {
         reject(&json!({"cluster":options}));
+    }
+    for (key, value) in [
+        ("unknown", json!(1)),
+        ("state_format", json!(2)),
+        ("qos1_replay_batch", json!(true)),
+    ] {
+        let input = cluster_tls(json!({(key): value}));
+        assert_eq!(
+            ServerConfig::parse(&input.to_string())
+                .unwrap_err()
+                .to_string(),
+            format!("Error: Unknown configuration variable '{key}'. (at <config>, $.cluster)")
+        );
     }
     assert!(ServerConfig::parse(r#"{"cluster":{"node_id":18446744073709551616}}"#).is_err());
     for options in [

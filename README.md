@@ -60,9 +60,9 @@ sudo mkdir -m 0755 "/opt/mqextended/releases/$release" &&
 sudo install -D -m 0755 "$bundle/bin/mqextended" "/opt/mqextended/releases/$release/bin/mqextended"
 ```
 
-If the installed service already uses JSON, keep its configuration and unit unless you are opting in to other changes. If it uses an older line-based configuration, [translate it to JSON](docs/migration.md#1-check-the-configuration), validate it with the new binary, and prepare a unit whose `ExecStart` passes the JSON path.
+Keep the installed configuration and unit unless you are opting in to other changes.
 
-Stop the service cleanly (`sudo systemctl stop mqextended.service`); check its journal for save errors before backing up `/etc/mqextended`, the unit and the contents of `/var/lib/mqextended`. Record the previous target of `/opt/mqextended/current` and keep that release. If changing the configuration path, install the new JSON file and updated unit and run `sudo systemctl daemon-reload` before starting the new release.
+Stop the service cleanly (`sudo systemctl stop mqextended.service`); check its journal for save errors before backing up `/etc/mqextended`, the unit and the contents of `/var/lib/mqextended`. Record the previous target of `/opt/mqextended/current` and keep that release. If the configuration or unit changes, install the new files and run `sudo systemctl daemon-reload` before starting the new release.
 
 With the service stopped, point `current` to the new release:
 
@@ -71,7 +71,7 @@ sudo ln -s "releases/$release" /opt/mqextended/.current-next &&
 sudo mv -T /opt/mqextended/.current-next /opt/mqextended/current
 ```
 
-Start the service and check readiness and client traffic as on first install. To roll back, stop it, keep a separate backup of the post-upgrade state, and switch `current` back using the previous release name. Restore the old configuration if it changed. If you cannot establish that the old binary can read the new state, restore the pre-upgrade state backup before starting it; that discards changes since the backup. Restore the old unit and run `sudo systemctl daemon-reload` if the unit changed.
+Start the service and check readiness and client traffic as on first install. To roll back, stop it, keep a separate backup of the post-upgrade state, and switch `current` back using the previous release name. Restore the old configuration if it changed, and restore the pre-upgrade state backup before starting the old binary; that discards changes since the backup. Restore the old unit and run `sudo systemctl daemon-reload` if the unit changed.
 
 ## Documentation
 

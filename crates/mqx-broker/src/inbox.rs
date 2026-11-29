@@ -8,44 +8,21 @@ use std::{
 use bytes::Bytes;
 use mqx_codec::v5::Property;
 use mqx_codec::{PacketId, QoS};
-use serde::{Deserialize, Serialize, ser::SerializeStruct};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     BrokerConfig,
     persistence::{PersistentOutgoing, PersistentSession},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Publisher {
     pub(crate) id: Arc<str>,
     pub(crate) username: Option<Arc<str>>,
     pub(crate) security: u64,
-    #[serde(default)]
     pub(crate) dynamic_security: Option<bool>,
-    #[serde(default)]
     pub(crate) external: Option<(u32, mqx_auth::external::Binding)>,
-    #[serde(default)]
     pub(crate) device_target: Option<Arc<str>>,
-}
-
-impl Serialize for Publisher {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let device = self.device_target.is_some();
-        let external = device || self.external.is_some();
-        let mut publisher = serializer
-            .serialize_struct("Publisher", 4 + usize::from(external) + usize::from(device))?;
-        publisher.serialize_field("id", &self.id)?;
-        publisher.serialize_field("username", &self.username)?;
-        publisher.serialize_field("security", &self.security)?;
-        publisher.serialize_field("dynamic_security", &self.dynamic_security)?;
-        if external {
-            publisher.serialize_field("external", &self.external)?;
-        }
-        if device {
-            publisher.serialize_field("device_target", &self.device_target)?;
-        }
-        publisher.end()
-    }
 }
 
 pub(crate) const MAX_MESSAGE_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
@@ -57,12 +34,9 @@ pub(crate) struct Message {
     pub(crate) payload: Bytes,
     pub(crate) qos: QoS,
     pub(crate) retain: bool,
-    #[serde(default)]
     pub(crate) properties: Vec<PublishProperty>,
-    #[serde(default)]
     pub(crate) expires: Option<Duration>,
     /// Absolute broker deadline, independent of whether the publisher sent an MQTT 5 property.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) broker_expires: Option<Duration>,
 }
 
@@ -168,7 +142,6 @@ pub(crate) struct Delivery {
     pub(crate) qos: QoS,
     pub(crate) retain: bool,
     pub(crate) dedup_id: Option<DedupId>,
-    #[serde(default)]
     pub(crate) subscription_identifier: u32,
 }
 
@@ -262,7 +235,6 @@ const REPLAY_BATCH_BYTES: usize = 16 * 1024;
 pub(crate) struct OutboundPrefix {
     next_unsent: usize,
     ids: Vec<PacketId>,
-    #[serde(default)]
     now: Duration,
 }
 
@@ -469,17 +441,11 @@ pub(crate) struct Inbox {
     incoming: BTreeMap<PacketId, Incoming>,
     incoming_bytes: usize,
     incoming_slots: usize,
-    #[serde(default)]
     pub(crate) receive_maximum: Option<u16>,
-    #[serde(default)]
     send_used: usize,
-    #[serde(default)]
     pub(crate) bridge_receive_maximum: Option<u16>,
-    #[serde(default)]
     payloadless: usize,
-    #[serde(default)]
     expiry: Option<Duration>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     bridge_mids: BTreeSet<PacketId>,
     #[serde(skip)]
     occupied_mids: MidRuns,
@@ -519,13 +485,13 @@ pub(crate) enum Receive {
 }
 
 pub(crate) fn queue_message_expiry(message: &Message) -> Duration {
-    // Legacy snapshots without a clock need an initial, replicated time anchor.
-    message.broker_expires.map_or(Duration::ZERO, |at| {
-        message
-            .expires
-            .and_then(|mqtt| mqtt.as_secs().checked_add(1))
-            .map_or(at, |mqtt| at.min(Duration::from_secs(mqtt)))
-    })
+    let at = message
+        .broker_expires
+        .expect("queued message has a broker deadline");
+    message
+        .expires
+        .and_then(|mqtt| mqtt.as_secs().checked_add(1))
+        .map_or(at, |mqtt| at.min(Duration::from_secs(mqtt)))
 }
 
 pub(crate) fn queue_expiry_tick(at: Duration) -> Duration {
@@ -542,13 +508,6 @@ pub(crate) fn queue_expiry_tick(at: Duration) -> Duration {
 fn schedule_queue_expiry(expiry: &mut Option<Duration>, message: &Message) {
     let at = queue_expiry_tick(queue_message_expiry(message));
     *expiry = Some(expiry.map_or(at, |previous| previous.min(at)));
-}
-
-pub(crate) fn expire_queued_message(message: &mut Arc<Message>, now: Duration) -> bool {
-    if message.broker_expires.is_none() {
-        Arc::make_mut(message).cap_age(now);
-    }
-    message.expired(now)
 }
 
 impl Inbox {
@@ -699,12 +658,6 @@ impl Inbox {
         self.queue_positions.rebuild(&self.queued);
     }
 
-    pub(crate) fn restore_expiry(&mut self) {
-        if self.expiry.is_none() {
-            self.rebuild_expiry();
-        }
-    }
-
     fn rebuild_expiry(&mut self) {
         let mut expiry = None;
         self.visit_messages(|message| schedule_queue_expiry(&mut expiry, message));
@@ -726,10 +679,10 @@ impl Inbox {
         self.in_flight.retain_mut(|entry| {
             let reserved = index < next_unsent;
             index += 1;
-            let Some(delivery) = entry.delivery.as_mut() else {
+            let Some(delivery) = entry.delivery.as_ref() else {
                 return true;
             };
-            if !expire_queued_message(&mut delivery.message, now) {
+            if !delivery.message.expired(now) {
                 schedule_queue_expiry(&mut expiry, &delivery.message);
                 return true;
             }
@@ -756,10 +709,10 @@ impl Inbox {
         });
         let queue_len = self.queued.len();
         self.queued.retain_mut(|entry| {
-            let Some(delivery) = entry.delivery.as_mut() else {
+            let Some(delivery) = entry.delivery.as_ref() else {
                 return true;
             };
-            if !expire_queued_message(&mut delivery.message, now) {
+            if !delivery.message.expired(now) {
                 schedule_queue_expiry(&mut expiry, &delivery.message);
                 return true;
             }
@@ -786,10 +739,10 @@ impl Inbox {
         trim_queue(&mut self.in_flight);
         trim_queue(&mut self.queued);
         for entry in self.incoming.values_mut() {
-            let Some(message) = &mut entry.message else {
+            let Some(message) = &entry.message else {
                 continue;
             };
-            if expire_queued_message(message, now) {
+            if message.expired(now) {
                 expired += 1;
                 self.incoming_bytes -= message.payload.len();
                 self.payloadless += 1;
@@ -996,7 +949,6 @@ impl Inbox {
 
     // database.c: db__ready_for_queue adds one flight window while online.
     // Unlike Mosquitto, count all queued traffic, including offline QoS 0.
-    // The existing total counters include QoS 0 in older snapshots too.
     fn queue_available(&self, online: bool, config: &BrokerConfig) -> bool {
         let extra_count = if online { self.send_maximum(config) } else { 0 };
         let extra_bytes = if online { config.max_inflight_bytes } else { 0 };
@@ -1129,7 +1081,7 @@ impl Inbox {
     // database.c: db__message_write_inflight_out_latest starts at the head
     // when a new QoS 0 follows the only already-written in-flight message.
     // The write's expiry check can then free that message's send quota.
-    pub(crate) fn expired_before_qos0(&self, now: Duration) -> bool {
+    fn expired_before_qos0(&self, now: Duration) -> bool {
         self.receive_maximum.is_some()
             && self.next_unsent == 1
             && self.in_flight.get(1).is_some_and(|entry| {
@@ -1194,18 +1146,6 @@ impl Inbox {
         }
     }
 
-    // database.c: db__message_delete_outgoing, db__message_update_outgoing;
-    // lib/handle_pubrec.c: even an unknown PUBREC gets a PUBREL on v3.x.
-    pub(crate) fn ack(&mut self, id: PacketId, kind: Ack, config: &BrokerConfig) -> bool {
-        self.acknowledge(id, kind, config, false)
-    }
-
-    // The apply meaning of a replicated `Operation::Ack`, kept for WAL and
-    // snapshot replay: a PUBREC naming a queued QoS 2 id marks it received.
-    pub(crate) fn replay_ack(&mut self, id: PacketId, kind: Ack, config: &BrokerConfig) -> bool {
-        self.acknowledge(id, kind, config, true)
-    }
-
     pub(crate) fn iot_direct_nonce(&self, id: PacketId) -> Option<[u8; 16]> {
         let entry = if self.flight_positions.duplicates {
             self.in_flight
@@ -1219,6 +1159,7 @@ impl Inbox {
         crate::iot::direct_nonce(&entry.delivery.as_ref()?.message)
     }
 
+    #[cfg(test)]
     pub(crate) fn in_flight(&self, id: PacketId) -> bool {
         self.flight_positions.get(&self.in_flight, id).is_some()
     }
@@ -1246,13 +1187,9 @@ impl Inbox {
             .count()
     }
 
-    fn acknowledge(
-        &mut self,
-        id: PacketId,
-        kind: Ack,
-        config: &BrokerConfig,
-        queued_pubrec: bool,
-    ) -> bool {
+    // database.c: db__message_delete_outgoing, db__message_update_outgoing;
+    // lib/handle_pubrec.c: even an unknown PUBREC gets a PUBREL on v3.x.
+    pub(crate) fn ack(&mut self, id: PacketId, kind: Ack, config: &BrokerConfig) -> bool {
         // lib/handle_pubackcomp.c: even unknown ACK/COMP returns send quota.
         // database.c: oversize drops and negative PUBREC remove the message
         // without returning this quota for the current connection.
@@ -1285,8 +1222,7 @@ impl Inbox {
             if kind != Ack::Received {
                 self.remove_flight(index);
             }
-        } else if kind != Ack::Expired
-            && (queued_pubrec || kind != Ack::Received)
+        } else if !matches!(kind, Ack::Expired | Ack::Received)
             && let Some(index) = self.queue_positions.get(&self.queued, id)
         {
             // handle_pubrec.c: handle__pubrec calls db__message_update_outgoing
@@ -1299,15 +1235,13 @@ impl Inbox {
             if !ack_entry(entry, kind) {
                 return false;
             }
-            if kind != Ack::Received {
-                let Some(entry) = self.queued.remove(index) else {
-                    debug_assert!(false, "indexed queued entry must still exist after ACK");
-                    return true;
-                };
-                self.queue_positions.removed(&self.queued, index, entry.id);
-                self.remove_queued_stats(&entry);
-                trim_queue(&mut self.queued);
-            }
+            let Some(entry) = self.queued.remove(index) else {
+                debug_assert!(false, "indexed queued entry must still exist after ACK");
+                return true;
+            };
+            self.queue_positions.removed(&self.queued, index, entry.id);
+            self.remove_queued_stats(&entry);
+            trim_queue(&mut self.queued);
         }
         if kind != Ack::Received {
             self.promote(config);
@@ -1650,7 +1584,7 @@ mod tests {
                 retain: false,
                 properties: Vec::new(),
                 expires: None,
-                broker_expires: None,
+                broker_expires: Some(MAX_MESSAGE_AGE),
             }),
             qos,
             retain: false,
@@ -2097,34 +2031,6 @@ mod tests {
         assert!(inbox.ack(first, Ack::Received, &config));
         assert!(inbox.ack(first, Ack::Completed, &config));
         assert_publish_id(&mut inbox, &config, 2);
-    }
-
-    // A replicated `Operation::Ack` written by an older binary must replay
-    // as it applied then: the queued message is marked received and is not
-    // sent after promotion.
-    #[test]
-    fn replayed_pubrec_for_a_queued_id_keeps_its_original_meaning() {
-        let config = BrokerConfig {
-            max_inflight_messages: 1,
-            ..BrokerConfig::default()
-        };
-        let mut inbox = Inbox::default();
-        for _ in 0..2 {
-            inbox.offer(
-                delivery(b"", QoS::ExactlyOnce),
-                true,
-                QoS::ExactlyOnce,
-                &config,
-            );
-        }
-        assert_publish_id(&mut inbox, &config, 1);
-        assert!(inbox.replay_ack(PacketId::new(2).unwrap(), Ack::Received, &config));
-        let first = PacketId::new(1).unwrap();
-        assert!(inbox.replay_ack(first, Ack::Received, &config));
-        assert!(inbox.replay_ack(first, Ack::Completed, &config));
-        assert!(inbox.next_outbound(&config, Duration::ZERO).is_none());
-        assert!(inbox.replay_ack(PacketId::new(2).unwrap(), Ack::Completed, &config));
-        assert!(inbox.outgoing_count() == 0);
     }
 
     // database.c: db__ready_for_flight and db__ready_for_queue count bytes

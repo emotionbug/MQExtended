@@ -28,11 +28,6 @@
 {{- if .Values.rollout.automatic -}}
   {{- $_ := set $cluster "kubernetes_rollout" $voterNames -}}
 {{- end -}}
-{{- with .Values.qos1ReplayBatch -}}
-  {{- if hasKey . "enabled" -}}
-    {{- $_ := set $cluster "qos1_replay_batch" .enabled -}}
-  {{- end -}}
-{{- end -}}
 {{- range $name, $value := .Values.brokerOptions -}}
   {{- if hasPrefix "cluster_" $name -}}
     {{- $_ := set $cluster (trimPrefix "cluster_" $name) $value -}}

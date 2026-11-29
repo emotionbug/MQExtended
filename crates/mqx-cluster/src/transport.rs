@@ -1506,7 +1506,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mesh_requests_pipeline_legacy_frames_and_wait_for_the_last_reply() {
+    async fn mesh_requests_pipeline_frames_and_wait_for_the_last_reply() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let members = BTreeMap::from([(
@@ -1557,8 +1557,8 @@ mod tests {
             assert_eq!(opening, endpoint.rpc_header(2, Op::Session).unwrap());
             socket.write_u8(0).await.unwrap();
 
-            // An old peer reads the regular id/op/length frames. All must be
-            // readable before the first completion, on the same session.
+            // Every request must be readable before the first completion
+            // without opening a second session.
             for (offset, body) in expected.into_iter().enumerate() {
                 assert_eq!(socket.read_u64().await.unwrap(), offset as u64 + 1);
                 assert_eq!(socket.read_u8().await.unwrap(), Op::MeshRequest as u8);

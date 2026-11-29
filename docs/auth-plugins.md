@@ -188,6 +188,6 @@ The native ACL determines publish and delivery permissions, including checks for
 
 ## In a cluster
 
-- Give every node the same plugin declarations and options. For `mqext_kms.so`, use the same pinned public keys and ACL policy on all nodes. For compatibility plugins, let every node reach the back-ends. Add, remove or reconfigure a plugin only with the whole cluster stopped, after every node runs a build that supports it ([upgrades](cluster.md#upgrades)). The node serving a client authenticates it.
+- Give every node the same plugin declarations and options. For `mqext_kms.so`, use the same pinned public keys and ACL policy on all nodes. For compatibility plugins, let every node reach the back-ends. Add, remove or reconfigure a plugin only with the whole cluster stopped: every node applies replicated ACL checks through its own copy of the plugin, and a node configured differently would decide differently. The node serving a client authenticates it.
 - For plugins that answer ACL checks, one node obtains the verdict and commits it through the replicated log so each node applies the same decision at the same point. A delivery or will that is waiting for a verdict is replicated state. If the node asking the back-end fails, the leader asks again.
 - A reusable verdict (auth-plug `acl_cacheseconds` above 0, go-auth's memory cache) is shared by all nodes until it expires. The plugins cache per process, so a cluster asks the back-end less often than separate brokers would. Authentication caches stay per node.

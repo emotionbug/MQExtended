@@ -74,7 +74,6 @@ pub(crate) struct LifecycleConnect {
     pub(crate) id: [u8; 16],
     pub(crate) ip: Option<IpAddr>,
     pub(crate) keep_alive: u16,
-    #[serde(default)]
     pub(crate) socket: Option<crate::IotSocketInfo>,
 }
 
@@ -112,7 +111,6 @@ impl LifecycleEnd {
 pub(super) struct LifecycleSession {
     id: [u8; 16],
     exclusive_thing: Option<Box<str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source_ip: Option<IpAddr>,
 }
 

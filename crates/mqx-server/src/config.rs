@@ -55,7 +55,6 @@ pub struct ServerConfig {
     pub storage_kms: Option<crate::storage_kms::Config>,
     pub aws_iot_config: Option<PathBuf>,
     pub cluster: Option<ClusterConfig>,
-    pub cluster_qos1_replay_batch: bool,
     pub cluster_kubernetes_rollout: Option<BTreeMap<u64, String>>,
     pub auto_recover: bool,
     pub auto_recover_timeout: Option<Duration>,
@@ -552,7 +551,6 @@ impl Default for Parser {
                 storage_kms: None,
                 aws_iot_config: None,
                 cluster: None,
-                cluster_qos1_replay_batch: false,
                 cluster_kubernetes_rollout: None,
                 auto_recover: true,
                 auto_recover_timeout: None,
@@ -589,15 +587,10 @@ impl Parser {
         }
         drop(bridge_ids);
         if let Some((path, mut section)) = self.cluster.take() {
-            let replay_batch = section.qos1_replay_batch;
             let rollout = section.kubernetes_rollout.take();
             let mut cluster = section
                 .finish()
                 .map_err(|error| error.at_scope(&path, "$.cluster"))?;
-            // Keep legacy replay by default in format 1. Format 2 alone does
-            // not prove that the other voters and learners support batching.
-            self.config.cluster_qos1_replay_batch =
-                replay_batch.unwrap_or(cluster.state_format == 2);
             if let Some(names) = rollout {
                 if names.len() != cluster.peers.len()
                     || !cluster.peers.contains_key(&cluster.node_id)
@@ -612,8 +605,7 @@ impl Parser {
             }
             if !self.auto_recover_seen {
                 // A membership change can intentionally omit this node.
-                self.config.auto_recover =
-                    cluster.state_format == 2 && cluster.peers.contains_key(&cluster.node_id);
+                self.config.auto_recover = cluster.peers.contains_key(&cluster.node_id);
             }
             cluster.auto_recover = self.config.auto_recover;
             cluster.auto_recover_timeout = self.config.auto_recover_timeout;
@@ -630,10 +622,9 @@ impl Parser {
         }
         if self.config.storage_kms.is_some() {
             match self.config.cluster.as_ref() {
-                Some(cluster) if cluster.state_format != 2 || cluster.auto_recover => {
+                Some(cluster) if cluster.auto_recover => {
                     return Err(ServerError::Arguments(
-                        "storage_kms requires cluster state_format 2 and auto_recover false."
-                            .into(),
+                        "storage_kms requires auto_recover false in cluster mode.".into(),
                     ));
                 }
                 Some(_) if self.config.persistence.enabled => {
@@ -1470,8 +1461,6 @@ struct ClusterSection {
     peers: BTreeMap<u64, SocketAddr>,
     join: Option<bool>,
     membership_generation: Option<u64>,
-    state_format: Option<u16>,
-    qos1_replay_batch: Option<bool>,
     kubernetes_rollout: Option<Vec<String>>,
     data_dir: Option<PathBuf>,
     heartbeat: Option<Duration>,
@@ -1515,13 +1504,6 @@ impl ClusterSection {
                 "join" if self.join.is_none() => self.join = Some(v.boolean()?),
                 "membership_generation" if self.membership_generation.is_none() => {
                     self.membership_generation = Some(v.unsigned()?);
-                }
-                "state_format" if self.state_format.is_none() => {
-                    self.state_format =
-                        Some(v.range(1, 2, "'state_format' must be 1 or 2.")? as u16);
-                }
-                "qos1_replay_batch" if self.qos1_replay_batch.is_none() => {
-                    self.qos1_replay_batch = Some(v.boolean()?);
                 }
                 "peers" => {
                     for (key, json) in v.object()? {
@@ -1613,8 +1595,6 @@ impl ClusterSection {
                 | "bind"
                 | "join"
                 | "membership_generation"
-                | "state_format"
-                | "qos1_replay_batch"
                 | "kubernetes_rollout"
                 | "heartbeat_interval"
                 | "election_timeout"
@@ -1647,9 +1627,6 @@ impl ClusterSection {
         if self.peers.is_empty() || (join && self.peers.len() < 2) {
             return Err("Cluster configuration requires peers, including an existing seed when 'join' is true.".into());
         }
-        if self.state_format == Some(1) && (join || generation != 0) {
-            return Err("Dynamic membership requires 'state_format' 2.".into());
-        }
         let allow_plaintext = self.insecure_plaintext == Some(true);
         let security = match (self.cafile, self.certfile, self.keyfile) {
             (Some(_), Some(_), Some(_)) if allow_plaintext => {
@@ -1681,9 +1658,6 @@ impl ClusterSection {
         let mut config = ClusterConfig::new(id, bind, self.peers, data_dir, security);
         config.join = join;
         config.membership_generation = generation;
-        if let Some(format) = self.state_format {
-            config.state_format = format;
-        }
         if let Some(interval) = self.heartbeat {
             config.heartbeat_interval = interval;
         }

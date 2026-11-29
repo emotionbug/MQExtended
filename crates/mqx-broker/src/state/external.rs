@@ -789,7 +789,6 @@ impl State {
         entry: &SubscriptionRequest,
         already_granted: bool,
         now: Duration,
-        dollar_root: bool,
     ) -> Vec<Box<str>> {
         let mut topics = Vec::new();
         let Some(session) = self.claimed_session(lease) else {
@@ -811,7 +810,7 @@ impl State {
             self.retained.inspect(
                 path,
                 now,
-                dollar_root,
+                session.internal_bridge.is_none(),
                 self.config.retain_max_age,
                 |source| self.sessions.contains_key(source),
                 |message| {
@@ -860,11 +859,7 @@ impl State {
             .pending_wills
             .front()
             .is_some_and(|will| will.expired(now));
-        self.pending_wills.retain_mut(|will| {
-            // Legacy Raft snapshots did not record when the Will first awaited a verdict.
-            will.published_at.get_or_insert(now);
-            !will.expired(now)
-        });
+        self.pending_wills.retain(|will| !will.expired(now));
         trim_queue(&mut self.pending_wills);
         self.pending_will_expiry = self.pending_wills.iter().map(PendingWill::deadline).min();
         if advance && let Some(next) = self.pending_wills.front() {
@@ -1081,7 +1076,7 @@ impl State {
             advanced = true;
             if decision == AclDecision::Allow {
                 self.publish_with_verdicts(
-                    will.into_message(now),
+                    will.into_message(),
                     context.with_pins(&pinned, false),
                     effects,
                 );

@@ -8,11 +8,9 @@ autoRecover:
   # only reached a discarded branch are lost. Set false to wait for quorum.
   enabled: true
 rollout:
-  # Let each voter replace its own outdated Pod when every voter is healthy.
+  # Roll out Pod template changes one voter at a time while every voter is healthy.
+  # Do not use a rolling restart to switch broker builds.
   automatic: true
-# Omit enabled to use the broker default. Set enabled: false during a
-# mixed-version upgrade until every voter and learner can read replay commands.
-qos1ReplayBatch: {}
 # Disable Nagle on accepted TCP connections. Small frames may use more packets.
 setTcpNoDelay: false
 # Typed broker JSON overrides (YAML booleans, integers and duration strings).

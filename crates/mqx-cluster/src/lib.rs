@@ -5,8 +5,8 @@
 //!
 //! With an at-rest key, WAL entry bodies and snapshot contents are encrypted.
 //! WAL framing, log IDs, vote/commit/purge records, and node identity stay clear.
-//! Snapshot transfers keep their original wire format and use the configured
-//! transport security, not the local at-rest key.
+//! Snapshot transfers use the configured transport security, not the local
+//! at-rest key.
 
 mod admission;
 mod at_rest;
@@ -91,16 +91,15 @@ pub trait StateMachine: Send + Sync + 'static {
     type Command: Serialize + DeserializeOwned + Clone + Debug + Send + Sync + 'static;
     type Response: Serialize + DeserializeOwned + Clone + Debug + Send + Sync + 'static;
 
-    /// Application payload schema to write. Keep this at the previous version
-    /// until every replica's command and snapshot readers support the new one.
+    /// Application payload schema written by this state machine.
     const WRITE_VERSION: u16 = 1;
 
-    /// Accepted application payload versions. Default readers handle schema 1.
+    /// Whether this state machine understands the supplied application schema.
     fn supports_version(version: u16) -> bool {
         version == 1
     }
 
-    /// Override when decoding older schemas requires translating their commands.
+    /// Decode a command in a supported application schema.
     fn decode_command(_version: u16, bytes: &[u8]) -> Result<Self::Command, ClusterError> {
         Ok(transport::decode(bytes)?)
     }
@@ -147,7 +146,7 @@ pub trait StateMachine: Send + Sync + 'static {
     /// Replace replicated state with this snapshot. Do not replay historical effects.
     fn restore(&mut self, bytes: &[u8]) -> Result<(), ClusterError>;
 
-    /// Override when older snapshot schemas need a migration on restore.
+    /// Restore a snapshot in a supported application schema.
     fn restore_versioned(&mut self, _version: u16, bytes: &[u8]) -> Result<(), ClusterError> {
         self.restore(bytes)
     }
@@ -176,15 +175,12 @@ pub struct ClusterConfig {
     pub join: bool,
     /// Monotonically increasing desired membership revision; zero only bootstraps.
     pub membership_generation: u64,
-    /// Write legacy format 1 for a rolling upgrade from static membership, or
-    /// format 2 for tagged payloads and dynamic membership.
-    pub state_format: u16,
     /// Opt in to recovering without a quorum, discarding divergent state if needed.
     pub auto_recover: bool,
     /// Defaults to the lease timeout; only valid with automatic recovery enabled.
     pub auto_recover_timeout: Option<Duration>,
     pub data_dir: PathBuf,
-    /// Local at-rest key for a new or already encrypted state-format-2 store.
+    /// Local at-rest key for a new or already encrypted cluster store.
     /// Cannot be combined with automatic recovery.
     pub storage_key: Option<mqx_atrest::DataKey>,
     /// Emergency reserve in bytes. `None` is automatic; `Some(0)` disables
@@ -226,7 +222,6 @@ impl ClusterConfig {
             peers,
             join: false,
             membership_generation: 0,
-            state_format: 2,
             auto_recover: false,
             auto_recover_timeout: None,
             data_dir,
@@ -288,11 +283,6 @@ impl ClusterConfig {
                     "'auto_recover true' is incompatible with at-rest encryption",
                 ));
             }
-            if self.state_format != 2 {
-                return Err(invalid(
-                    "'auto_recover true' requires 'cluster_state_format 2'",
-                ));
-            }
             if !self.peers.contains_key(&self.node_id) {
                 return Err(invalid(
                     "'auto_recover true' requires a 'cluster_peer' entry for this node",
@@ -338,21 +328,7 @@ impl ClusterConfig {
         self.validate_storage_reserve()?;
         let invalid = ClusterError::InvalidConfig;
         membership::validate_peers(&self.peers)?;
-        if !matches!(self.state_format, 1 | 2) {
-            return Err(ClusterError::UnsupportedVersion {
-                kind: "state write format",
-                version: self.state_format,
-            });
-        }
         self.validate_auto_recover()?;
-        if self.storage_key.is_some() && self.state_format != 2 {
-            return Err(invalid(
-                "at-rest encryption requires 'cluster_state_format 2'".into(),
-            ));
-        }
-        if self.state_format == 1 && (self.join || self.membership_generation != 0) {
-            return Err(invalid("dynamic membership requires state format 2".into()));
-        }
         if !(1..=MAX_SNAPSHOT_SIZE).contains(&self.max_snapshot_size) {
             return Err(invalid(format!(
                 "max_snapshot_size must be between 1 and {MAX_SNAPSHOT_SIZE} bytes"

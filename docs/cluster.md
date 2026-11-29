@@ -25,11 +25,9 @@ Put peer settings in the `cluster` object of your [broker JSON](configuration.md
 | `request_timeout` | Deadline in milliseconds for a replicated write, including leader changes | `5000` |
 | `join` | `true` starts an empty node as a new member of a running cluster instead of bootstrapping one | `false` |
 | `membership_generation` | Integer version of `peers`; increase to request a membership change | `0` |
-| `state_format` | `1` or `2`, the on-disk and wire format this node writes; see [upgrades](#upgrades) | `2` |
-| `qos1_replay_batch` | `true` reserves a bounded window of ready MQTT 3.x QoS 1 messages in one commit when a persistent subscriber resumes; see [upgrades](#upgrades) | `true` in state format 2; `false` in format 1 |
 | `kubernetes_rollout` | Array of StatefulSet names for [automatic Kubernetes rollout](#restart-and-upgrade), one per peer in ascending node ID order; the broker reads the namespace and credentials from the projected service account volume | off; set by the Helm chart |
 
-`auto_recover` and `auto_recover_timeout` are top-level settings, not part of `cluster`. Recovery defaults to `true` except when `cluster.state_format` is `1` or `cluster.peers` has no entry for this node. If `auto_recover` is enabled, `auto_recover_timeout` is the wait without quorum before continuing alone, in milliseconds; it defaults to `cluster.lease_timeout`. See [automatic recovery](#automatic-recovery) for what state you can lose.
+`auto_recover` and `auto_recover_timeout` are top-level settings, not part of `cluster`. Recovery defaults to `true` unless `cluster.peers` has no entry for this node. If `auto_recover` is enabled, `auto_recover_timeout` is the wait without quorum before continuing alone, in milliseconds; it defaults to `cluster.lease_timeout`. See [automatic recovery](#automatic-recovery) for what state you can lose.
 
 Example `node2.json` for node 2 of three:
 
@@ -150,13 +148,11 @@ The chart probes `/api/v1/mqx/live` on loopback every 10 seconds. The startup pr
 
 Keep the namespace, release name, peer Services, CA and PVCs. Restart a Pod, **not** its Service: a numeric peer IP is part of committed membership. `helm uninstall` removes Services; retained PVCs alone do not make a new install a safe restore. Use the [cold restore procedure](#cold-backup-and-restore) for a lost installation.
 
-Do not use an HPA, `kubectl scale`, or a change to Helm replica counts to resize an existing cluster. The chart rejects topology-changing upgrades. When upgrading an installation made with the old singleton default, keep `replicaCount=1` in the release values. To resize, plan a [membership change](#changing-membership) separately.
+Do not use an HPA, `kubectl scale`, or a change to Helm replica counts to resize an existing cluster. The chart rejects topology-changing upgrades. To resize, plan a [membership change](#changing-membership) separately.
 
 StatefulSets use `OnDelete` so their independent controllers cannot restart all voters together. After a chart upgrade changes the Pod template, the brokers check the Kubernetes API every 30 seconds. Once the StatefulSet controllers have caught up with the same Helm release revision, only the lowest-ID voter running an outdated Pod replaces itself. It waits for every voter Pod to exist and be Ready without terminating, for every voter to be Alive in its membership view, and for its own serving lease to be valid. Missing information or an API error pauses the rollout. Look for `Kubernetes voter rollout` in the broker logs. Wait for all Pods to reach their StatefulSets' update revisions and become Ready before starting another upgrade.
 
-Set `rollout.automatic=false` to replace Pods yourself. Replace **one Pod at a time**, and wait until the replacement is Ready before touching another. If the running Pods do not yet have the rollout task and its credentials, replace them manually once to enable automatic rollout. A one- or two-voter cluster still has a maintenance interruption because restarting one voter leaves no Raft majority. For incompatible broker versions follow [Upgrades](#upgrades), not a rolling restart.
-
-When upgrading from a chart that generated line-based configuration, upgrade the chart and image together; the old image and the new chart's JSON are not interchangeable. If rolling back across that change, restore the matching chart and image together, subject to the [state compatibility rules](#upgrades).
+Set `rollout.automatic=false` to replace Pods yourself. Replace **one Pod at a time**, and wait until the replacement is Ready before touching another. A one- or two-voter cluster still has a maintenance interruption because restarting one voter leaves no Raft majority. A rolling restart needs the same broker build on every voter; to change the build, follow [Upgrades](#upgrades).
 
 Updating the contents of a mounted Secret needs no restart. After the kubelet projects the updated Secret into the Pod (typically within a minute), the broker [loads renewed certificates](#configuration) for new connections. The broker detects the atomic file swap under `..data` and [reloads configured password and ACL files](mosquitto-compatibility.md#deliberate-deviations) from `auth.existingSecret` without a signal.
 
@@ -179,7 +175,7 @@ After that, a wall-clock step on one node does not move all MQTT deadlines by th
 ### Cold backup and restore
 
 1. Drain client traffic and stop **all** nodes. Confirm each process has exited successfully before taking the first copy. Independent copies of live WALs are not a cluster backup.
-2. Back up every node's entire `cluster.data_dir`, indexed by its node ID. Keep its broker JSON, referenced credential files and matching peer certificate/key in protected storage as well. Preserve ownership and permissions. Record the binary version, membership generation and state format with the backup.
+2. Back up every node's entire `cluster.data_dir`, indexed by its node ID. Keep its broker JSON, referenced credential files and matching peer certificate/key in protected storage as well. Preserve ownership and permissions. Record the binary version and membership generation with the backup.
 3. Restore the set to an isolated network, with the original cluster stopped or unreachable. Use the same binary version, IDs and configured peer addresses. Restore each directory only to its original ID; do not bootstrap an empty cluster or run a restored voter concurrently with its original.
 4. With client traffic still drained, start the restored nodes. Check that `/api/v1/mqx/cluster` reports the expected voters and leader, and `/api/v1/mqx/ready` returns `200` on each serving node. Check a known retained payload and reconnect a test persistent client with clean start disabled: verify session-present and the expected queued messages before routing production traffic. Changes made after the backup are not recovered.
 
@@ -195,7 +191,7 @@ A node signals storage pressure when free space falls below its headroom. While 
 
 If a local compaction snapshot cannot be staged for lack of disk space or quota, the node removes the incomplete file and keeps running on the previous snapshot and WAL. The storage monitor drives the retry. WAL write or sync failures and fatal snapshot errors still stop the node with status 3 (`Raft node failed: …`). This includes a directory sync failure after publishing a snapshot or an error applying an invalid snapshot in Raft. An invalid transfer rejected before installation does not stop the node. A low-space restart releases the reserve before opening the WAL. If the live state alone fills the volume, expand it before restarting.
 
-An empty state-format-2 cluster can opt into [KMS-backed storage encryption](configuration.md#customer-managed-storage-encryption). Each node needs its own wrapped key, including learners. A missing key or authentication failure is not evidence that the node is safe to reseed. Use `auto_recover: false` and back up the wrapped key alongside each node's cold backup.
+An empty cluster can opt into [KMS-backed storage encryption](configuration.md#customer-managed-storage-encryption). Each node needs its own wrapped key, including learners. A missing key or authentication failure is not evidence that the node is safe to reseed. Use `auto_recover: false` and back up the wrapped key alongside each node's cold backup.
 
 The snapshot holds the replicated broker state, so its size follows client behaviour. A node that is new, replaced, or too far behind catches up from the leader's snapshot. `cluster.max_snapshot_size` limits the snapshots this node sends and receives. The transfer length is 64 bits; see [configuration](#configuration) for the default and maximum size on each platform. Keep snapshots within every member's limit so a lagging node can catch up. A node warns when it builds or installs a snapshot above its own limit, and `mqx_raft_snapshot_size_bytes` reports the current size ([monitoring](monitoring.md#prometheus-metrics)). Budget memory for at least twice the snapshot size while a node builds one and three times while it installs one. Size your peer links so the transfer finishes within the snapshot deadlines (90 seconds on the sender, 120 on the receiver).
 
@@ -252,38 +248,9 @@ Give every node the same `auto_recover` settings; a node logs a warning when a p
 
 ## Upgrades
 
-The current broker uses `MQXB` version 3 Raft snapshots, a replicated [MQTT expiry clock](#mqtt-expiry-clock), and a 64-bit snapshot transfer length. It does not migrate data from earlier development builds that use different snapshot, command or transfer formats. `cluster.state_format` does not select these formats.
+MQExtended has no released state format. A build reads the Raft WAL, snapshots and node identity files it wrote itself and refuses any other format; it does not migrate data written by another build. Run the same build on every voter and learner.
 
-When crossing this boundary, drain traffic, stop **all** voters and learners, and take a [cold backup](#cold-backup-and-restore). Start the new build on **fresh data directories or volumes**. This starts an empty cluster; it does not carry over sessions, queues or retained messages. Keep the old volumes intact if you need to run them with their matching binary. Do not mix the builds or reuse an old WAL just because no snapshot exists. This restriction concerns Raft data, not standalone `.mqx` files or Mosquitto import.
-
-For builds with compatible broker snapshots and snapshot transfers, use a rolling upgrade only if every running binary can replay every command that traffic can produce. A node refuses log entries, snapshots and node identity files whose format version it does not know.
-
-If the running build uses a line-based configuration, translate each voter's settings to JSON before its restart with the new binary, keeping the original files for rollback. The configuration format does not change the on-disk or wire formats.
-
-For a compatible rolling upgrade:
-
-1. Roll the new binary out to every node while it keeps writing the old format (`cluster.state_format` set to `1` when coming from a release before format 2).
-2. Once every node runs the new binary, roll the setting to the new format, again one node at a time.
-
-Don't change membership in the middle of an upgrade.
-
-Set `cluster.qos1_replay_batch` to `false` in the new configuration (`--set qos1ReplayBatch.enabled=false` in Helm) before the first upgraded node starts during a mixed-version rollout. State format 2 predates replay-window commands: regardless of format, keep batching off until every voter and learner can read them. Then remove the override or set it to `true` and restart each node in turn. Disabling batching stops new replay-window commands; it does not rewrite the WAL. To downgrade to a binary that cannot read them, restore a [cold backup](#cold-backup-and-restore) taken before batching was enabled.
-
-The replay window covers at most 16 eligible packets and 16 KiB. If the owner dies between committing a window and finishing its socket writes, the replacement retries unacknowledged packets with the same IDs and `DUP` set. `DUP` marks a possible earlier delivery; the client need not have seen that packet before the crash.
-
-When upgrading a build that predates the MQTT broker control API, use a cold upgrade if clients can publish to `$CONTROL/` topics. Requests to disabled or unknown endpoints also produce a replicated `BrokerControl` command that the old build cannot replay. Turning off `enable_control_api` is not a mixed-version compatibility switch. Drain clients, stop all voters, take the cold backup above and upgrade all voters before restoring traffic.
-
-Also use a cold upgrade when crossing the introduction of `SubscribeDollarRoot`, `ReserveOutboundWithQos0Expiry`, `BridgeConnack`, `ReceivedInFlight` and `ReloadLimits`. A subscription such as `$app/#`, a QoS 0 delivery past an expired in-flight message, a bridge CONNACK that changes the maximum QoS or Receive Maximum, a client PUBREC for a packet id that is not in flight, or a SIGHUP that changes one of the reloadable broker limits can emit these commands even with `cluster.state_format` set to `1`. Drain clients and bridge traffic, stop and back up the cluster, upgrade every voter and learner, then restore traffic. New binaries replay historical `Subscribe`, `ReserveOutbound`, `BridgeOnline` and `Ack` entries with their original semantics; old binaries cannot replay the new commands.
-
-Do not enable `mosquitto_sparkplug_aware` until every node runs a build that supports it. The first matching birth publication can write `ReceiveBirth` or `ForwardBirth` to the log. Existing log entries are not reinterpreted when you enable the plugin.
-
-Enable `auth-plug` or `go-auth` only once every node runs a build that supports it. Their ACL checks write `Authorize` and `ResolveVerdicts` entries, and the sessions of their clients carry verdicts and waiting deliveries that an older build cannot replay. Every node applies those entries through its own copy of the plugin, so add, remove or reconfigure a plugin with the whole cluster stopped. A node without the plugin would decide differently from the others. Existing log entries are not reinterpreted when you enable one.
-
-Use a cold upgrade when crossing the introduction of the 90-day message ceiling. Old nodes may retain and deliver a payload that new nodes discard on the same log entry. No configuration setting makes this safe during a rolling upgrade. Drain client and bridge traffic, stop all nodes, back up the cluster, then upgrade every voter and learner before restoring traffic.
-
-Only sessions that disconnect after enabling the 30-day session limit get a new disconnect deadline. The message lifetime is independent of that setting.
-
-Keep `auto_recover` off until every node runs a build that supports it. Its branch identity files use a format an older build refuses to start with. When upgrading from a build that stores unbounded recovery history, finish upgrading every node before the 513th fork of a branch. If already past that point, use a cold upgrade. Do not downgrade a node after its history has been compacted.
+To change the build, drain traffic, stop **all** voters and learners, and take a [cold backup](#cold-backup-and-restore). Start the new build on **fresh data directories or volumes**. This starts an empty cluster; it does not carry over sessions, queues or retained messages. Keep the old volumes intact if you need to run them with their matching binary. Do not mix builds in one cluster or reuse an old WAL just because no snapshot exists. [Mosquitto import](migration.md#5-carry-state-over) does not depend on the build.
 
 ## What clients observe when a node fails
 
@@ -292,6 +259,7 @@ These guarantees assume the survivors retain quorum. If automatic recovery has t
 - Clients connected to the failed node lose their connection and reconnect through the load balancer to a surviving node.
 - After `cluster.lease_timeout`, the cluster publishes the wills of the failed node's clients, once.
 - A persistent session (clean session off) resumes on any node with `session_present` set, its subscriptions, the messages queued while it was away, and unacknowledged messages resent with DUP.
+- When a persistent MQTT 3.x subscriber resumes, its node reserves a window of ready QoS 1 messages in one commit: at most 16 eligible packets and 16 KiB. If that node dies between committing a window and finishing its socket writes, the replacement retries unacknowledged packets with the same IDs and DUP set. DUP marks a possible earlier delivery; the client need not have seen that packet before the crash.
 - Retained messages and subscriptions of all clients are unaffected.
 - A new subscription waits for the other serving voters to apply it. When a peer stops responding, SUBACK can wait for an election and committed lease expiry. Once the local node applies the peer's Down event, it stops waiting for that peer, even if its TCP connection is still open.
 - A leader failure pauses writes for about one election timeout; clients see slower acknowledgements. A write not yet sent to the failed leader goes to the new one. A write the failed leader had already received has an unknown outcome, so the broker closes that client's connection and MQTT's resend rules decide on reconnect (see [architecture](architecture.md)).

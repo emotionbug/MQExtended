@@ -60,12 +60,12 @@ pub(crate) fn encode(state: &State) -> Vec<u8> {
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<State, ClusterError> {
-    let bytes = bytes
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| std::io::Error::new(
+    let bytes = bytes.strip_prefix(MAGIC).ok_or_else(|| {
+        std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "unsupported broker snapshot format; use a matching binary or a fresh cluster data directory",
-        ))?;
+            "unsupported broker snapshot format",
+        )
+    })?;
     let (body, trailer) = bytes
         .split_last_chunk::<8>()
         .ok_or_else(|| ClusterError::Restore("truncated broker snapshot".into()))?;

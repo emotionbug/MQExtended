@@ -19,12 +19,8 @@ impl<'a> Store<'a> {
     fn with_retained(retained: &'a Retained) -> Self {
         // Probe an exact topic for each unique external message only while
         // their number is small relative to the tree. Beyond this budget use
-        // the pointer set to scan retained slots, as for legacy mismatched keys.
-        let probe_limit = if retained.has_canonical_paths() {
-            (retained.count() / 8).min(64) as usize
-        } else {
-            0
-        };
+        // the pointer set to scan retained slots.
+        let probe_limit = (retained.count() / 8).min(64) as usize;
         Self {
             retained: Some(retained),
             probe_limit,
@@ -64,7 +60,7 @@ impl<'a> Store<'a> {
             return (count - self.overlap_count, bytes - self.overlap_bytes);
         }
         if retained.has_messages() {
-            retained.for_each_stored(|message, _| {
+            retained.for_each(|message| {
                 if self.seen.contains(&Arc::as_ptr(message)) {
                     count -= 1;
                     bytes -= message.payload.len() as i64;
@@ -264,48 +260,6 @@ mod tests {
         }
         assert_eq!(store.probe_limit, 0);
         assert_eq!(store.totals(), (513, 1539));
-    }
-
-    #[test]
-    fn store_falls_back_to_pointer_scan_for_mismatched_snapshot_slot() {
-        #[derive(Default, serde::Serialize)]
-        struct OldBranch {
-            children: BTreeMap<String, Self>,
-            message: Option<Arc<Message>>,
-        }
-
-        let mut state = State::default();
-        state.publish_system(
-            "original",
-            Bytes::from_static(b"abc"),
-            Duration::ZERO,
-            None,
-            &mut Vec::new(),
-        );
-        let original = state.retained.get("original").unwrap().clone();
-        let ordinary = OldBranch {
-            children: (0..8)
-                .map(|i| {
-                    (
-                        format!("alias-{i}"),
-                        OldBranch {
-                            message: Some(original.clone()),
-                            ..OldBranch::default()
-                        },
-                    )
-                })
-                .collect(),
-            ..OldBranch::default()
-        };
-        let bytes = rmp_serde::to_vec(&(ordinary, OldBranch::default())).unwrap();
-        let retained: Retained = rmp_serde::from_slice(&bytes).unwrap();
-        let mut store = Store::with_retained(&retained);
-        assert_eq!(store.probe_limit, 0);
-        assert_eq!(store.totals(), (8, 24));
-        store.visit(retained.get("alias-0").unwrap());
-        assert_eq!(store.totals(), (8, 24));
-        store.visit(&original);
-        assert_eq!(store.totals(), (9, 27));
     }
 
     #[test]
