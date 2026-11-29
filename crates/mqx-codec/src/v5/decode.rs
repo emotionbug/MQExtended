@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use thiserror::Error;
 
 use super::property::{BinaryProperty, PropertyBlock, PropertyScope, has_auth_method};
@@ -429,11 +429,11 @@ impl Binaries {
             && self.payload.is_none()
             && self.password.is_none()
         {
-            src.advance(header.end);
+            crate::consume_frame(src, header.end, false);
             return;
         }
-        src.advance(header.start);
-        let frame = src.split_to(header.end - header.start).freeze();
+        let frame = crate::consume_frame(src, header.end, true);
+        let frame = frame.slice(header.start..);
         if let Some(property) = self.property {
             let properties = match packet {
                 Packet::Connect(packet) => &mut packet.properties,
@@ -465,7 +465,7 @@ impl Binaries {
 }
 
 /// Decode one packet. Incomplete and invalid input leave the buffer unchanged.
-/// Binary values share the input allocation; strings are owned by the packet.
+/// Binary values share the frame storage; strings are owned by the packet.
 pub fn decode(src: &mut BytesMut, ctx: DecodeContext) -> Result<Option<Packet>, DecodeError> {
     let Some(header) = Header::read(src).map_err(|fault| match fault {
         Fault::ReservedPacketType => fault.disconnect(R::PROTOCOL_ERROR),

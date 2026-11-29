@@ -8,13 +8,42 @@ mod decode;
 mod encode;
 pub mod v5;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use thiserror::Error;
 
 pub use decode::{DecodeContext, DecodeError, decode, decode_filter_prefix};
 pub use encode::{EncodeError, encode, encode_publish};
 
 pub const MAX_REMAINING_LENGTH: usize = 268_435_455;
+const RETAINED_INPUT: usize = 64 * 1024;
+
+fn consume_frame(src: &mut BytesMut, end: usize, keep: bool) -> Bytes {
+    let capacity = src.capacity();
+    let oversized = capacity > RETAINED_INPUT;
+    let frame = if keep && !(oversized && end <= capacity / 4) {
+        src.split_to(end).freeze()
+    } else {
+        // A small packet must not keep a large pooled input allocation alive.
+        let frame = if keep {
+            Bytes::copy_from_slice(&src[..end])
+        } else {
+            Bytes::new()
+        };
+        src.advance(end);
+        frame
+    };
+    if oversized && src.len() <= capacity / 4 {
+        // split_to/advance keep the original allocation behind the suffix.
+        // Detach a small unread suffix so the connection cannot reuse or pin
+        // the large buffer after a one-off packet.
+        *src = if src.is_empty() {
+            BytesMut::new()
+        } else {
+            BytesMut::from(src.as_ref())
+        };
+    }
+    frame
+}
 
 pub type PacketId = std::num::NonZeroU16;
 
@@ -296,4 +325,65 @@ fn valid_topic(topic: &str, filter: bool) -> bool {
         level_start = byte == b'/';
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoding_recycles_large_input_with_a_small_following_packet() {
+        let payload = Bytes::from(vec![0xaa; RETAINED_INPUT * 8]);
+        let capacity = 2 * payload.len();
+        let mut legacy = BytesMut::with_capacity(capacity);
+        encode(
+            &Packet::Publish(Publish {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic: String::from("test"),
+                packet_id: None,
+                payload: payload.clone(),
+            }),
+            &mut legacy,
+        )
+        .unwrap();
+        encode(&Packet::PingReq, &mut legacy).unwrap();
+        let context = DecodeContext::new(0, Some(ProtocolVersion::V311));
+        let Some(Packet::Publish(publish)) = decode(&mut legacy, context).unwrap() else {
+            panic!("missing legacy PUBLISH");
+        };
+        assert_eq!(publish.payload, payload);
+        assert!(legacy.capacity() <= RETAINED_INPUT);
+        assert!(matches!(
+            decode(&mut legacy, context),
+            Ok(Some(Packet::PingReq))
+        ));
+
+        let mut modern = BytesMut::with_capacity(capacity);
+        v5::encode(
+            &v5::Packet::Publish(v5::Publish {
+                dup: false,
+                qos: QoS::AtMostOnce,
+                retain: false,
+                topic: String::from("test"),
+                packet_id: None,
+                properties: Vec::new(),
+                payload: payload.clone(),
+            }),
+            &mut modern,
+        )
+        .unwrap();
+        v5::encode(&v5::Packet::PingReq, &mut modern).unwrap();
+        let context = v5::DecodeContext::new(0);
+        let Some(v5::Packet::Publish(publish)) = v5::decode(&mut modern, context).unwrap() else {
+            panic!("missing MQTT 5 PUBLISH");
+        };
+        assert_eq!(publish.payload, payload);
+        assert!(modern.capacity() <= RETAINED_INPUT);
+        assert!(matches!(
+            v5::decode(&mut modern, context),
+            Ok(Some(v5::Packet::PingReq))
+        ));
+    }
 }

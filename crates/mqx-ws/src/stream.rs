@@ -1,13 +1,17 @@
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
+use std::{future::Future, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Sleep, sleep};
 
 // lib/net_ws.c: net__read_ws limits frames to MQTT_MAX_PAYLOAD, not messages.
 const MAX_FRAME: usize = 268_435_455;
 const MAX_CONTROL: usize = 125;
 const POLL_STEPS: usize = 64;
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const RETAINED_TAIL: usize = 16 * 1024;
 const CONTINUATION: u8 = 0;
 const BINARY: u8 = 2;
 const CLOSE: u8 = 8;
@@ -24,6 +28,8 @@ pub struct WsStream<S> {
     output: Output,
     read_error: Option<&'static str>,
     closing: bool,
+    close_code: Option<u8>,
+    close_deadline: Option<Pin<Box<Sleep>>>,
     closed: bool,
 }
 
@@ -35,7 +41,17 @@ impl<S> WsStream<S> {
             output: Output::default(),
             read_error: None,
             closing: false,
+            close_code: None,
+            close_deadline: None,
             closed: false,
+        }
+    }
+
+    fn begin_close(&mut self, code: u8) {
+        if !self.closing {
+            self.closing = true;
+            self.close_code = Some(code);
+            self.close_deadline = Some(Box::pin(sleep(CLOSE_TIMEOUT)));
         }
     }
 }
@@ -266,10 +282,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                     Ok(_) => {}
                     Err(error) => {
                         this.read_error = Some(error.message);
-                        if !this.closing {
-                            this.closing = true;
-                            this.output.queue_close(error.code);
-                        }
+                        this.begin_close(error.code);
                         continue;
                     }
                 }
@@ -337,7 +350,15 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
         read: bool,
         flush: bool,
     ) -> Poll<io::Result<()>> {
-        let status = self.poll_drain(cx, flush);
+        let mut status = self.poll_drain(cx, flush);
+        // src/context.c: context__disconnect only makes a best-effort close
+        // write. A stalled peer must not hold up transport teardown indefinitely.
+        if status.is_pending()
+            && let Some(deadline) = &mut self.close_deadline
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            status = Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
         self.output.observe(cx, read, status)
     }
 
@@ -350,6 +371,14 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
                     cx,
                     &output.tail[output.tail_pos..],
                 ))?;
+                if output.tail_pos == output.tail.len() {
+                    if output.tail.capacity() > RETAINED_TAIL {
+                        output.tail = Vec::new();
+                    } else {
+                        output.tail.clear();
+                    }
+                    output.tail_pos = 0;
+                }
             } else if output.control_len != 0 {
                 if output.control_pos < output.control_len {
                     output.control_pos += ready!(poll_nonzero_write(
@@ -362,11 +391,14 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
                     output.control_len = 0;
                 }
             } else {
-                output.tail.clear();
-                output.tail_pos = 0;
+                if let Some(code) = self.close_code.take() {
+                    output.queue_close(code);
+                    continue;
+                }
                 if self.closing && !self.closed {
                     ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
                     self.closed = true;
+                    self.close_deadline = None;
                 } else if flush && !self.closed {
                     ready!(Pin::new(&mut self.io).poll_flush(cx))?;
                 }
@@ -431,11 +463,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if !this.closing {
-            ready!(this.poll_output(cx, false, false))?;
-            this.closing = true;
-            this.output.queue_close(0xe8);
-        }
+        this.begin_close(0xe8);
         this.poll_output(cx, false, false)
     }
 }
@@ -484,4 +512,51 @@ fn poll_nonzero_write<S: AsyncWrite + Unpin>(
 
 fn truncated() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "truncated WebSocket frame")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::time::timeout;
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_peer_cannot_stall_close_or_mask_the_framing_error() {
+        for malformed in [false, true] {
+            let (mut client, socket) = duplex(1);
+            let mut stream = WsStream::new(socket);
+            // The first byte fits, but the peer never reads the rest.
+            stream.write_all(b"outbound").await.unwrap();
+            let deadline = CLOSE_TIMEOUT * 2;
+            if malformed {
+                client.write_all(b"\x81").await.unwrap();
+                let error = timeout(deadline, stream.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            } else {
+                let error = timeout(deadline, stream.shutdown())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn large_partial_frame_releases_tail_after_delivery() {
+        let payload = vec![0xaa; RETAINED_TAIL * 8];
+        let (mut client, socket) = duplex(1024);
+        let mut stream = WsStream::new(socket);
+        stream.write_all(&payload).await.unwrap();
+        assert!(stream.output.tail.capacity() > RETAINED_TAIL);
+        let mut received = vec![0; payload.len() + 10];
+        let (flushed, read) = tokio::join!(stream.flush(), client.read_exact(&mut received));
+        flushed.unwrap();
+        read.unwrap();
+        assert_eq!(&received[10..], payload);
+        assert!(stream.output.tail.capacity() <= RETAINED_TAIL);
+    }
 }

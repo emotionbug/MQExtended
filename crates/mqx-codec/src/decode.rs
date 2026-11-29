@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use thiserror::Error;
 
 use super::{
@@ -169,17 +169,12 @@ impl Frame {
     }
 
     fn consume(&self, src: &mut BytesMut, keep_bytes: bool) -> Bytes {
-        if keep_bytes {
-            src.split_to(self.end).freeze()
-        } else {
-            src.advance(self.end);
-            Bytes::new()
-        }
+        crate::consume_frame(src, self.end, keep_bytes)
     }
 }
 
 /// Decode one packet, leaving the buffer unchanged on incomplete input or error.
-/// Binary fields share the input allocation; strings are owned by the packet.
+/// Binary fields share the frame storage; strings are owned by the packet.
 /// The caller decides which packet types are legal in its current session state.
 pub fn decode(src: &mut BytesMut, context: DecodeContext) -> Result<Option<Packet>, DecodeError> {
     let Some(frame) = Frame::parse(src, context)? else {
@@ -252,7 +247,7 @@ pub fn decode(src: &mut BytesMut, context: DecodeContext) -> Result<Option<Packe
         DISCONNECT => Packet::Disconnect,
         _ => unreachable!("Frame::parse rejects unknown commands"),
     };
-    src.advance(frame.end);
+    frame.consume(src, false);
     Ok(Some(packet))
 }
 
