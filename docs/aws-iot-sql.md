@@ -28,13 +28,16 @@ WHERE NOT isUndefined(sensor.temperature) AND sensor.mode IN ['normal', 'test']
 | Publish metadata | `topic()`, `topic(n)` (1-based), `clientid()`, `accountid()` (the rule owner's account, not a payload field), `timestamp()` (replicated processing time in milliseconds), `sql_version()` | |
 | Properties and defaults | `get`, `nanvl` | `get_or_default`, `isNull`, `isUndefined` |
 | Text and arrays | `chr`, `concat`, `endswith`, `lower`, `lpad`, `ltrim`, `replace`, `rpad`, `rtrim`, `startswith`, `substring`, `trim`, `upper` | `indexof`, `length`, `numbytes` |
-| Numbers | `abs`, `bitand`, `bitor`, `bitxor`, `ceil`, `floor`, `mod`, `remainder`, `round`, `sign`, `sqrt` | |
-| Hashes and encoding | `sha1`, `sha256`, `sha384`, `sha512` | `encode(value, 'base64')`, `decode(value, 'base64')` |
+| Regex | `regexp_matches`, `regexp_substr`, `regexp_replace` | |
+| Numbers | `abs`, `acos`, `asin`, `atan`, `atan2`, `bitand`, `bitor`, `bitxor`, `ceil`, `cos`, `cosh`, `exp`, `floor`, `ln`, `log` (base 10), `mod`, `power`, `remainder`, `round`, `sign`, `sin`, `sinh`, `sqrt`, `tan`, `tanh` | |
+| Hashes and encoding | `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512` | `encode(value, 'base64')`, `decode(value, 'base64')` |
 
 `substring(value, start[, end])` is zero-based, with an exclusive end and bounds clipped to the string. String indices count Unicode characters; `numbytes` counts UTF-8 bytes. Use v2 `encode(*, 'base64')` to put raw bytes into a JSON-compatible string. `decode` accepts base64 text that decodes to UTF-8; a decoded JSON value can be queried by property, other UTF-8 is returned as a string, and invalid data returns `NULL`.
 
+Regex functions search anywhere in the input. `regexp_substr` returns the first match; `regexp_replace` replaces every match and accepts numbered capture groups (`$1`, `$2`, …). Invalid patterns, invalid capture references and a missing substring yield `Undefined`. The regex engine does not support lookaround or pattern backreferences. Patterns are limited to 256 bytes and 32 KiB of compiled program; replacement templates to 1 KiB. Literal patterns compile once per parsed rule. Dynamic compilation and matching count against the publication's work budget.
+
 ## Limits and exclusions
 
-MQExtended rejects unsupported SQL when creating or replacing a rule. This includes `SET`, `EXISTS` and other subqueries, regex functions, and functions outside the table. In particular, SQL cannot fetch resources or secrets (`aws_lambda`, `get_dynamodb`, `get_registry_data`, `get_thing_shadow`, `get_secret`, or `decode(..., 'proto', ...)`). External connector actions are separate from SQL. Random or unreplicated request data is unavailable (`rand`, `newuuid`, `traceid`, `principal`, `sourceip`, `get_mqtt_property`, and `get_user_properties`).
+MQExtended rejects unsupported SQL when creating or replacing a rule. This includes `SET`, `EXISTS` and other subqueries, and functions outside the table. In particular, SQL cannot fetch resources or secrets (`aws_lambda`, `get_dynamodb`, `get_registry_data`, `get_thing_shadow`, `get_secret`, or `decode(..., 'proto', ...)`). External connector actions are separate from SQL. Random or unreplicated request data is unavailable (`rand`, `newuuid`, `traceid`, `principal`, `sourceip`, `get_mqtt_property`, and `get_user_properties`).
 
 The parser limits a statement to 4 KiB and bounds token count and nesting. Evaluation charges a shared per-publication work budget for SQL and substitutions, limits applicable inputs, intermediate strings and materialized payloads to 128 KiB, and admits at most 64 outputs totaling 1 MiB per publication. Budget exhaustion rejects that publication's rule effects as a unit; a nonmatching condition is not an error. Republish does not reevaluate rules.

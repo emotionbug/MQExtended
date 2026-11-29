@@ -1,4 +1,5 @@
 mod builtins;
+mod regexp;
 
 #[cfg(test)]
 mod tests;
@@ -277,6 +278,7 @@ pub(super) enum Expr {
     Predicate(Predicate, Box<Expr>),
     Cast(Cast, Box<Expr>),
     Call(Builtin, Vec<Expr>),
+    Regexp(Box<regexp::Call>),
     Property(String),
     Member(Box<Expr>, String),
     Get(Box<Expr>, Box<Expr>),
@@ -372,6 +374,7 @@ impl Expr {
             }
             Self::Cast(cast, expr) => cast.eval(expr.eval(input)?, input)?,
             Self::Call(func, args) => func.eval(args, input)?,
+            Self::Regexp(call) => call.eval(input)?,
             Self::Property(name) => {
                 input.payload.charge(name.len())?;
                 Cow::Borrowed(input.payload.json()?.get(name)?)
@@ -1089,6 +1092,9 @@ impl<'a> Parser<'a> {
             let cast = Cast::parse(self.name()?, self.version)?;
             self.require(&Token::Close)?;
             Ok(Expr::Cast(cast, Box::new(expression)))
+        } else if let Some(op) = regexp::Operation::parse(name) {
+            let args = self.list(Token::Close, depth)?;
+            Ok(Expr::Regexp(Box::new(regexp::Call::new(op, args)?)))
         } else {
             let function =
                 Builtin::parse(name, self.version).ok_or("unsupported SQL function or version")?;

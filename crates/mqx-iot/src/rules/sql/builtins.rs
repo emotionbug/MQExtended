@@ -4,6 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ring::digest;
 use serde_json::Value;
+use sha2::Digest as _;
 
 use super::{
     Expr, Input, MAX_PAYLOAD, Op, Version, boolean, coerce_int, decimal, ensure_size, finite,
@@ -67,6 +68,7 @@ impl Cast {
 pub(in crate::rules) enum Builtin {
     Abs,
     AccountId,
+    BinaryMath(fn(f64, f64) -> f64),
     BitAnd,
     BitOr,
     BitXor,
@@ -78,7 +80,7 @@ pub(in crate::rules) enum Builtin {
     EndsWith,
     Floor,
     GetOrDefault,
-    Hash(&'static digest::Algorithm),
+    Hash(fn(&[u8]) -> String),
     IndexOf,
     IsNull,
     IsUndefined,
@@ -94,11 +96,11 @@ pub(in crate::rules) enum Builtin {
     Rpad,
     Rtrim,
     Sign,
-    Sqrt,
     SqlVersion,
     StartsWith,
     Substring,
     Trim,
+    UnaryMath(fn(f64) -> f64),
     Upper,
 }
 
@@ -107,40 +109,58 @@ impl Builtin {
         let function = match name.to_ascii_lowercase().as_str() {
             "abs" => Self::Abs,
             "accountid" => Self::AccountId,
+            "acos" => Self::UnaryMath(libm::acos),
+            "asin" => Self::UnaryMath(libm::asin),
+            "atan" => Self::UnaryMath(libm::atan),
+            "atan2" => Self::BinaryMath(libm::atan2),
             "bitand" => Self::BitAnd,
             "bitor" => Self::BitOr,
             "bitxor" => Self::BitXor,
             "ceil" => Self::Ceil,
             "chr" => Self::Chr,
             "concat" => Self::Concat,
+            "cos" => Self::UnaryMath(libm::cos),
+            "cosh" => Self::UnaryMath(libm::cosh),
             "decode" => Self::Decode,
             "encode" => Self::Encode,
             "endswith" => Self::EndsWith,
+            "exp" => Self::UnaryMath(libm::exp),
             "floor" => Self::Floor,
             "get_or_default" => Self::GetOrDefault,
-            "sha1" => Self::Hash(&digest::SHA1_FOR_LEGACY_USE_ONLY),
-            "sha256" => Self::Hash(&digest::SHA256),
-            "sha384" => Self::Hash(&digest::SHA384),
-            "sha512" => Self::Hash(&digest::SHA512),
+            "md5" => Self::Hash(|s| hex::encode(md5::Md5::digest(s))),
+            "sha1" => {
+                Self::Hash(|s| hex::encode(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, s)))
+            }
+            "sha224" => Self::Hash(|s| hex::encode(sha2::Sha224::digest(s))),
+            "sha256" => Self::Hash(|s| hex::encode(digest::digest(&digest::SHA256, s))),
+            "sha384" => Self::Hash(|s| hex::encode(digest::digest(&digest::SHA384, s))),
+            "sha512" => Self::Hash(|s| hex::encode(digest::digest(&digest::SHA512, s))),
             "indexof" => Self::IndexOf,
             "isnull" => Self::IsNull,
             "isundefined" => Self::IsUndefined,
             "length" => Self::Length,
+            "ln" => Self::UnaryMath(libm::log),
+            "log" => Self::UnaryMath(libm::log10),
             "lower" => Self::Lower,
             "lpad" => Self::Lpad,
             "ltrim" => Self::Ltrim,
             "mod" | "remainder" => Self::Mod,
             "nanvl" => Self::Nanvl,
             "numbytes" => Self::NumBytes,
+            "power" => Self::BinaryMath(libm::pow),
             "replace" => Self::Replace,
             "round" => Self::Round,
             "rpad" => Self::Rpad,
             "rtrim" => Self::Rtrim,
             "sign" => Self::Sign,
-            "sqrt" => Self::Sqrt,
+            "sin" => Self::UnaryMath(libm::sin),
+            "sinh" => Self::UnaryMath(libm::sinh),
+            "sqrt" => Self::UnaryMath(f64::sqrt),
             "sql_version" => Self::SqlVersion,
             "startswith" => Self::StartsWith,
             "substring" => Self::Substring,
+            "tan" => Self::UnaryMath(libm::tan),
+            "tanh" => Self::UnaryMath(libm::tanh),
             "trim" => Self::Trim,
             "upper" => Self::Upper,
             _ => return None,
@@ -170,7 +190,8 @@ impl Builtin {
             Self::Concat => (0, usize::MAX),
             Self::Substring => (2, 3),
             Self::Replace => (3, 3),
-            Self::BitAnd
+            Self::BinaryMath(_)
+            | Self::BitAnd
             | Self::BitOr
             | Self::BitXor
             | Self::Decode
@@ -199,7 +220,10 @@ impl Builtin {
         let arg = |index: usize| args.get(index)?.eval(input);
         let value = match self {
             Self::AccountId => Value::String(input.account.to_owned()),
-            Self::Sqrt => finite(decimal(arg(0)?.as_ref())?.sqrt())?,
+            Self::UnaryMath(f) => finite(f(decimal(arg(0)?.as_ref())?))?,
+            Self::BinaryMath(f) => {
+                finite(f(decimal(arg(0)?.as_ref())?, decimal(arg(1)?.as_ref())?))?
+            }
             Self::IsNull => Value::Bool(arg(0).as_deref().is_some_and(Value::is_null)),
             Self::IsUndefined => Value::Bool(arg(0).is_none()),
             Self::GetOrDefault | Self::Nanvl => {
@@ -303,9 +327,7 @@ impl Builtin {
                     Self::Rtrim => Value::String(value.trim_end_matches([' ', '\t']).to_owned()),
                     Self::Length => Value::from(value.chars().count()),
                     Self::NumBytes => Value::from(value.len()),
-                    Self::Hash(algorithm) => {
-                        Value::String(hex::encode(digest::digest(algorithm, value.as_bytes())))
-                    }
+                    Self::Hash(encode_digest) => Value::String(encode_digest(value.as_bytes())),
                     _ => unreachable!(),
                 }
             }
@@ -394,7 +416,7 @@ fn bounded_string(value: String, input: &Input<'_>) -> Option<String> {
     Some(value)
 }
 
-fn append(output: &mut String, suffix: &str, input: &Input<'_>) -> Option<()> {
+pub(super) fn append(output: &mut String, suffix: &str, input: &Input<'_>) -> Option<()> {
     if output.len() + suffix.len() > MAX_PAYLOAD {
         return ensure_size(output.len() + suffix.len(), input);
     }

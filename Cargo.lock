@@ -2001,6 +2001,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2441,13 +2447,17 @@ dependencies = [
  "chrono",
  "hex",
  "http",
+ "libm",
+ "md-5",
  "mqx-topic",
  "openssl",
  "percent-encoding",
+ "regex",
  "ring",
  "rmp-serde",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "uuid",
  "x509-parser",
  "zeroize",

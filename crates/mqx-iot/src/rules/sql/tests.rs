@@ -36,6 +36,64 @@ fn square_root_uses_numeric_strings_and_omits_undefined_results() {
 }
 
 #[test]
+fn math_uses_aws_argument_order_radical_domain_and_logarithm_bases() {
+    let sql = "SELECT round(atan2(y, x) * 1000) AS angle, log(100) AS base10, ln(1) AS natural, \
+               power('2', x) AS power, acos(2) AS imaginary, exp(1000) AS overflow, sin(false) AS invalid";
+    assert_projection(
+        sql,
+        Version::V2,
+        br#"{"x":3,"y":4}"#,
+        json!({
+            "angle": 927, "base10": 2, "natural": 0, "power": 8
+        }),
+    );
+    assert_projection(
+        "SELECT VALUE log('100') FROM 'in/+'",
+        Version::V1,
+        b"{}",
+        json!(2.0),
+    );
+    assert!(Query::parse("SELECT atan2(1) AS a", Version::V2).is_err());
+}
+
+#[test]
+fn regex_uses_search_and_expands_captures_from_the_original_message() {
+    let sql = "SELECT regexp_matches(1234, '23') AS found, regexp_matches('zz', 'a') AS absent, \
+        regexp_substr(s, pattern) AS first, regexp_replace(s, '(a)(.)', '$2/$1') AS swapped, \
+        regexp_replace(true, 'a', 'x') AS converted, regexp_substr(s, '[') AS invalid, \
+        regexp_replace(s, '(a)', '$2') AS missing_group FROM 'in/+'";
+    assert_projection(
+        sql,
+        Version::V1,
+        br#"{"s":"abcad","pattern":"a."}"#,
+        json!({
+            "found":true, "absent":false, "first":"ab", "swapped":"b/acd/a", "converted":"true"
+        }),
+    );
+}
+
+#[test]
+fn regex_replacement_rejects_oversize_before_using_the_partial_result() {
+    let raw = serde_json::to_vec(&json!({"s":"x".repeat(4096)})).unwrap();
+    let payload = Payload::new(&raw);
+    let input = Input {
+        payload: &payload,
+        topic: "",
+        account: "123456789012",
+        client_id: "device",
+        now: 0,
+        version: Version::V2,
+    };
+    let sql = format!(
+        "SELECT regexp_replace(s, '(.+)', '{}') AS expanded",
+        "$1".repeat(33)
+    );
+    let query = Query::parse(&sql, Version::V2).unwrap();
+    let _ = query.project(&input);
+    assert!(payload.limit_exceeded());
+}
+
+#[test]
 fn aws_simple_case_and_searched_case_pick_first_matching_branch() {
     let sql = "SELECT CASE color WHEN 'green' THEN 'go' WHEN 'yellow' THEN 'caution' \
         WHEN 'yellow' THEN 'second' ELSE 'stop' END AS instructions, \
@@ -169,6 +227,12 @@ fn numeric_builtin_and_hash_vectors() {
         b"{}",
         json!({"a":5,"f":2,"c":3,"r":-2,"letter":"A","s":1,"b":5,
             "m":1.5,"defaulted":8,"sha":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}),
+    );
+    assert_projection(
+        "SELECT md5('hello') AS legacy, sha224(1234) AS converted, md5(null) AS invalid",
+        Version::V1,
+        b"{}",
+        json!({"legacy":"5d41402abc4b2a76b9719d911017c592","converted":"99fb2f48c6af4761f904fc85f95eb56190e5d40b1f44ec3a9c1fa319"}),
     );
 }
 
