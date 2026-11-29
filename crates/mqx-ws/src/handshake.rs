@@ -28,7 +28,7 @@ impl Default for WsOptions {
     }
 }
 
-/// Failure to establish the WebSocket transport. No HTTP error is sent.
+/// Failure to establish the WebSocket transport.
 #[derive(Debug, thiserror::Error)]
 pub enum WsError {
     #[error("WebSocket upgrade I/O failed: {0}")]
@@ -47,6 +47,8 @@ pub enum WsError {
     Subprotocol,
     #[error("disallowed WebSocket origin")]
     Origin,
+    #[error("WebSocket upgrade authentication failed")]
+    Unauthorized,
 }
 
 /// Accept a WebSocket upgrade. All request paths are eligible; plain HTTP is
@@ -96,7 +98,14 @@ where
             return Err(WsError::HeaderLimit);
         }
     };
+    let (response, len) = upgrade_response(key, std::str::from_utf8(protocol).unwrap());
+    drop(packet);
+    stream.write_all(&response[..len]).await?;
+    stream.flush().await?;
+    Ok(WsStream::new(stream))
+}
 
+pub(crate) fn upgrade_response(key: &[u8], protocol: &str) -> ([u8; 192], usize) {
     // lib/net_ws.c: ws__create_accept_key. The key is hashed as supplied;
     // Mosquitto does not validate the base64 or require a fixed length.
     let mut hash = Sha1::new();
@@ -106,8 +115,6 @@ where
     STANDARD
         .encode_slice(hash.finalize(), &mut encoded)
         .unwrap();
-    // Only prefixes of ASCII MQTT protocol names are eligible.
-    let protocol = std::str::from_utf8(protocol).unwrap();
     let encoded = std::str::from_utf8(&encoded).unwrap();
     let mut response = [0; 192];
     let mut writer = io::Cursor::new(response.as_mut_slice());
@@ -120,11 +127,8 @@ where
          Sec-WebSocket-Protocol: {protocol}\r\n\r\n"
     )
     .unwrap();
-    let response_len = writer.position() as usize;
-    drop(packet);
-    stream.write_all(&response[..response_len]).await?;
-    stream.flush().await?;
-    Ok(WsStream::new(stream))
+    let len = writer.position() as usize;
+    (response, len)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -232,7 +236,7 @@ impl Request {
     }
 }
 
-fn is_token(byte: u8) -> bool {
+pub(crate) fn is_token(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
