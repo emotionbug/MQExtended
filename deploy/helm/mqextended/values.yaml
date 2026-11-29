@@ -8,8 +8,8 @@ autoRecover:
   # only reached a discarded branch are lost. Set false to wait for quorum.
   enabled: true
 rollout:
-  # Roll out Pod template changes one voter at a time while every voter is healthy.
-  # Do not use a rolling restart to switch broker builds.
+  # Roll out a new image or other Pod template change one voter at a time,
+  # followers first and leader last, keeping the existing volumes.
   automatic: true
 # Disable Nagle on accepted TCP connections. Small frames may use more packets.
 setTcpNoDelay: false

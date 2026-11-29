@@ -280,6 +280,22 @@ fn reexec() -> std::io::Error {
 #[derive(Default)]
 struct ShutdownLog(bool);
 
+const STATE_VERSION_REMEDY: &str = "Run a release that supports this state version, or restore the backup taken before the upgrade.";
+
+fn unsupported_state_version(error: &ServerError) -> bool {
+    match error {
+        ServerError::Cluster(mqx_broker::BrokerError::Cluster(
+            ClusterError::UnsupportedVersion { .. },
+        )) => true,
+        ServerError::File {
+            operation: persistence::RESTORE_FAILED,
+            source,
+            ..
+        } => source.kind() == std::io::ErrorKind::Unsupported,
+        _ => false,
+    }
+}
+
 impl ShutdownLog {
     // Mosquitto src/mosquitto.c: post_shutdown_cleanup logs before saving
     // final persistence state. Startup failures take the same path.
@@ -292,6 +308,9 @@ impl ShutdownLog {
                 Err(ServerError::Cluster(mqx_broker::BrokerError::Cluster(
                     ClusterError::Restart,
                 ))) => {}
+                Err(error) if unsupported_state_version(error) => {
+                    tracing::error!("{error}. {STATE_VERSION_REMEDY}");
+                }
                 Err(error) => tracing::error!("{error}"),
                 Ok(()) => {}
             }

@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
+use crate::version::{self, VersionMismatch};
 use crate::{ClusterError, NodeStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -19,6 +20,8 @@ pub struct MemberStatus {
     pub address: SocketAddr,
     pub role: MemberRole,
     pub liveness: NodeStatus,
+    /// Oldest and newest state versions last advertised by this member.
+    pub state_versions: Option<(u16, u16)>,
 }
 
 /// Locally applied membership and current leader hint; not a linearizable read.
@@ -30,6 +33,8 @@ pub struct MembershipStatus {
     pub joint: bool,
     pub members: BTreeMap<u64, MemberStatus>,
     pub retired: BTreeSet<u64>,
+    /// Active state version, or zero until the first activation.
+    pub state_version: u16,
     pub reconciliation_error: Option<String>,
 }
 
@@ -105,6 +110,7 @@ pub struct MembershipControl {
     pub(crate) safe_until: watch::Receiver<Option<Instant>>,
     pub(crate) stop: watch::Receiver<bool>,
     pub(crate) restart: watch::Receiver<bool>,
+    pub(crate) version_failure: Arc<OnceLock<VersionMismatch>>,
     pub(crate) leader: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
@@ -180,12 +186,17 @@ impl MembershipControl {
         status
     }
 
+    /// The locally applied active version, or zero before activation.
+    pub fn state_version(&self) -> u16 {
+        self.status.borrow().state_version
+    }
+
     /// Wait for this process to demonstrate quorum-backed membership. Learners
     /// and stale restarts never admit MQTT clients.
     pub async fn wait_serving(&self) -> Result<(), ClusterError> {
         let mut serving = self.serving.clone();
         let mut stop = self.stop.clone();
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             state = serving.wait_for(|s| *s != Serving::Waiting) => match state.as_deref() {
                 Ok(Serving::Active) => Ok(()),
@@ -193,7 +204,11 @@ impl MembershipControl {
                 _ => Err(ClusterError::Shutdown),
             },
             _ = stop.wait_for(|s| *s) => Err(ClusterError::Shutdown),
+        };
+        if let Some(&(kind, active, oldest, newest)) = self.version_failure.get() {
+            return Err(version::unsupported(kind, active, (oldest, newest)));
         }
+        result
     }
 
     pub fn is_serving(&self) -> bool {

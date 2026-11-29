@@ -1514,6 +1514,58 @@ async fn corrupt_persistence_database_exits_with_the_reference_status() {
     }
 }
 
+#[tokio::test]
+async fn unsupported_native_state_version_stops_startup_without_changing_the_file() {
+    use mqx_broker::{OLDEST_STATE_VERSION, STATE_VERSION};
+
+    let dir = tempfile::tempdir().unwrap();
+    let notify = UnixDatagram::bind(dir.path().join("notify")).unwrap();
+    let address = listen_address();
+    let mut child = persistence_command(dir.path(), address, json!({"autosave_interval":0}))
+        .spawn()
+        .unwrap();
+    ready(&notify).await;
+    publish_retained_for_persistence(address).await;
+    stop(&mut child).await;
+
+    let native = dir.path().join("mosquitto.db.mqx");
+    let mut bytes = fs::read(&native).unwrap();
+    let magic = b"MQXPERSIST\0";
+    assert!(bytes.starts_with(magic));
+    assert_eq!(u16::from(bytes[magic.len()]), STATE_VERSION);
+    let newer = STATE_VERSION + 1;
+    bytes[magic.len()] = u8::try_from(newer).unwrap();
+    fs::write(&native, &bytes).unwrap();
+
+    let log_path = dir.path().join("broker.log");
+    let expected = format!(
+        "persistence file uses state version {newer}; this release supports \
+         {OLDEST_STATE_VERSION} through {STATE_VERSION}. Run a release that supports \
+         this state version, or restore the backup taken before the upgrade."
+    );
+    for recovery in [json!({}), json!({"auto_recover":false})] {
+        fs::write(&log_path, b"").unwrap();
+        let status = timeout(
+            WAIT,
+            persistence_command(dir.path(), address, recovery).status(),
+        )
+        .await
+        .expect("broker did not exit on an unsupported state version")
+        .unwrap();
+        let log = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(status.code(), Some(1), "{log}");
+        assert_eq!(
+            log.matches("persistence file uses state version").count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains(&expected), "{log}");
+        assert!(!log.contains(RUNNING), "{log}");
+        assert_eq!(fs::read(&native).unwrap(), bytes);
+        assert!(!dir.path().join("mosquitto.db.mqx.discarded").exists());
+    }
+}
+
 fn mosquitto_v2_retained_database() -> Vec<u8> {
     let mut original = b"\0\xb5\0mosquitto db\0\0\0\0\0\0\0\x02".to_vec();
     let id = 1u64.to_ne_bytes();

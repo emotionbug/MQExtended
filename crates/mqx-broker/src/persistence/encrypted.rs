@@ -1,4 +1,4 @@
-//! Encrypted `.mqx` snapshot, version 1: header magic/version and 16 random
+//! Encrypted `.mqx` snapshot: header magic, state version, and 16 random
 //! file-ID bytes, followed by frames. Each frame is a big-endian u32 plaintext
 //! length (0..=64 KiB) and exactly that many bytes plus the DataKey overhead.
 //! Each sealed frame authenticates the full header, its u64 big-endian index
@@ -11,8 +11,11 @@ use std::io::{self, Read, Write};
 
 use mqx_atrest::{DataKey, OVERHEAD};
 
-const MAGIC: &[u8] = b"MQXPCRYPT\0\x01";
-const HEADER_LEN: usize = MAGIC.len() + 16;
+use super::{STATE_VERSION_BYTE, check_state_version};
+
+const MAGIC: &[u8] = b"MQXPCRYPT\0";
+const PREFIX_LEN: usize = MAGIC.len() + 1;
+const HEADER_LEN: usize = PREFIX_LEN + 16;
 const CHUNK: usize = 64 * 1024;
 
 fn rejected(reason: &'static str) -> io::Error {
@@ -63,7 +66,8 @@ impl<'a, W: Write> Writer<'a, W> {
     pub(super) fn new(mut output: W, key: &'a DataKey) -> io::Result<Self> {
         let mut header = [0; HEADER_LEN];
         header[..MAGIC.len()].copy_from_slice(MAGIC);
-        getrandom::fill(&mut header[MAGIC.len()..]).map_err(io::Error::other)?;
+        header[MAGIC.len()] = STATE_VERSION_BYTE;
+        getrandom::fill(&mut header[PREFIX_LEN..]).map_err(io::Error::other)?;
         output.write_all(&header)?;
         Ok(Self {
             output,
@@ -128,8 +132,13 @@ enum Status {
 impl<'a, R: Read> Reader<'a, R> {
     pub(super) fn new(mut input: R, key: &'a DataKey) -> io::Result<Self> {
         let mut header = [0; HEADER_LEN];
-        read_exact(&mut input, &mut header)?;
-        if !header.starts_with(MAGIC) {
+        read_exact(&mut input, &mut header[..PREFIX_LEN])?;
+        let recognised = header.starts_with(MAGIC);
+        if recognised {
+            check_state_version(header[MAGIC.len()])?;
+        }
+        read_exact(&mut input, &mut header[PREFIX_LEN..])?;
+        if !recognised {
             return Err(rejected(
                 "expected an encrypted MQExtended persistence snapshot",
             ));

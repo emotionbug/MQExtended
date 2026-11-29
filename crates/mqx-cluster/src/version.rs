@@ -22,9 +22,22 @@ pub(crate) fn split<'a>(
 }
 
 pub(crate) fn encode(value: &impl Serialize, version: u16) -> io::Result<Bytes> {
-    let [high, low] = version.to_be_bytes();
-    let mut body = vec![TAG, high, low];
+    let mut body = header(version);
     rmp_serde::encode::write_named(&mut body, value).map_err(crate::transport::invalid_data)?;
+    Ok(body.into())
+}
+
+fn header(version: u16) -> Vec<u8> {
+    let [high, low] = version.to_be_bytes();
+    vec![TAG, high, low]
+}
+
+pub(crate) fn encode_command<S: StateMachine>(
+    command: &S::Command,
+    version: u16,
+) -> Result<Bytes, ClusterError> {
+    let mut body = header(version);
+    S::encode_command(version, command, &mut body)?;
     Ok(body.into())
 }
 
@@ -32,10 +45,48 @@ pub(crate) fn check_app<S: StateMachine>(
     kind: &'static str,
     version: u16,
 ) -> Result<(), ClusterError> {
-    if version != 0 && S::supports_version(version) {
+    if version != 0 && (S::READ_VERSION..=S::WRITE_VERSION).contains(&version) {
         Ok(())
     } else {
-        Err(ClusterError::UnsupportedVersion { kind, version })
+        Err(unsupported(
+            kind,
+            version,
+            (S::READ_VERSION, S::WRITE_VERSION),
+        ))
+    }
+}
+
+pub(crate) fn unsupported(kind: &'static str, version: u16, range: (u16, u16)) -> ClusterError {
+    ClusterError::UnsupportedVersion {
+        kind,
+        version,
+        oldest: range.0,
+        newest: range.1,
+    }
+}
+
+pub(crate) type VersionMismatch = (&'static str, u16, u16, u16);
+
+pub(crate) fn mismatch(error: &ClusterError) -> Option<VersionMismatch> {
+    match error {
+        ClusterError::UnsupportedVersion {
+            kind,
+            version,
+            oldest,
+            newest,
+        } => Some((*kind, *version, *oldest, *newest)),
+        _ => None,
+    }
+}
+
+pub(crate) fn io_mismatch(error: &io::Error) -> Option<VersionMismatch> {
+    mismatch(error.get_ref()?.downcast_ref::<ClusterError>()?)
+}
+
+pub(crate) fn from_io(error: io::Error) -> ClusterError {
+    match io_mismatch(&error) {
+        Some((kind, version, oldest, newest)) => unsupported(kind, version, (oldest, newest)),
+        None => error.into(),
     }
 }
 
@@ -43,9 +94,4 @@ pub(crate) fn command_version<S: StateMachine>(body: &[u8]) -> Result<(u16, &[u8
     let (version, payload) = split(body, "application command")?;
     check_app::<S>("application command", version)?;
     Ok((version, payload))
-}
-
-pub(crate) fn command<S: StateMachine>(body: &[u8]) -> Result<S::Command, ClusterError> {
-    let (version, payload) = command_version::<S>(body)?;
-    S::decode_command(version, payload)
 }

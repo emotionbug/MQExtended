@@ -291,8 +291,8 @@ async fn check(
         let Some(release) = set.metadata.annotations.and_then(|a| a.rollout_generation) else {
             return Ok(());
         };
-        // Helm and the independent StatefulSet controllers apply changes at
-        // different rates. Do not pick a voter from a mixture of releases.
+        // Helm updates the StatefulSets independently. Wait until they all
+        // describe the same target Helm revision.
         match &generation {
             Some(first) if first != &release => return Ok(()),
             Some(_) => {}
@@ -394,10 +394,11 @@ fn selected_voter<'a>(
     {
         return None;
     }
+    let leader = membership.leader?;
     voters
         .iter()
         .filter(|v| v.revision != v.update_revision)
-        .min_by_key(|v| v.id)
+        .min_by_key(|v| (v.id == leader, v.id))
         .filter(|v| v.id == node_id)
 }
 
@@ -408,7 +409,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rollout_selects_only_the_first_outdated_voter_when_all_are_healthy() {
+    fn rollout_selects_the_lowest_outdated_follower_only_when_all_voters_are_healthy() {
         let mut voters = [3, 1, 2].map(|id| Voter {
             id,
             uid: id.to_string(),
@@ -425,12 +426,29 @@ mod tests {
                     address: "127.0.0.1:7000".parse().unwrap(),
                     role: MemberRole::Voter,
                     liveness: NodeStatus::Alive,
+                    state_versions: None,
                 },
             );
         }
+        assert!(selected_voter(2, &voters, &membership, true).is_none());
+        membership.leader = Some(1);
         assert!(selected_voter(1, &voters, &membership, true).is_none());
         assert!(selected_voter(3, &voters, &membership, true).is_none());
         assert!(selected_voter(2, &voters, &membership, true).is_some());
+
+        // An outdated leader waits for both followers, even with the lowest ID.
+        voters[1].revision = "old".into();
+        assert!(selected_voter(1, &voters, &membership, true).is_none());
+        assert!(selected_voter(2, &voters, &membership, true).is_some());
+        voters[2].revision = "new".into();
+        assert!(selected_voter(1, &voters, &membership, true).is_none());
+        assert!(selected_voter(3, &voters, &membership, true).is_some());
+        voters[0].revision = "new".into();
+        assert!(selected_voter(1, &voters, &membership, true).is_some());
+
+        // Keep a follower eligible for the health-gate checks.
+        voters[1].revision = "new".into();
+        voters[2].revision = "old".into();
         voters[1].ready = false;
         assert!(selected_voter(2, &voters, &membership, true).is_none());
         voters[1].ready = true;

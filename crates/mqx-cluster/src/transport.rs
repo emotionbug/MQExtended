@@ -1515,6 +1515,7 @@ mod tests {
                 address,
                 role: MemberRole::Voter,
                 liveness: crate::NodeStatus::Alive,
+                state_versions: None,
             },
         )]);
         let status = watch::channel(MembershipStatus {

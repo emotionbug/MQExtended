@@ -33,8 +33,8 @@ use tokio::{
 };
 
 use crate::{
-    BrokerConfig, BrokerError, ConnectionInfo, PeerTransport, ReloadableLimits, SECURITY_REVISION,
-    Security, SecurityHandle, connection, fast,
+    BrokerConfig, BrokerError, ConnectionInfo, OLDEST_STATE_VERSION, PeerTransport,
+    ReloadableLimits, SECURITY_REVISION, STATE_VERSION, Security, SecurityHandle, connection, fast,
     inbox::{Delivery, Inbox, Offer, Outbound},
     persistence::PersistentState,
     state::{
@@ -2586,6 +2586,9 @@ impl Machine {
 impl StateMachine for Machine {
     type Command = Command;
     type Response = Applied;
+
+    const READ_VERSION: u16 = OLDEST_STATE_VERSION;
+    const WRITE_VERSION: u16 = STATE_VERSION;
 
     fn apply(&mut self, index: u64, command: Command) -> Applied {
         let reload = matches!(&command, Command::ReloadLimits(_));

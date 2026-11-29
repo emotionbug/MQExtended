@@ -71,7 +71,7 @@ sudo ln -s "releases/$release" /opt/mqextended/.current-next &&
 sudo mv -T /opt/mqextended/.current-next /opt/mqextended/current
 ```
 
-Start the service and check readiness and client traffic as on first install. To roll back, stop it, keep a separate backup of the post-upgrade state, and switch `current` back using the previous release name. Restore the old configuration if it changed, and restore the pre-upgrade state backup before starting the old binary; that discards changes since the backup. Restore the old unit and run `sudo systemctl daemon-reload` if the unit changed.
+Start the service and check readiness and client traffic as on first install. The new release loads the saved state; nothing needs converting ([upgrades](docs/cluster.md#upgrades)). To roll back, stop it, keep a separate backup of the post-upgrade state, and switch `current` back using the previous release name. Restore the old configuration if it changed. A patch release keeps the state version, so the previous release starts on the current state. After a minor upgrade the previous release refuses the newer state and leaves the file untouched: restore the pre-upgrade state backup before starting it, which discards changes since the backup. Restore the old unit and run `sudo systemctl daemon-reload` if the unit changed.
 
 ## Documentation
 

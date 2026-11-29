@@ -26,6 +26,7 @@ const JOURNAL: &str = "journal";
 const INSTALL: &str = "install";
 const KEEP_ARCHIVE: &str = "keep_archive";
 pub(crate) const JOINED: &str = "recovery.joined";
+const RECORD_VERSION: u16 = 1;
 // The root fork point and a tail fit even a worst-case MessagePack Probe in
 // the existing 64 KiB control frame. Never raise the RPC allocation limit to
 // accommodate an installation's age.
@@ -170,6 +171,8 @@ pub(crate) struct Probe {
     pub(crate) repair: bool,
     pub(crate) retired: bool,
     pub(crate) learner_at: Option<u64>,
+    #[serde(default)]
+    pub(crate) state_version: u16,
 }
 
 impl Probe {
@@ -236,6 +239,12 @@ impl Probe {
 pub(crate) struct Record {
     pub(crate) identity: Option<Incarnation>,
     pub(crate) event: SurvivorEvent,
+    #[serde(default = "record_version")]
+    version: u16,
+}
+
+fn record_version() -> u16 {
+    RECORD_VERSION
 }
 
 impl Record {
@@ -254,6 +263,7 @@ impl Record {
                     .unwrap_or_default()
                     .as_secs(),
             },
+            version: RECORD_VERSION,
         }
     }
 
@@ -269,6 +279,13 @@ impl Record {
             })?
             .read_to_end(&mut body)?;
         let record: Self = decode(&body)?;
+        if record.version != RECORD_VERSION {
+            return Err(io::Error::other(crate::version::unsupported(
+                "survivor record",
+                record.version,
+                (RECORD_VERSION, RECORD_VERSION),
+            )));
+        }
         if let Some(identity) = &record.identity {
             if Some(identity.digest) != digest || !identity.is_valid() {
                 return Err(invalid_data("invalid recovery incarnation record"));
@@ -707,6 +724,17 @@ mod tests {
         assert!(!two.wins_over(&one));
         assert!(newer.wins_over(&one));
         assert!(Probe { voters: 2, ..two }.wins_over(&one));
+        let lower_version = Probe {
+            state_version: 1,
+            committed: Some(11),
+            ..parent
+        };
+        let higher_version = Probe {
+            state_version: 2,
+            ..one.clone()
+        };
+        assert!(lower_version.wins_over(&higher_version));
+        assert!(!higher_version.wins_over(&lower_version));
         assert!(!one.wins_over(&probe(unrelated, 3, 12)));
         assert!(!one.wins_over(&Probe::default()));
     }

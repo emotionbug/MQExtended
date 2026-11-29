@@ -517,7 +517,7 @@ async fn password_file_reloads_without_sighup_and_keeps_last_valid_policy() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn configured_single_voter_creates_raft_storage_and_restores_an_mqtt_session() {
+async fn configured_single_voter_restores_state_and_rejects_an_unsupported_version() {
     use nix::{
         sys::signal::{Signal, kill},
         unistd::Pid,
@@ -582,6 +582,45 @@ async fn configured_single_voter_creates_raft_storage_and_restores_an_mqtt_sessi
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    // The node identity is a MessagePack tuple with a positive fixint version.
+    let node_identity = storage.join("node.mpk");
+    let mut identity = fs::read(&node_identity).unwrap();
+    assert_eq!(identity[0], 0x93);
+    let supported = identity[1];
+    assert!(supported < 0x7f);
+    let newer = supported + 1;
+    identity[1] = newer;
+    fs::write(&node_identity, &identity).unwrap();
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(BIN)
+            .arg("-c")
+            .arg(&path)
+            .env_remove("NOTIFY_SOCKET")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("broker did not exit on an unsupported cluster state version")
+    .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{log}");
+    let error = format!(
+        "node identity uses state version {newer}; this release supports {supported} through \
+         {supported}. Run a release that supports this state version, or restore the backup taken \
+         before the upgrade."
+    );
+    assert_eq!(
+        log.matches("node identity uses state version").count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains(&error), "{log}");
+    assert!(!log.contains("mosquitto version 2.1.4 running"), "{log}");
+    assert_eq!(fs::read(node_identity).unwrap(), identity);
+    assert!(!storage.join("discarded").exists());
 }
 
 #[cfg(unix)]

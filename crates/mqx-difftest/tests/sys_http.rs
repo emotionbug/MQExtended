@@ -319,6 +319,7 @@ fn scenario(kind: BrokerKind, mode: Mode, [mqtt, http]: [u16; 2]) -> Transcript 
         let prometheus = get("/metrics");
         assert_eq!(prometheus.status, 200);
         assert!(prometheus.body.contains("mqx_connections 0\n"));
+        assert!(!prometheus.body.contains("mqx_raft_state_version"));
         assert!(
             prometheus
                 .body
@@ -610,9 +611,13 @@ fn cluster_http_reports_members_and_raft_progress() {
     let http: [u16; 3] = std::array::from_fn(|index| ports[index][1]);
     let raft: [u16; 3] = std::array::from_fn(|index| ports[index][2]);
     let deadline = Instant::now() + Duration::from_secs(10);
+    let ready = |port| {
+        request(port, "GET", "/api/v1/mqx/ready", None).is_ok_and(|response| response.status == 200)
+    };
     let snapshot = loop {
         let snapshots: Vec<_> = http
             .into_iter()
+            .filter(|&port| ready(port))
             .filter_map(|port| request(port, "GET", "/api/v1/mqx/cluster", None).ok())
             .map(|response| {
                 assert_eq!(response.status, 200);
@@ -651,12 +656,19 @@ fn cluster_http_reports_members_and_raft_progress() {
         assert_eq!(node["mode"], "cluster");
         assert_eq!(node["raft"]["node_id"], offset + 1);
         assert!(node["raft"]["term"].as_u64().unwrap() > 0);
+        let active = node["membership"]["state_version"].as_u64().unwrap();
+        assert!(active > 0);
         let commit = node["raft"]["committed_index"].as_u64().unwrap();
         assert!(node["raft"]["applied_index"].as_u64().unwrap() <= commit);
         for (peer, port) in raft.into_iter().enumerate() {
             let member = &node["membership"]["members"][(peer + 1).to_string()];
             assert_eq!(member["address"], format!("127.0.0.1:{port}"));
             assert_eq!(member["role"], "Voter");
+            let range = member["state_versions"].as_array().unwrap();
+            assert_eq!(range.len(), 2);
+            let oldest = range[0].as_u64().unwrap();
+            let newest = range[1].as_u64().unwrap();
+            assert!((oldest..=newest).contains(&active));
         }
     }
     let leader = snapshot[0]["raft"]["leader"].as_u64().unwrap() as usize - 1;
@@ -672,6 +684,10 @@ fn cluster_http_reports_members_and_raft_progress() {
     assert_eq!(ack, *b"\x20\x02\0\0");
     let metrics = request(http[leader], "GET", "/metrics", None).unwrap();
     assert_eq!(metrics.status, 200);
+    let version = &snapshot[leader]["membership"]["state_version"];
+    assert!(metrics.body.contains(&format!(
+        "# TYPE mqx_raft_state_version gauge\nmqx_raft_state_version {version}\n"
+    )));
     assert!(
         metrics
             .body

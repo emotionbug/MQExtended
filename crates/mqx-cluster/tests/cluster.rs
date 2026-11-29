@@ -1341,20 +1341,48 @@ async fn adds_mtls_voters_then_refuses_a_quorum_losing_removal() {
     stop(nodes).await;
 }
 
-struct ForeignSchema(Kv);
+#[derive(Default)]
+struct UpgradeState<const VERSION: u16>(Kv, u16);
 
-impl StateMachine for ForeignSchema {
-    type Command = Insert;
+// The skipped field records the tag observed by the decoder without
+// changing the command bytes shared by the two builds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+struct TaggedInsert(Insert, #[serde(skip)] u16);
+
+impl<const VERSION: u16> StateMachine for UpgradeState<VERSION> {
+    type Command = TaggedInsert;
     type Response = Reply;
 
-    const WRITE_VERSION: u16 = 2;
+    const WRITE_VERSION: u16 = VERSION;
 
-    fn supports_version(version: u16) -> bool {
-        version == Self::WRITE_VERSION
+    fn encode_command(
+        version: u16,
+        command: &Self::Command,
+        writer: &mut impl std::io::Write,
+    ) -> Result<(), ClusterError> {
+        let result = if version == 1 {
+            rmp_serde::encode::write_named(writer, &command.0)
+        } else {
+            rmp_serde::encode::write_named(writer, &(&command.0,))
+        };
+        result.map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(())
     }
 
-    fn apply(&mut self, index: u64, command: Insert) -> Reply {
-        self.0.apply(index, command)
+    fn decode_command(version: u16, bytes: &[u8]) -> Result<Self::Command, ClusterError> {
+        let command = if version == 1 {
+            rmp_serde::from_slice::<Insert>(bytes)
+        } else {
+            rmp_serde::from_slice::<(Insert,)>(bytes).map(|(command,)| command)
+        }
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(TaggedInsert(command, version))
+    }
+
+    fn apply(&mut self, index: u64, command: TaggedInsert) -> Reply {
+        self.1 = command.1;
+        self.0.apply(index, command.0)
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -1367,7 +1395,7 @@ impl StateMachine for ForeignSchema {
 }
 
 #[tokio::test]
-async fn automatic_recovery_distinguishes_replay_io_from_invalid_wal_data() {
+async fn automatic_recovery_leaves_data_on_replay_io_and_unsupported_versions() {
     struct UnavailableDecoder(Kv);
 
     impl StateMachine for UnavailableDecoder {
@@ -1402,16 +1430,244 @@ async fn automatic_recovery_distinguishes_replay_io_from_invalid_wal_data() {
     assert!(!cfg.data_dir.join("discarded").exists());
 
     cfg.data_dir = root.path().join("foreign-application");
-    let writer = Cluster::start(cfg.clone(), ForeignSchema(Kv::default()))
+    let writer = Cluster::start(cfg.clone(), UpgradeState::<2>::default())
         .await
         .unwrap();
     writer
-        .submit(Insert("key".into(), "schema 2".into()))
+        .submit(TaggedInsert(Insert("key".into(), "schema 2".into()), 0))
         .await
         .unwrap();
     writer.shutdown().await.unwrap();
-    // This time replay detects a payload the application really cannot read.
-    let result = Cluster::start(cfg.clone(), Kv::default()).await;
-    assert!(matches!(result, Err(ClusterError::Restart)));
-    assert!(cfg.data_dir.join("discarded/wal").is_dir());
+    assert_old_build_refuses_intact_store(&cfg).await;
+}
+
+async fn assert_old_build_refuses_intact_store(config: &ClusterConfig) {
+    fn collect(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn walk(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            output: &mut BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            for entry in dir.read_dir().unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(root, &path, output);
+                } else {
+                    output.insert(
+                        path.strip_prefix(root).unwrap().into(),
+                        std::fs::read(path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        walk(root, root, &mut files);
+        files
+    }
+    let before = collect(&config.data_dir);
+    let result = Cluster::start(config.clone(), UpgradeState::<1>::default()).await;
+    assert!(matches!(
+        result,
+        Err(ClusterError::UnsupportedVersion {
+            version: 2,
+            oldest: 1,
+            newest: 1,
+            ..
+        })
+    ));
+    assert!(!config.data_dir.join("discarded").exists());
+    assert_eq!(collect(&config.data_dir), before);
+}
+
+enum UpgradeNode {
+    Old(Cluster<UpgradeState<1>>),
+    New(Cluster<UpgradeState<2>>),
+}
+
+impl UpgradeNode {
+    async fn start(config: &ClusterConfig, upgraded: bool) -> Self {
+        let node = if upgraded {
+            Self::New(
+                Cluster::start(config.clone(), UpgradeState::default())
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            Self::Old(
+                Cluster::start(config.clone(), UpgradeState::default())
+                    .await
+                    .unwrap(),
+            )
+        };
+        timeout(WAIT, node.membership().wait_serving())
+            .await
+            .unwrap()
+            .unwrap();
+        node
+    }
+
+    fn membership(&self) -> mqx_cluster::MembershipControl {
+        match self {
+            Self::Old(node) => node.membership_control(),
+            Self::New(node) => node.membership_control(),
+        }
+    }
+
+    async fn submit(&self, key: &str) -> (Reply, u16) {
+        let command = TaggedInsert(Insert(key.into(), key.into()), 0);
+        match self {
+            Self::Old(node) => {
+                let reply = node.submit(command).await.unwrap();
+                (
+                    reply,
+                    node.linearizable_read(|state| state.1).await.unwrap(),
+                )
+            }
+            Self::New(node) => {
+                let reply = node.submit(command).await.unwrap();
+                (
+                    reply,
+                    node.linearizable_read(|state| state.1).await.unwrap(),
+                )
+            }
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Old(node) => node.shutdown().await.unwrap(),
+            Self::New(node) => node.shutdown().await.unwrap(),
+        }
+    }
+}
+
+async fn assert_upgrade_version(nodes: &BTreeMap<u64, UpgradeNode>, version: u16) {
+    until(|| {
+        nodes
+            .values()
+            .all(|node| node.membership().state_version() == version)
+            .then_some(())
+    })
+    .await;
+    for (id, node) in nodes {
+        let (_, tag) = node.submit(&format!("written-by-{id}-at-{version}")).await;
+        assert_eq!(tag, version);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolling_upgrade_and_rollback_negotiate_the_active_version() {
+    let root = tempfile::tempdir().unwrap();
+    let mut configs = configs(&root, 3, SnapshotPolicy::Never);
+    for config in configs.values_mut() {
+        config.auto_recover = true;
+        config.auto_recover_timeout = Some(Duration::from_secs(5));
+    }
+    let mut nodes: BTreeMap<_, _> = futures_util::future::join_all(
+        configs
+            .iter()
+            .map(|(&id, cfg)| async move { (id, UpgradeNode::start(cfg, false).await) }),
+    )
+    .await
+    .into_iter()
+    .collect();
+    assert_upgrade_version(&nodes, 1).await;
+
+    // Roll forward twice and roll back both while the third voter still
+    // requires v1. Then do a complete rolling upgrade.
+    for (id, upgraded, active) in [
+        (1, true, 1),
+        (2, true, 1),
+        (2, false, 1),
+        (1, false, 1),
+        (1, true, 1),
+        (2, true, 1),
+        (3, true, 2),
+    ] {
+        nodes.remove(&id).unwrap().shutdown().await;
+        nodes.insert(id, UpgradeNode::start(&configs[&id], upgraded).await);
+        assert_upgrade_version(&nodes, active).await;
+    }
+
+    nodes.remove(&1).unwrap().shutdown().await;
+    assert_old_build_refuses_intact_store(&configs[&1]).await;
+    assert_upgrade_version(&nodes, 2).await;
+    for node in nodes.into_values() {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn down_member_blocks_activation_until_removed_and_old_joiner_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let configs = configs(&root, 3, SnapshotPolicy::Never);
+    let mut nodes: BTreeMap<_, _> = futures_util::future::join_all(
+        configs
+            .iter()
+            .map(|(&id, cfg)| async move { (id, UpgradeNode::start(cfg, false).await) }),
+    )
+    .await
+    .into_iter()
+    .collect();
+    nodes.remove(&3).unwrap().shutdown().await;
+    let upgraded = UpgradeNode::start(&configs[&3], true).await;
+    let membership = nodes[&1].membership();
+    until(|| (membership.status().members[&3].state_versions == Some((1, 2))).then_some(())).await;
+    upgraded.shutdown().await;
+    until(|| {
+        nodes
+            .values()
+            .all(|node| node.membership().status().members[&3].liveness == NodeStatus::Down)
+            .then_some(())
+    })
+    .await;
+    for id in [1, 2] {
+        nodes.remove(&id).unwrap().shutdown().await;
+    }
+    // The third voter is down: restart the pair together.
+    let nodes: BTreeMap<_, _> = futures_util::future::join_all([1, 2].into_iter().map(|id| {
+        let config = &configs[&id];
+        async move { (id, UpgradeNode::start(config, true).await) }
+    }))
+    .await
+    .into_iter()
+    .collect();
+    let membership = nodes[&1].membership();
+    until(|| (membership.status().members[&3].liveness == NodeStatus::Down).then_some(())).await;
+    assert_upgrade_version(&nodes, 1).await;
+    let mut desired = configs[&1].peers.clone();
+    desired.remove(&3);
+    for node in nodes.values() {
+        node.membership().configure(1, desired.clone()).unwrap();
+    }
+    assert_upgrade_version(&nodes, 2).await;
+
+    // Make the fresh peer a known seed for the version probe without
+    // granting a vote or proposing a membership entry on its behalf.
+    let address = peer_address();
+    desired.insert(4, address);
+    for node in nodes.values() {
+        node.membership().configure(2, desired.clone()).unwrap();
+    }
+    until(|| (membership.status().desired == desired).then_some(())).await;
+    let mut join = configs[&1].clone();
+    join.node_id = 4;
+    join.raft_addr = address;
+    join.data_dir = root.path().join("4");
+    join.peers = desired;
+    join.join = true;
+    let result = Cluster::start(join, UpgradeState::<1>::default()).await;
+    assert!(matches!(
+        result,
+        Err(ClusterError::UnsupportedVersion {
+            version: 2,
+            oldest: 1,
+            newest: 1,
+            ..
+        })
+    ));
+    for node in nodes.into_values() {
+        node.shutdown().await;
+    }
 }

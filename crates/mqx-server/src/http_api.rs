@@ -421,6 +421,11 @@ async fn prometheus(broker: &Broker) -> String {
                 .unwrap();
             }
         }
+        if let Some(membership) = broker.cluster_membership() {
+            let name = "mqx_raft_state_version";
+            let version = membership.state_version();
+            writeln!(body, "# TYPE {name} gauge\n{name} {version}").unwrap();
+        }
         let name = "mqx_raft_snapshot_size_bytes";
         writeln!(
             body,

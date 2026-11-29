@@ -19,11 +19,30 @@ use mqx_codec::{PacketId, QoS};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    OLDEST_STATE_VERSION, STATE_VERSION,
     inbox::{Message, Publisher},
     state::BridgeState,
 };
 
-const HEADER: &[u8] = b"MQXPERSIST\0\x01";
+const MAGIC: &[u8] = b"MQXPERSIST\0";
+const STATE_VERSION_BYTE: u8 = {
+    assert!(STATE_VERSION <= u8::MAX as u16);
+    STATE_VERSION as u8
+};
+
+fn check_state_version(version: u8) -> io::Result<()> {
+    if (OLDEST_STATE_VERSION..=STATE_VERSION).contains(&u16::from(version)) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "persistence file uses state version {version}; this release supports \
+                 {OLDEST_STATE_VERSION} through {STATE_VERSION}"
+            ),
+        ))
+    }
+}
 
 /// MQTT data that survives a broker process restart, without process or Raft ownership.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -166,9 +185,9 @@ impl PersistentState {
             return Ok(None);
         };
         let mut reader = BufReader::new(file);
-        let mut header = [0; HEADER.len()];
+        let mut header = [0; MAGIC.len() + 1];
         match reader.read_exact(&mut header) {
-            Ok(()) if header == HEADER => {}
+            Ok(()) if header.starts_with(MAGIC) => check_state_version(header[MAGIC.len()])?,
             Ok(()) => return Err(unrecognised_header()),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 return Err(unrecognised_header());
@@ -297,7 +316,8 @@ impl PersistentState {
                 .map_err(io::Error::other)?;
             encrypted.finish()?;
         } else {
-            writer.write_all(HEADER)?;
+            writer.write_all(MAGIC)?;
+            writer.write_all(&[STATE_VERSION_BYTE])?;
             self.serialize(&mut rmp_serde::Serializer::new(&mut writer))
                 .map_err(io::Error::other)?;
         }
@@ -387,6 +407,43 @@ mod tests {
     use std::{collections::HashMap, fs};
 
     use crate::{BrokerConfig, inbox::MAX_MESSAGE_AGE, state::State};
+
+    #[test]
+    fn unsupported_state_version_leaves_plaintext_and_encrypted_snapshots_untouched() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("db.mqx");
+        let key = DataKey::new(&[17; 32]);
+        let image = PersistentState::default();
+        let newer = STATE_VERSION + 1;
+        for (key, magic) in [(None, MAGIC), (Some(&key), b"MQXPCRYPT\0".as_slice())] {
+            let read = || match key {
+                Some(key) => PersistentState::read_encrypted_snapshot(&path, key),
+                None => PersistentState::read_snapshot(&path),
+            };
+            match key {
+                Some(key) => image.write_encrypted_snapshot(&path, key),
+                None => image.write_snapshot(&path),
+            }
+            .unwrap();
+            assert_eq!(read().unwrap().unwrap().counts(), image.counts());
+            let mut bytes = fs::read(&path).unwrap();
+            assert!(bytes.starts_with(magic));
+            assert_eq!(u16::from(bytes[magic.len()]), STATE_VERSION);
+            bytes[magic.len()] = u8::try_from(newer).unwrap();
+            fs::write(&path, &bytes).unwrap();
+
+            let error = read().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "persistence file uses state version {newer}; this release supports \
+                     {OLDEST_STATE_VERSION} through {STATE_VERSION}"
+                ),
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn encrypted_snapshot_restores_and_resaves_a_multiframe_publication() {

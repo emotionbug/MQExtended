@@ -49,7 +49,7 @@ The API allows 20 seconds to read request headers and 20 seconds to handle a req
 
 ## Cluster status
 
-`/api/v1/mqx/cluster` returns this node's view as JSON: the MQExtended version, the applied membership (generation, desired and current members with their role and liveness, retired ids, and the reason for a refused change), `storage_pressure` (member IDs reporting pressure in the applied state), and Raft progress (term, leader, last log, committed and applied indexes). A standalone broker answers `{"mode":"standalone", ...}`. Use it to watch a [membership change](cluster.md#changing-membership) converge; a removed node keeps serving it.
+`/api/v1/mqx/cluster` returns this node's view as JSON: the MQExtended version, the applied membership (generation, desired and current members with their role and liveness, retired ids, and the reason for a refused change), `storage_pressure` (member IDs reporting pressure in the applied state), and Raft progress (term, leader, last log, committed and applied indexes). The membership also carries the active [state version](cluster.md#state-versions) as `state_version` (`0` on a new cluster before its first lease) and each member's last advertised range as `state_versions` (`[oldest, newest]`, or `null` before the member has renewed a lease). A standalone broker answers `{"mode":"standalone", ...}`. Use it to watch a [membership change](cluster.md#changing-membership) or a [rolling upgrade](cluster.md#rolling-upgrade-of-a-cluster) converge; a removed node keeps serving it.
 
 ## Prometheus metrics
 
@@ -60,3 +60,5 @@ The API allows 20 seconds to read request headers and 20 seconds to handle a req
 On cluster nodes, `mqx_raft_wal_appended_entries_total` and `mqx_raft_wal_sync_batches_total` show how many entries share a WAL sync batch. `mqx_raft_wal_sync_seconds_total` records time spent syncing WAL files. Compare `mqx_raft_wal_sync_max_seconds`, `mqx_raft_wal_write_max_seconds` and `mqx_raft_wal_queue_wait_max_seconds` with proposal latency to separate long filesystem syncs from writes or time spent waiting for the WAL worker. The maxima are for completed work since node startup, not a scrape interval.
 
 `mqx_raft_snapshot_size_bytes` is the size of this node's current `snapshot.mpk`, or 0 before its first snapshot. Alert well before it reaches the smallest `cluster.max_snapshot_size` among the members. `mqx_storage_available_bytes` is the free space on the `cluster.data_dir` volume, and `mqx_storage_reserve_bytes` is the number of bytes the node has preallocated as a reserve. Alert when `mqx_storage_pressure` is 1 on any node (0 means that node is not under pressure). See [storage and state growth](cluster.md#storage-and-state-growth) for what clients see.
+
+`mqx_raft_state_version` is the active state version this node has applied. It rises on every node at the end of a [rolling upgrade](cluster.md#rolling-upgrade-of-a-cluster); a node that stays behind has not applied the change yet.

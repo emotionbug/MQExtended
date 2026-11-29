@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -109,6 +109,8 @@ pub(crate) struct RaftErrorSource {
     inner: openraft::impls::BoxedErrorSource,
     #[serde(skip)]
     unusable_on_load: bool,
+    #[serde(skip)]
+    version_mismatch: Option<version::VersionMismatch>,
 }
 
 impl openraft::errors::ErrorSource for RaftErrorSource {
@@ -118,6 +120,9 @@ impl openraft::errors::ErrorSource for RaftErrorSource {
             unusable_on_load: (error as &dyn Error)
                 .downcast_ref::<io::Error>()
                 .is_some_and(damaged_data),
+            version_mismatch: (error as &dyn Error)
+                .downcast_ref::<io::Error>()
+                .and_then(version::io_mismatch),
         }
     }
 
@@ -127,6 +132,7 @@ impl openraft::errors::ErrorSource for RaftErrorSource {
             // OpenRaft 0.10.1 StorageHelper uses string errors for inconsistent
             // log ranges or missing entries; storage operations use from_error.
             unusable_on_load: true,
+            version_mismatch: None,
         }
     }
 }
@@ -189,6 +195,7 @@ struct Core<S: StateMachine> {
     /// Set when this node stopped itself: a failure the process must exit for,
     /// or a recovery switch that needs a re-exec.
     restart: watch::Sender<bool>,
+    version_failure: Arc<OnceLock<version::VersionMismatch>>,
     repair: AtomicBool,
     replication_source: AtomicU64,
     #[cfg(test)]
@@ -226,7 +233,11 @@ impl<S: StateMachine> Cluster<S> {
         read_space: impl Fn(&Path) -> io::Result<Space> + Send + 'static,
     ) -> Result<Self, ClusterError> {
         let raft_config = Arc::new(config.raft_config()?);
-        version::check_app::<S>("application write", S::WRITE_VERSION)?;
+        if S::READ_VERSION == 0 || S::READ_VERSION > S::WRITE_VERSION {
+            return Err(ClusterError::InvalidConfig(
+                "invalid application state version range".into(),
+            ));
+        }
         let listener = TcpListener::bind(config.raft_addr).await?;
         let ClusterConfig {
             node_id,
@@ -316,7 +327,7 @@ impl<S: StateMachine> Cluster<S> {
                 let storage = Storage::start(data_dir.clone(), storage_reserve, read_space);
                 let recover = |error| unusable_state(&data_dir, node_id, auto_recover, error);
                 let wal = Wal::open(&data_dir.join("wal"), max_append_size, storage_key.clone())
-                    .map_err(|error| recover(error.into()))?;
+                    .map_err(|error| recover(version::from_io(error)))?;
                 // The WAL lock fences both recovery-enabled and plain nodes.
                 // Unlink only uncommitted staging files and never archive live
                 // state if cleanup itself fails.
@@ -336,7 +347,8 @@ impl<S: StateMachine> Cluster<S> {
                         digest,
                         existing,
                         record,
-                        Store::open(state_machine, data_dir.clone(), storage_key)?,
+                        Store::open(state_machine, data_dir.clone(), storage_key)
+                            .map_err(version::from_io)?,
                     ))
                 })();
                 let (initial, digest, existing, record, store) = match loaded {
@@ -393,12 +405,15 @@ impl<S: StateMachine> Cluster<S> {
         {
             Ok(raft) => raft,
             Err(error) => {
-                if auto_recover
-                    && error
-                        .source()
-                        .and_then(|source| source.downcast_ref::<RaftErrorSource>())
-                        .is_some_and(|source| source.unusable_on_load)
+                let source = error
+                    .source()
+                    .and_then(|source| source.downcast_ref::<RaftErrorSource>());
+                if let Some((kind, version, oldest, newest)) =
+                    source.and_then(|source| source.version_mismatch)
                 {
+                    return Err(version::unsupported(kind, version, (oldest, newest)));
+                }
+                if auto_recover && source.is_some_and(|source| source.unusable_on_load) {
                     store.close().await?;
                     wal.close().await?;
                     let dir = store.dir().to_path_buf();
@@ -430,6 +445,7 @@ impl<S: StateMachine> Cluster<S> {
             serving: watch::channel(Serving::Waiting).0,
             safe_until: watch::channel(None).0,
             restart: watch::channel(false).0,
+            version_failure: Arc::default(),
             repair: AtomicBool::new(repair),
             replication_source: AtomicU64::new(0),
             #[cfg(test)]
@@ -445,11 +461,19 @@ impl<S: StateMachine> Cluster<S> {
         if repair {
             core.raft.runtime_config().elect(false);
         }
+        let replies = if auto_recover || core.mesh.endpoint.seeds.len() > 1 {
+            let probe_timeout = recovery_timeout.unwrap_or(request_timeout);
+            core.probe_incarnations(
+                probe_timeout
+                    .min(request_timeout)
+                    .min(Duration::from_millis(250)),
+            )
+            .await
+        } else {
+            BTreeMap::new()
+        };
+        core.check_peer_version(&replies)?;
         if auto_recover {
-            let wait = recovery_timeout.expect("automatic recovery timeout");
-            let replies = core
-                .probe_incarnations(wait.min(request_timeout).min(Duration::from_millis(250)))
-                .await;
             let mut local = core.incarnation_probe(None);
             local.committed = local
                 .committed
@@ -479,6 +503,7 @@ impl<S: StateMachine> Cluster<S> {
                     .flatten()
             });
             if let Some(change) = rejoin {
+                check_rejoin_version::<S>(&change, &replies)?;
                 let switch = core.prepare_switch(change, &mut wal).await?;
                 wal.close().await?;
                 tokio::task::spawn_blocking(move || switch.commit())
@@ -570,9 +595,10 @@ impl<S: StateMachine> Cluster<S> {
     ///
     /// The encoded command must fit in `ClusterConfig::max_command_size`.
     pub async fn submit(&self, command: S::Command) -> Result<S::Response, ClusterError> {
-        let body = encode_command::<S>(command, self.0.core.mesh.endpoint.limits.command)?;
         let core = &self.0.core;
         let deadline = Instant::now() + core.request_timeout;
+        let version = core.active_version(deadline).await?;
+        let body = encode_command::<S>(command, core.mesh.endpoint.limits.command, version)?;
         let mut hint = None;
         loop {
             core.check_running()?;
@@ -597,11 +623,16 @@ impl<S: StateMachine> Cluster<S> {
                 Route::Redirect(leader) => hint = leader,
                 Route::Retry => {}
                 Route::Rejected => return Err(ClusterError::WriteRejected),
-                Route::UnsupportedVersion(version) => {
-                    return Err(ClusterError::UnsupportedVersion {
-                        kind: "application command",
+                Route::UnsupportedVersion {
+                    version,
+                    oldest,
+                    newest,
+                } => {
+                    return Err(version::unsupported(
+                        "application command",
                         version,
-                    });
+                        (oldest, newest),
+                    ));
                 }
                 Route::Failed(error) => return Err(ClusterError::WriteUncertain(error)),
             }
@@ -618,17 +649,23 @@ impl<S: StateMachine> Cluster<S> {
     ) -> Result<Option<S::Response>, ClusterError> {
         let core = &self.0.core;
         core.check_running()?;
-        let body = encode_command::<S>(command, core.mesh.endpoint.limits.command)?;
         let deadline = Instant::now() + core.request_timeout;
+        let version = core.active_version(deadline).await?;
+        let body = encode_command::<S>(command, core.mesh.endpoint.limits.command, version)?;
         match core.write_local(body, deadline).await? {
             Route::Value(response) => decode_response(response).map(Some),
             Route::Redirect(_) => Ok(None),
             Route::Retry => Err(ClusterError::Deadline),
             Route::Rejected => Err(ClusterError::WriteRejected),
-            Route::UnsupportedVersion(version) => Err(ClusterError::UnsupportedVersion {
-                kind: "application command",
+            Route::UnsupportedVersion {
                 version,
-            }),
+                oldest,
+                newest,
+            } => Err(version::unsupported(
+                "application command",
+                version,
+                (oldest, newest),
+            )),
             Route::Failed(error) => Err(ClusterError::WriteUncertain(error)),
         }
     }
@@ -663,7 +700,7 @@ impl<S: StateMachine> Cluster<S> {
                 Route::Retry
                 | Route::Failed(_)
                 | Route::Rejected
-                | Route::UnsupportedVersion(_) => {}
+                | Route::UnsupportedVersion { .. } => {}
             }
             core.retry_pause(deadline).await?;
         };
@@ -758,6 +795,7 @@ impl<S: StateMachine> Cluster<S> {
             safe_until: core.safe_until.subscribe(),
             stop: core.mesh.stop.subscribe(),
             restart: core.restart.subscribe(),
+            version_failure: core.version_failure.clone(),
             leader: Arc::new(move || weak.upgrade().and_then(|core| core.current_leader())),
         }
     }
@@ -850,11 +888,62 @@ enum Route<T> {
     Retry,
     Failed(String),
     Rejected,
-    UnsupportedVersion(u16),
+    UnsupportedVersion {
+        version: u16,
+        oldest: u16,
+        newest: u16,
+    },
 }
 
 impl<S: StateMachine> Core<S> {
+    async fn active_version(&self, deadline: Instant) -> Result<u16, ClusterError> {
+        self.check_running()?;
+        let active = self.store.status.borrow().state_version;
+        if active != 0 {
+            return Ok(active);
+        }
+        let mut status = self.store.status.subscribe();
+        let mut stop = self.mesh.stop.subscribe();
+        let version = timeout_at(deadline, async {
+            tokio::select! {
+                ready = status.wait_for(|status| status.state_version != 0) => {
+                    ready.map(|status| status.state_version).map_err(|_| ClusterError::Shutdown)
+                }
+                _ = stop.wait_for(|stopped| *stopped) => Err(ClusterError::Shutdown),
+            }
+        })
+        .await
+        .map_err(|_| ClusterError::Deadline)??;
+        version::check_app::<S>("cluster", version)?;
+        Ok(version)
+    }
+
+    fn check_peer_version(&self, replies: &BTreeMap<u64, Probe>) -> Result<(), ClusterError> {
+        let identity = self.mesh.endpoint.digest();
+        let peer_version = replies
+            .values()
+            .filter(|probe| {
+                probe.identity.as_ref().is_some_and(|peer| {
+                    identity.map_or_else(
+                        || self.mesh.endpoint.recovery_timeout().is_none() && probe.quorum,
+                        |ours| ours == peer.digest,
+                    )
+                })
+            })
+            .map(|probe| probe.state_version)
+            .max()
+            .unwrap_or_default()
+            .max(self.store.status.borrow().state_version);
+        if peer_version == 0 {
+            return Ok(());
+        }
+        version::check_app::<S>("cluster", peer_version)
+    }
+
     fn check_running(&self) -> Result<(), ClusterError> {
+        if let Some(&(kind, active, oldest, newest)) = self.version_failure.get() {
+            return Err(version::unsupported(kind, active, (oldest, newest)));
+        }
         let node_id = self.mesh.endpoint.node_id;
         if *self.serving.borrow() == Serving::Removed
             || self.store.status.borrow().retired.contains(&node_id)
@@ -977,7 +1066,23 @@ impl<S: StateMachine> Core<S> {
         }
     }
 
-    async fn heartbeat(&self, node_id: u64) -> Route<Option<Bytes>> {
+    async fn heartbeat(&self, node_id: u64, range: (u16, u16)) -> Route<Option<Bytes>> {
+        if range.0 == 0 || range.0 > range.1 {
+            return Route::Rejected;
+        }
+        let refusal = || {
+            let version = self.store.status.borrow().state_version;
+            (version != 0 && !(range.0..=range.1).contains(&version)).then_some(
+                Route::UnsupportedVersion {
+                    version,
+                    oldest: range.0,
+                    newest: range.1,
+                },
+            )
+        };
+        if let Some(refusal) = refusal() {
+            return refusal;
+        }
         if !self.store.status.borrow().members.contains_key(&node_id) {
             return Route::Rejected;
         }
@@ -985,8 +1090,15 @@ impl<S: StateMachine> Core<S> {
             return Route::Redirect(self.current_leader());
         };
         let stamp = self.stamp(leader, wall_now());
-        self.write(Command::Lease(LeaseCommand::Heartbeat { node_id, stamp }))
-            .await
+        let reply = self
+            .write(Command::Lease(LeaseCommand::Heartbeat {
+                node_id,
+                stamp,
+                versions: range,
+            }))
+            .await;
+        // An activation can commit between the check and applying this entry.
+        refusal().unwrap_or(reply)
     }
 
     async fn renew_leases(&self) -> Result<Option<IncarnationChange>, ClusterError> {
@@ -1020,7 +1132,7 @@ impl<S: StateMachine> Core<S> {
             let renewed = if let Some(leader) = leader {
                 timeout_at(deadline, self.renew_lease(leader, deadline))
                     .await
-                    .unwrap_or(false)
+                    .unwrap_or(Ok(false))?
             } else {
                 false
             };
@@ -1066,6 +1178,10 @@ impl<S: StateMachine> Core<S> {
                 if self.mesh.endpoint.recovery_timeout().is_none() && Instant::now() >= next_probe {
                     next_probe =
                         Instant::now() + self.lease_interval.max(Duration::from_millis(200));
+                    let replies = self
+                        .probe_incarnations(self.request_timeout.min(Duration::from_millis(200)))
+                        .await;
+                    self.check_peer_version(&replies)?;
                     if self.probe_retired().await {
                         self.retire().await?;
                         return Ok(None);
@@ -1199,6 +1315,7 @@ impl<S: StateMachine> Core<S> {
             timeout: endpoint.recovery_timeout(),
             identity: endpoint.identity(),
             shared_digest: None,
+            state_version: self.store.status.borrow().state_version,
             quorum,
             renewal_age,
             voters,
@@ -1334,6 +1451,7 @@ impl<S: StateMachine> Core<S> {
                     .min(Duration::from_millis(200)),
             )
             .await;
+        self.check_peer_version(&replies)?;
         let local_sampled_at = Instant::now();
         let local = self.incarnation_probe(None);
         if Self::reported_retired(&local, &replies) {
@@ -1341,6 +1459,7 @@ impl<S: StateMachine> Core<S> {
             return Ok(None);
         }
         if let Some(change) = Self::rejoin_choice(self.mesh.endpoint.node_id, &local, &replies) {
+            check_rejoin_version::<S>(&change, &replies)?;
             return Ok(Some(change));
         }
         if local.repair {
@@ -1439,15 +1558,21 @@ impl<S: StateMachine> Core<S> {
         }))
     }
 
-    async fn renew_lease(&self, leader: u64, deadline: Instant) -> bool {
+    async fn renew_lease(&self, leader: u64, deadline: Instant) -> Result<bool, ClusterError> {
+        let range = (S::READ_VERSION, S::WRITE_VERSION);
         if leader == self.mesh.endpoint.node_id {
             // A local proposal already waits for local apply.
-            return matches!(self.heartbeat(leader).await, Route::Value(_));
+            return lease_result(self.heartbeat(leader, range).await);
         }
+        let body = encode(&range).map(Bytes::from)?;
         let renewed = self
-            .rpc(leader, Op::Lease, Bytes::new(), deadline)
+            .rpc(leader, Op::Lease, body, deadline)
             .await
-            .is_ok_and(|body| matches!(decode::<Route<Option<Bytes>>>(&body), Ok(Route::Value(_))));
+            .ok()
+            .and_then(|body| decode::<Route<Option<Bytes>>>(&body).ok())
+            .map(lease_result)
+            .transpose()?
+            .unwrap_or(false);
         if !renewed
             || (*self.serving.borrow() == Serving::Active
                 && self
@@ -1455,20 +1580,21 @@ impl<S: StateMachine> Core<S> {
                     .borrow()
                     .is_some_and(|until| until > Instant::now()))
         {
-            return renewed;
+            return Ok(renewed);
         }
 
         // Admission may already have closed on the local deadline even if
         // the renewal loop has not changed the serving flag. Reopen only
         // after applying through a fresh quorum-confirmed read index.
         let Ok(Route::Value(index)) = self.read_remote(leader, deadline).await else {
-            return false;
+            return Ok(false);
         };
-        self.raft
+        Ok(self
+            .raft
             .wait(None)
             .applied_index_at_least(Some(index), "lease recovery read index")
             .await
-            .is_ok()
+            .is_ok())
     }
 
     fn is_voter(&self, node_id: u64) -> bool {
@@ -1975,6 +2101,9 @@ impl<S: StateMachine> Core<S> {
                     _ = self.expire_leases() => Ok(None),
                     _ = self.reconcile_loop() => Ok(None),
                 };
+                if let Some(mismatch) = result.as_ref().err().and_then(version::mismatch) {
+                    let _ = self.version_failure.set(mismatch);
+                }
                 self.mesh.stop.send_replace(true);
                 result
             }
@@ -2099,6 +2228,13 @@ impl<S: StateMachine> Core<S> {
         let mut metrics = self.raft.metrics();
         loop {
             if let Err(error) = &metrics.borrow_and_update().running_state {
+                if let Some((kind, version, oldest, newest)) = error
+                    .source()
+                    .and_then(|source| source.downcast_ref::<RaftErrorSource>())
+                    .and_then(|source| source.version_mismatch)
+                {
+                    return version::unsupported(kind, version, (oldest, newest));
+                }
                 return ClusterError::Raft(error.to_string());
             }
             if metrics.changed().await.is_err() {
@@ -2523,7 +2659,7 @@ impl<S: StateMachine> Core<S> {
                 check_vote_sender(request.vote, from)?;
                 for entry in &request.entries {
                     if let EntryPayloadOf::<Types>::Normal(Command::App(body)) = &entry.payload {
-                        version::command_version::<S>(body).map_err(invalid_data)?;
+                        version::command_version::<S>(body).map_err(application_rpc_error)?;
                     }
                 }
                 let result = self
@@ -2561,7 +2697,7 @@ impl<S: StateMachine> Core<S> {
                 encode(&self.write_remote(from, frame.bytes.clone()).await).map(Bytes::from)
             }
             Op::ReadIndex => encode(&self.read_index().await).map(Bytes::from),
-            Op::Lease => encode(&self.heartbeat(from).await).map(Bytes::from),
+            Op::Lease => encode(&self.heartbeat(from, decode(frame)?).await).map(Bytes::from),
             Op::MeshRequest | Op::MeshSend => self
                 .mesh
                 .handle(from, frame.bytes.clone())
@@ -2609,14 +2745,30 @@ impl<S: StateMachine> Core<S> {
     }
 
     async fn write_remote(&self, from: u64, body: Bytes) -> Route<Option<Bytes>> {
-        if let Err(error) = version::command::<S>(&body) {
-            tracing::warn!(from, %error, "rejected cluster application command");
-            return match error {
-                ClusterError::UnsupportedVersion { version, .. } => {
-                    Route::UnsupportedVersion(version)
-                }
-                _ => Route::Rejected,
-            };
+        let parsed = version::command_version::<S>(&body)
+            .and_then(|(tag, payload)| S::decode_command(tag, payload).map(|_| tag));
+        let tag = match parsed {
+            Ok(tag) => tag,
+            Err(error) => {
+                tracing::warn!(from, %error, "rejected cluster application command");
+                return match error {
+                    ClusterError::UnsupportedVersion {
+                        version,
+                        oldest,
+                        newest,
+                        ..
+                    } => Route::UnsupportedVersion {
+                        version,
+                        oldest,
+                        newest,
+                    },
+                    _ => Route::Rejected,
+                };
+            }
+        };
+        let active = self.store.status.borrow().state_version;
+        if tag > active {
+            return Route::Retry;
         }
         self.write(Command::App(body)).await
     }
@@ -2661,7 +2813,7 @@ fn damaged_data(error: &io::Error) -> bool {
 fn unusable_state(dir: &Path, node: u64, enabled: bool, error: ClusterError) -> ClusterError {
     let recoverable = match &error {
         ClusterError::Io(error) => damaged_data(error),
-        ClusterError::UnusableIdentity(_) | ClusterError::UnsupportedVersion { .. } => true,
+        ClusterError::UnusableIdentity(_) => true,
         _ => false,
     };
     if !enabled || !recoverable {
@@ -2702,14 +2854,15 @@ fn load_identity(
     match read(&path) {
         Ok(identity) => {
             let (version, prior_id, bootstrap): (u8, u64, Bytes) = decode(&identity)?;
+            if version != IDENTITY_VERSION {
+                return Err(version::unsupported(
+                    "node identity",
+                    u16::from(version),
+                    (u16::from(IDENTITY_VERSION), u16::from(IDENTITY_VERSION)),
+                ));
+            }
             if prior_id != node_id {
                 return Err(unusable("data directory belongs to another node ID".into()));
-            }
-            if version != IDENTITY_VERSION {
-                return Err(ClusterError::UnsupportedVersion {
-                    kind: "node identity",
-                    version: u16::from(version),
-                });
             }
             // The bootstrap field contains peer metadata, a join marker, or
             // an empty body that requires a separate survivor record.
@@ -2731,7 +2884,7 @@ fn load_identity(
                 Err(error) => return Err(error.into()),
             };
             let record = if bootstrap.is_empty() {
-                Some(Record::read(dir, digest)?)
+                Some(Record::read(dir, digest).map_err(version::from_io)?)
             } else {
                 None
             };
@@ -2800,14 +2953,50 @@ async fn reply_to_appends<T, F>(
     while let Some(Ok(())) = pipeline.next().await {}
 }
 
-fn encode_command<S: StateMachine>(command: S::Command, max: usize) -> Result<Bytes, ClusterError> {
-    let body = version::encode(&command, S::WRITE_VERSION)?;
+fn encode_command<S: StateMachine>(
+    command: S::Command,
+    max: usize,
+    version: u16,
+) -> Result<Bytes, ClusterError> {
+    let body = version::encode_command::<S>(&command, version)?;
     if body.len() > max {
         return Err(
             invalid_data("encoded application command exceeds configured size limit").into(),
         );
     }
     Ok(body)
+}
+
+fn check_rejoin_version<S: StateMachine>(
+    change: &IncarnationChange,
+    replies: &BTreeMap<u64, Probe>,
+) -> Result<(), ClusterError> {
+    if let IncarnationChange::Rejoin { peer, .. } = change {
+        let active = replies[peer].state_version;
+        if active != 0 {
+            version::check_app::<S>("cluster", active)?;
+        }
+    }
+    Ok(())
+}
+
+fn lease_result(reply: Route<Option<Bytes>>) -> Result<bool, ClusterError> {
+    match reply {
+        Route::UnsupportedVersion {
+            version,
+            oldest,
+            newest,
+        } => Err(version::unsupported("cluster", version, (oldest, newest))),
+        Route::Value(_) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+fn application_rpc_error(error: ClusterError) -> io::Error {
+    match error {
+        ClusterError::UnsupportedVersion { .. } => io::Error::other(error),
+        _ => invalid_data(error),
+    }
 }
 
 fn decode_response<R: serde::de::DeserializeOwned>(
@@ -2886,7 +3075,7 @@ mod tests {
             std::fs::write(&file, encode(&(version, 1u64, Bytes::new())).unwrap()).unwrap();
             assert!(matches!(
                 load(true),
-                Err(ClusterError::UnsupportedVersion { kind: "node identity", version: rejected })
+                Err(ClusterError::UnsupportedVersion { kind: "node identity", version: rejected, .. })
                     if rejected == u16::from(version)
             ));
         }
@@ -3713,6 +3902,7 @@ mod tests {
             timeout(wait, core.renew_lease(leader_id, Instant::now() + wait))
                 .await
                 .unwrap()
+                .unwrap()
         );
         assert_eq!(isolated.read(|counter| counter.0), 1);
         for node in &nodes {
@@ -3840,7 +4030,14 @@ mod tests {
         let response = core
             .write_remote(1, version::encode(&999u64, 50).unwrap())
             .await;
-        assert!(matches!(response, Route::UnsupportedVersion(50)));
+        assert!(matches!(
+            response,
+            Route::UnsupportedVersion {
+                version: 50,
+                oldest: 1,
+                newest: 1
+            }
+        ));
         assert_eq!(node.submit(2).await.unwrap(), (index + 1, 3));
         node.shutdown().await.unwrap();
     }
@@ -3873,7 +4070,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("unsupported application command version 50")
+                .contains("application command uses state version 50")
         );
         assert_eq!(store.applied_state().await.unwrap().0.unwrap().index, 1);
         assert_eq!(store.state.read().unwrap().app.0, 1);
@@ -3898,7 +4095,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("unsupported application snapshot version 50")
+                .contains("application snapshot uses state version 50")
         );
     }
 

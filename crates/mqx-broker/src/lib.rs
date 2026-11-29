@@ -41,6 +41,11 @@ pub use runtime::{FleetProviderFuture, IotAuthenticator, IotFleetProvider};
 pub use state::IotAuthorization;
 pub use sys::{BrokerMetrics, MOSQUITTO_VERSION, ProposalHistogram, SysTree};
 
+/// Newest state version this release writes.
+pub const STATE_VERSION: u16 = 1;
+/// Oldest state version this release reads.
+pub const OLDEST_STATE_VERSION: u16 = 1;
+
 // Some compatible backends only time out dialing, not an established request.
 const EXTERNAL_CALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 

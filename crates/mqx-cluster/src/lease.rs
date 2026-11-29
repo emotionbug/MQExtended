@@ -42,6 +42,7 @@ pub(crate) enum LeaseCommand {
     Heartbeat {
         node_id: u64,
         stamp: Stamp,
+        versions: (u16, u16),
     },
     Expire {
         node_id: u64,
@@ -56,6 +57,7 @@ struct Lease {
     status: NodeStatus,
     heartbeat: Option<Heartbeat>,
     expired_at: Option<Stamp>,
+    versions: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,6 +73,7 @@ impl Leases {
                         status: NodeStatus::Unknown,
                         heartbeat: None,
                         expired_at: None,
+                        versions: None,
                     },
                 )
             })
@@ -90,6 +93,7 @@ impl Leases {
             status: NodeStatus::Unknown,
             heartbeat: None,
             expired_at: None,
+            versions: None,
         });
     }
 
@@ -105,6 +109,26 @@ impl Leases {
         self.0
             .get(&id)
             .map_or(NodeStatus::Unknown, |lease| lease.status)
+    }
+
+    pub(crate) fn versions(&self, id: u64) -> Option<(u16, u16)> {
+        self.0.get(&id)?.versions
+    }
+
+    pub(crate) fn active_version(&self, active: u16, members: impl Iterator<Item = u64>) -> u16 {
+        let mut candidate = None;
+        for id in members {
+            let Some((_, newest)) = self
+                .0
+                .get(&id)
+                .filter(|lease| lease.status == NodeStatus::Alive)
+                .and_then(|lease| lease.versions)
+            else {
+                return active;
+            };
+            candidate = Some(candidate.map_or(newest, |current: u16| current.min(newest)));
+        }
+        active.max(candidate.unwrap_or(0))
     }
 
     pub(crate) fn expired(&self, stamp: Stamp, timeout_ms: u64) -> Vec<LeaseCommand> {
@@ -129,7 +153,7 @@ impl Leases {
         command: LeaseCommand,
     ) -> Result<Option<NodeEvent>, ()> {
         let (node_id, stamp) = match command {
-            LeaseCommand::Heartbeat { node_id, stamp }
+            LeaseCommand::Heartbeat { node_id, stamp, .. }
             | LeaseCommand::Expire { node_id, stamp, .. } => (node_id, stamp),
         };
         // A proposal can race with the local node stepping down and regaining leadership.
@@ -138,7 +162,7 @@ impl Leases {
         }
         let lease = self.0.get_mut(&node_id).ok_or(())?;
         let status = match command {
-            LeaseCommand::Heartbeat { .. } => {
+            LeaseCommand::Heartbeat { versions, .. } => {
                 if lease.expired_at.is_some_and(|expiry| {
                     expiry.leader == stamp.leader && expiry.millis >= stamp.millis
                 }) || lease.heartbeat.is_some_and(|h| {
@@ -147,6 +171,7 @@ impl Leases {
                     return Err(());
                 }
                 lease.expired_at = None;
+                lease.versions = Some(versions);
                 lease.heartbeat = Some(Heartbeat {
                     index: log_id.index,
                     stamp,
@@ -208,6 +233,7 @@ mod tests {
         let heartbeat = |millis| LeaseCommand::Heartbeat {
             node_id: 2,
             stamp: stamp(millis),
+            versions: (1, 1),
         };
         let mut leases = Leases::new([1, 2].into_iter());
         let alive = leases.apply(id(1), heartbeat(100)).unwrap().unwrap();

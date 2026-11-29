@@ -478,10 +478,11 @@ impl EntryBytes {
         let (version, payload) = version::split(body, "WAL entry").map_err(invalid_data)?;
         match version {
             ENTRY_VERSION => Ok(payload),
-            _ => Err(invalid_data(crate::ClusterError::UnsupportedVersion {
-                kind: "WAL entry",
+            _ => Err(io::Error::other(version::unsupported(
+                "WAL entry",
                 version,
-            })),
+                (ENTRY_VERSION, ENTRY_VERSION),
+            ))),
         }
     }
 
@@ -853,11 +854,11 @@ mod tests {
             ),
             (
                 version::encode(&0, 1).unwrap(),
-                "unsupported WAL entry version 1",
+                "WAL entry uses state version 1",
             ),
             (
                 version::encode(&0, 3).unwrap(),
-                "unsupported WAL entry version 3",
+                "WAL entry uses state version 3",
             ),
         ] {
             let mut record = Vec::new();

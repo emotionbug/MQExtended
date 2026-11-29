@@ -56,6 +56,7 @@ pub(crate) struct Applied<S> {
     pub(crate) leases: Leases,
     pub(crate) desired: Desired,
     retired: BTreeSet<u64>,
+    state_version: u16,
     last_applied: Option<LogId>,
     app_bytes_since_snapshot: u64,
     // Set on every application callback and on restore (which may migrate
@@ -102,6 +103,7 @@ impl<S: StateMachine> Store<S> {
             leases: Leases::new(std::iter::empty()),
             desired: Desired::default(),
             retired: BTreeSet::new(),
+            state_version: 0,
             last_applied: None,
             app_bytes_since_snapshot: 0,
             app_dirty_at: None,
@@ -202,7 +204,7 @@ impl<S: StateMachine> Store<S> {
         peers: BTreeMap<u64, SocketAddr>,
         term: u64,
     ) -> io::Result<()> {
-        let (meta, leases, app) = {
+        let (meta, leases, app, state_version) = {
             let state = &mut *self.state.write().unwrap();
             let index = state.last_applied.map_or(Ok(0), |id| {
                 id.index
@@ -245,7 +247,12 @@ impl<S: StateMachine> Store<S> {
                 desired,
                 retired: &state.retired,
             })?;
-            (meta, Bytes::from(leases), state.app.snapshot())
+            (
+                meta,
+                Bytes::from(leases),
+                state.app.snapshot_versioned(state.state_version),
+                state.state_version,
+            )
         };
         SnapshotData::build(
             dir,
@@ -253,7 +260,7 @@ impl<S: StateMachine> Store<S> {
             &meta,
             leases,
             SnapshotBody::Encoded(&app),
-            S::WRITE_VERSION,
+            state_version,
             self.storage_key.clone(),
         )?;
         Ok(())
@@ -271,15 +278,16 @@ impl<S: StateMachine> Store<S> {
 fn application_data_error(error: crate::ClusterError) -> io::Error {
     match error {
         crate::ClusterError::Io(error) => error,
-        crate::ClusterError::Restore(_) | crate::ClusterError::UnsupportedVersion { .. } => {
-            invalid_data(error)
-        }
+        crate::ClusterError::Restore(_) => invalid_data(error),
         _ => io::Error::other(error),
     }
 }
 
 fn decode_membership<S: StateMachine>(snapshot: &SnapshotData) -> io::Result<MembershipState> {
-    version::check_app::<S>("application snapshot", snapshot.app_version).map_err(invalid_data)?;
+    if snapshot.app_version != 0 {
+        version::check_app::<S>("application snapshot", snapshot.app_version)
+            .map_err(io::Error::other)?;
+    }
     decode(&snapshot.leases)
 }
 
@@ -300,6 +308,7 @@ impl<S: StateMachine> Applied<S> {
                             MemberRole::Learner
                         },
                         liveness: self.leases.status(id),
+                        state_versions: self.leases.versions(id),
                     },
                 ))
             })
@@ -310,6 +319,7 @@ impl<S: StateMachine> Applied<S> {
             joint: membership.get_joint_config().len() > 1,
             members,
             retired: self.retired.clone(),
+            state_version: self.state_version,
             ..Default::default()
         })
     }
@@ -324,6 +334,28 @@ impl<S: StateMachine> Applied<S> {
         Ok(())
     }
 
+    fn set_state_version(&mut self, next: u16, index: u64) -> io::Result<bool> {
+        if next <= self.state_version {
+            return Ok(false);
+        }
+        version::check_app::<S>("cluster", next).map_err(io::Error::other)?;
+        tracing::info!(
+            previous = self.state_version,
+            state_version = next,
+            "Cluster state version activated"
+        );
+        self.state_version = next;
+        self.app_dirty_at = Some(index);
+        Ok(true)
+    }
+
+    fn version_after_advertisements(&self) -> u16 {
+        self.leases.active_version(
+            self.state_version,
+            self.membership.nodes().map(|(&id, _)| id),
+        )
+    }
+
     fn restore(
         &mut self,
         meta: &SnapshotMeta,
@@ -331,12 +363,26 @@ impl<S: StateMachine> Applied<S> {
         version: u16,
         app: &[u8],
     ) -> io::Result<()> {
+        let previous = self.state_version;
+        if version < previous {
+            return Err(invalid_data(
+                "snapshot would decrease the active state version",
+            ));
+        }
         self.app
             .restore_versioned_with_retired(version, app, &control.retired)
             .map_err(application_data_error)?;
         self.leases = control.leases;
         self.desired = control.desired;
         self.retired = control.retired;
+        self.state_version = version;
+        if version > previous {
+            tracing::info!(
+                previous,
+                state_version = version,
+                "Cluster state version activated"
+            );
+        }
         self.leases.retain(|id, status| {
             status != crate::NodeStatus::Down || meta.last_membership.get_node(&id).is_some()
         });
@@ -378,11 +424,16 @@ impl<S: StateMachine> Applied<S> {
                     self.leases.ensure(id);
                 }
                 self.membership = StoredMembership::new(Some(log_id), membership);
+                if self.state_version != 0 {
+                    self.set_state_version(self.version_after_advertisements(), log_id.index)?;
+                }
                 self.publish_membership(status)?;
                 Ok(None)
             }
             EntryPayload::Normal(Command::App(body)) => {
-                let command = version::command::<S>(&body).map_err(application_data_error)?;
+                let (tag, payload) =
+                    version::command_version::<S>(&body).map_err(application_data_error)?;
+                let command = S::decode_command(tag, payload).map_err(application_data_error)?;
                 self.app_dirty_at = Some(log_id.index);
                 let response = self
                     .app
@@ -406,26 +457,72 @@ impl<S: StateMachine> Applied<S> {
                     Command::LeaseWithoutAppTime(command) => (command, false),
                     _ => unreachable!(),
                 };
-                match self.leases.apply(log_id, command) {
-                    Ok(Some(event)) => {
-                        self.app_dirty_at = Some(log_id.index);
-                        status.send_if_modified(|status| {
-                            if let Some(member) = status.members.get_mut(&event.node_id) {
-                                member.liveness = event.status;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        self.app.on_node_event_with_time(
-                            event,
-                            has_app_time.then_some(event.occurred_at),
-                        );
-                        let _ = events.send(event);
-                        if event.status == crate::NodeStatus::Down
-                            && self.membership.get_node(&event.node_id).is_none()
+                let advertised = match command {
+                    LeaseCommand::Heartbeat {
+                        node_id,
+                        versions: (oldest, newest),
+                        ..
+                    } => {
+                        if oldest == 0
+                            || oldest > newest
+                            || self.membership.get_node(&node_id).is_none()
+                            || (self.state_version != 0
+                                && !(oldest..=newest).contains(&self.state_version))
                         {
-                            self.leases.remove(event.node_id);
+                            self.last_applied = Some(log_id);
+                            return Ok(Err(
+                                "lease advertisement is incompatible with the active state version"
+                                    .into(),
+                            ));
+                        }
+                        Some((node_id, (oldest, newest)))
+                    }
+                    LeaseCommand::Expire { .. } => None,
+                };
+                let changed_range =
+                    advertised.filter(|&(id, range)| self.leases.versions(id) != Some(range));
+                match self.leases.apply(log_id, command) {
+                    Ok(event) => {
+                        let next = if self.state_version == 0 {
+                            advertised.map_or(0, |(_, (_, newest))| newest)
+                        } else if changed_range.is_some() || advertised.is_some() && event.is_some()
+                        {
+                            self.version_after_advertisements()
+                        } else {
+                            self.state_version
+                        };
+                        let advanced = self.set_state_version(next, log_id.index)?;
+                        if advanced || changed_range.is_some() || event.is_some() {
+                            status.send_if_modified(|status| {
+                                status.state_version = self.state_version;
+                                let mut changed = advanced;
+                                if let Some((id, range)) = changed_range
+                                    && let Some(member) = status.members.get_mut(&id)
+                                {
+                                    member.state_versions = Some(range);
+                                    changed = true;
+                                }
+                                if let Some(event) = event
+                                    && let Some(member) = status.members.get_mut(&event.node_id)
+                                {
+                                    member.liveness = event.status;
+                                    changed = true;
+                                }
+                                changed
+                            });
+                        }
+                        if let Some(event) = event {
+                            self.app_dirty_at = Some(log_id.index);
+                            self.app.on_node_event_with_time(
+                                event,
+                                has_app_time.then_some(event.occurred_at),
+                            );
+                            let _ = events.send(event);
+                            if event.status == crate::NodeStatus::Down
+                                && self.membership.get_node(&event.node_id).is_none()
+                            {
+                                self.leases.remove(event.node_id);
+                            }
                         }
                         Ok(None)
                     }
@@ -595,7 +692,7 @@ impl<S: StateMachine> Store<S> {
         let mut current = self.snapshot.clone().lock_owned().await;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let (meta, leases, app_bytes, dirty_at, encoded) = {
+            let (meta, leases, app_bytes, dirty_at, encoded, state_version) = {
                 let state = store.state.read().unwrap();
                 let meta = SnapshotMeta {
                     last_log_id: state.last_applied,
@@ -617,7 +714,8 @@ impl<S: StateMachine> Store<S> {
                     state.app_bytes_since_snapshot,
                     state.app_dirty_at,
                     (state.app_dirty_at.is_some() || current.is_none())
-                        .then(|| state.app.snapshot()),
+                        .then(|| state.app.snapshot_versioned(state.state_version)),
+                    state.state_version,
                 )
             };
             // Release the state read lock before writing or syncing the file.
@@ -631,7 +729,7 @@ impl<S: StateMachine> Store<S> {
                     Some(data) => SnapshotBody::Encoded(data),
                     None => SnapshotBody::Previous(&current.as_ref().unwrap().snapshot),
                 },
-                S::WRITE_VERSION,
+                state_version,
                 store.storage_key.clone(),
             )?;
             let snapshot = Snapshot { meta, snapshot };
@@ -806,6 +904,99 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn applied_advertisements_choose_the_first_version_then_raise_monotonically() {
+        struct App;
+        impl StateMachine for App {
+            type Command = ();
+            type Response = ();
+            const WRITE_VERSION: u16 = 3;
+            fn apply(&mut self, _: u64, _: ()) {}
+            fn snapshot(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn restore(&mut self, _: &[u8]) -> Result<(), crate::ClusterError> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(App, dir.path().into(), None).unwrap();
+        let leader = Leadership {
+            term: 1,
+            node_id: 1,
+        };
+        let members = |ids: &[u64]| {
+            EntryPayload::Membership(MembershipOf::<Types>::from(
+                ids.iter()
+                    .map(|&id| {
+                        (
+                            id,
+                            BasicNode {
+                                addr: format!("127.0.0.1:{id}"),
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            ))
+        };
+        let stamp = |millis| Stamp {
+            leader,
+            millis,
+            occurred_at: Duration::ZERO,
+        };
+        let advertise = |node_id, index, newest| {
+            EntryPayload::Normal(Command::Lease(LeaseCommand::Heartbeat {
+                node_id,
+                stamp: stamp(index),
+                versions: (1, newest),
+            }))
+        };
+        let expire = |node_id, index, heartbeat_index| {
+            EntryPayload::Normal(Command::Lease(LeaseCommand::Expire {
+                node_id,
+                heartbeat_index: Some(heartbeat_index),
+                stamp: stamp(index),
+                timeout_ms: 1,
+            }))
+        };
+        for (index, (payload, expected)) in [
+            (members(&[1, 2, 3]), 0),
+            (advertise(1, 1, 2), 2), // first valid advertisement sets the active version
+            (advertise(2, 2, 1), 2), // incompatible; not recorded
+            (advertise(2, 3, 3), 2),
+            (advertise(3, 4, 3), 2),
+            (expire(3, 5, 4), 2), // even an advertised v3 member blocks while down
+            (advertise(1, 6, 3), 2),
+            (members(&[1, 2]), 3),
+            (advertise(2, 8, 2), 3), // rolling back below active cannot renew
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = LogId::new(leader, index as u64);
+            store
+                .replay_for_fork(vec![EntryOf::<Types> {
+                    log_id: id,
+                    payload,
+                }])
+                .unwrap();
+            let status = store.status.borrow();
+            assert_eq!(status.state_version, expected);
+            if index == 2 {
+                assert_eq!(status.members[&2].state_versions, None);
+                assert_eq!(status.members[&2].liveness, crate::NodeStatus::Unknown);
+            }
+            if index == 8 {
+                assert_eq!(status.members[&2].state_versions, Some((1, 3)));
+            }
+            assert_eq!(store.last_applied(), Some(id));
+        }
+        let saved = store.build_snapshot().await.unwrap();
+        assert_eq!(saved.snapshot.app_version, 3);
+        let restored = Store::open(App, dir.path().into(), None).unwrap();
+        assert_eq!(*store.status.borrow(), *restored.status.borrow());
+    }
+
     #[test]
     fn snapshot_backlog_budget_scales_between_bounded_limits() {
         assert_eq!(snapshot_backlog_budget(0), MIN_SNAPSHOT_BACKLOG);
@@ -967,6 +1158,7 @@ mod tests {
                     millis,
                     occurred_at: Duration::from_millis(millis),
                 },
+                versions: (1, 1),
             }))
         };
         let app = EntryPayload::Normal(Command::App(version::encode(&8u8, 1).unwrap()));

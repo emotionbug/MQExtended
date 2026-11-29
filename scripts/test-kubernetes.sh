@@ -242,6 +242,7 @@ wait_retained pod/recovery-node-1-0 recovered-while-alone 30
 stop_forward; "${h[@]}" uninstall recovery
 install ha 2 true
 upgrade_voters ha 3 --set replicaCount=2,additionalVoter.enabled=true
+wait_retained service/ha ha 30
 # When the first broker is down, the MQTT Service must contain only the second,
 # not the additional voter. Pod #2 and voter #3 must still commit writes.
 stop_first ha

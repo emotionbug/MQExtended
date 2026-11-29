@@ -91,12 +91,21 @@ pub trait StateMachine: Send + Sync + 'static {
     type Command: Serialize + DeserializeOwned + Clone + Debug + Send + Sync + 'static;
     type Response: Serialize + DeserializeOwned + Clone + Debug + Send + Sync + 'static;
 
-    /// Application payload schema written by this state machine.
+    /// Oldest state version this build reads and can run at.
+    const READ_VERSION: u16 = 1;
+
+    /// Newest state version this build writes once the cluster activates it.
     const WRITE_VERSION: u16 = 1;
 
-    /// Whether this state machine understands the supplied application schema.
-    fn supports_version(version: u16) -> bool {
-        version == 1
+    /// Encode the command for the active version. Override this with
+    /// `decode_command` when two supported versions use different schemas.
+    fn encode_command(
+        _version: u16,
+        command: &Self::Command,
+        writer: &mut impl io::Write,
+    ) -> Result<(), ClusterError> {
+        rmp_serde::encode::write_named(writer, command).map_err(transport::invalid_data)?;
+        Ok(())
     }
 
     /// Decode a command in a supported application schema.
@@ -142,6 +151,12 @@ pub trait StateMachine: Send + Sync + 'static {
     }
 
     fn snapshot(&self) -> Vec<u8>;
+
+    /// Encode a snapshot for the active version. Version zero represents
+    /// preactivation state and is passed back to the corresponding restore.
+    fn snapshot_versioned(&self, _version: u16) -> Vec<u8> {
+        self.snapshot()
+    }
 
     /// Replace replicated state with this snapshot. Do not replay historical effects.
     fn restore(&mut self, bytes: &[u8]) -> Result<(), ClusterError>;
@@ -405,8 +420,13 @@ pub enum ClusterError {
     Removed(u64),
     #[error("membership configuration refused: {0}")]
     Membership(String),
-    #[error("unsupported {kind} version {version}")]
-    UnsupportedVersion { kind: &'static str, version: u16 },
+    #[error("{kind} uses state version {version}; this release supports {oldest} through {newest}")]
+    UnsupportedVersion {
+        kind: &'static str,
+        version: u16,
+        oldest: u16,
+        newest: u16,
+    },
     #[error("node {node_id} is unreachable: {source}")]
     Unreachable { node_id: u64, source: io::Error },
     #[error("node {0} did not answer before the mesh request deadline")]

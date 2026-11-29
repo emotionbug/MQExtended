@@ -150,9 +150,13 @@ Keep the namespace, release name, peer Services, CA and PVCs. Restart a Pod, **n
 
 Do not use an HPA, `kubectl scale`, or a change to Helm replica counts to resize an existing cluster. The chart rejects topology-changing upgrades. To resize, plan a [membership change](#changing-membership) separately.
 
-StatefulSets use `OnDelete` so their independent controllers cannot restart all voters together. After a chart upgrade changes the Pod template, the brokers check the Kubernetes API every 30 seconds. Once the StatefulSet controllers have caught up with the same Helm release revision, only the lowest-ID voter running an outdated Pod replaces itself. It waits for every voter Pod to exist and be Ready without terminating, for every voter to be Alive in its membership view, and for its own serving lease to be valid. Missing information or an API error pauses the rollout. Look for `Kubernetes voter rollout` in the broker logs. Wait for all Pods to reach their StatefulSets' update revisions and become Ready before starting another upgrade.
+StatefulSets use `OnDelete` so their independent controllers cannot restart all voters together. After a chart upgrade changes the Pod template (a new image, setting or resource request), the brokers check the Kubernetes API every 30 seconds. Once the StatefulSet controllers have caught up with the same Helm release revision, one voter running an outdated Pod replaces itself: followers first in ascending ID order, the Raft leader last, so a rollout costs one leader change. It waits for every voter Pod to exist and be Ready without terminating, for every voter to be Alive in its membership view, for a known leader, and for its own serving lease to be valid. Missing information or an API error pauses the rollout. Look for `Kubernetes voter rollout` in the broker logs. Wait for all Pods to reach their StatefulSets' update revisions and become Ready before starting another upgrade.
 
-Set `rollout.automatic=false` to replace Pods yourself. Replace **one Pod at a time**, and wait until the replacement is Ready before touching another. A one- or two-voter cluster still has a maintenance interruption because restarting one voter leaves no Raft majority. A rolling restart needs the same broker build on every voter; to change the build, follow [Upgrades](#upgrades).
+To upgrade MQExtended, run `helm upgrade` with the new chart and image, and keep the namespace, release name and PVCs. The rollout replaces the voters with the new release one at a time; the cluster keeps serving and keeps its sessions, queues and retained messages. `helm rollback` rolls back the same way. [Upgrades](#upgrades) explains state versions and when a rollback stops being possible.
+
+If a replaced Pod cannot start, the rollout stops there and the other voters stay on the previous release. Run `helm rollback` or a corrected `helm upgrade`, then delete that one Pod (`kubectl delete pod <release>-node-<id>-0`). A broker that is not running cannot replace its own Pod, and no voter may delete another voter's Pod.
+
+Set `rollout.automatic=false` to replace Pods yourself. Replace **one Pod at a time**, followers before the leader, and wait until the replacement is Ready before touching another. A one- or two-voter cluster still has a maintenance interruption because restarting one voter leaves no Raft majority.
 
 Updating the contents of a mounted Secret needs no restart. After the kubelet projects the updated Secret into the Pod (typically within a minute), the broker [loads renewed certificates](#configuration) for new connections. The broker detects the atomic file swap under `..data` and [reloads configured password and ACL files](mosquitto-compatibility.md#deliberate-deviations) from `auth.existingSecret` without a signal.
 
@@ -239,7 +243,7 @@ When every desired voter is live and the local quorum lease has been renewed rec
 - **Losing quorum.** After `auto_recover_timeout` without a successful quorum-backed lease renewal here or at a reachable member, a node can restart as a single voter from its applied state. The timeout is not an end-to-end recovery deadline. Clients reconnect. Each serving branch expires leases independently: subscribers can see a will twice if both sides of a partition continue.
 - **Coming back.** A node that returns asks its peers which branch continued. An ancestor that committed past the fork point beats its descendant. Between sibling branches the one with more voters wins, then the higher incarnation, then the lower founder id, then the lower digest. Nodes keep the first fork point and the latest 511; an intermediate ancestor older than that window competes as a sibling. If three or more branches disagree, nodes compare one representative per branch in digest order so that nodes with the same view choose the same winner.
 - **Rejoining.** The losing node moves its data to `<data_dir>/discarded/` and rejoins as a learner. It catches up before voting or admitting clients. The survivor restores the latest committed desired membership, even if it was changed online after startup. Without a committed change it uses the configured `cluster.peers` map.
-- **Unusable local state.** A node that detects a damaged WAL or snapshot, a mismatched node identity or an unknown cluster storage version moves the data to `discarded/` and rejoins as an empty node. If no peer answers within six times `auto_recover_timeout`, it starts serving with empty state. An unsupported **broker snapshot** encoding instead stops startup without replacing the data directory; see [upgrades](#upgrades).
+- **Unusable local state.** A node that detects a damaged WAL or snapshot or a mismatched node identity moves the data to `discarded/` and rejoins as an empty node. If no peer answers within six times `auto_recover_timeout`, it starts serving with empty state. A [state version](#state-versions) this release does not support is not damage: the node stops and keeps its data directory.
 - **Storage errors.** Put the whole `cluster.data_dir` on the intended volume. `wal/` must be a real directory with a UTF-8 path; the node identity and snapshot must be regular files, not symlinks. A bad path, a disk I/O failure or lack of space during Raft replay stops startup instead of replacing the live data with an empty node. Fix the storage and restart.
 - **Crashes during recovery.** A crash before the switch is published leaves the old state in place. The next start completes a published switch. If files needed to finish the journal are missing, automatic recovery starts an empty learner instead of mixing old and new state. `discarded/interrupted-switch/` keeps the damaged journal and remaining live files alongside the previous archive. Each archive slot is replaced, not appended to. Unwritable storage or conflicting journals still stop startup.
 - **Process failures.** A panic anywhere in the broker process, including a background task, is fatal. The panic hook attempts to log `Fatal broker panic: …` and exits with status 1, or aborts if it cannot finish reporting. The shipped systemd unit (`Restart=on-failure`, `RestartSec=5s`) and Kubernetes restart it. On restart the node recovers committed state from its durable snapshot and WAL without a clean shutdown.
@@ -248,9 +252,33 @@ Give every node the same `auto_recover` settings; a node logs a warning when a p
 
 ## Upgrades
 
-MQExtended has no released state format. A build reads the Raft WAL, snapshots and node identity files it wrote itself and refuses any other format; it does not migrate data written by another build. Run the same build on every voter and learner.
+Upgrade in place. A standalone broker restarts on the new release with its saved state. A cluster is upgraded one node at a time and keeps serving. You do not export, convert or reload state.
 
-To change the build, drain traffic, stop **all** voters and learners, and take a [cold backup](#cold-backup-and-restore). Start the new build on **fresh data directories or volumes**. This starts an empty cluster; it does not carry over sessions, queues or retained messages. Keep the old volumes intact if you need to run them with their matching binary. Do not mix builds in one cluster or reuse an old WAL just because no snapshot exists. [Mosquitto import](migration.md#5-carry-state-over) does not depend on the build.
+### State versions
+
+Everything a broker persists or replicates carries a **state version**: the standalone `.mqx` file, Raft WAL entries and snapshots, and replicated commands. Each release reads a range of state versions and writes the newest one in that range.
+
+- A patch release (`x.y.Z`) keeps the state version. Move between patch releases of the same minor release in either direction.
+- A new minor or major release reads the state version of the release line before it. Upgrade one release line at a time; do not skip one.
+- A release that cannot read the stored state version stops at startup with `… uses state version N; this release supports A through B`, exit status 1 on a standalone broker and 3 on a cluster node. It does not run [automatic recovery](#automatic-recovery) and does not move, rewrite or discard the state. Start a release that supports the version, or restore the backup taken before the upgrade.
+
+### Standalone broker
+
+Stop the broker, replace the binary and start it ([systemd steps](../README.md#upgrade-or-roll-back-the-standalone-service)). The new release loads the `.mqx` file and saves it in its own state version from then on. Copy the file while the broker is stopped before a minor upgrade: once the new release has saved, the previous release no longer reads the file, and going back means restoring that copy.
+
+### Rolling upgrade of a cluster
+
+1. Check that every member is `Alive` in `/api/v1/mqx/cluster` and that `/api/v1/mqx/ready` returns `200` on each node.
+2. Upgrade one node: stop it, install the new release and start it with the same configuration and data directory. Take followers first and the leader (`raft.leader`) last. On Kubernetes, [`helm upgrade`](#restart-and-upgrade) does this for every voter.
+3. Wait until the node's `/api/v1/mqx/ready` returns `200` and the other nodes report it `Alive`, then take the next node.
+
+The releases run together during the upgrade. Upgraded nodes keep writing the state version the cluster already uses, the **active** state version, so nodes that are not upgraded yet read everything in the log. When every voter and learner is `Alive` on a release that supports a newer state version, the cluster raises the active version by itself. The change takes effect at the same log position on every node and each node logs `Cluster state version activated`; it needs no setting and no restart. A member that is down or still runs the old release holds the active version back. [Remove it](#changing-membership) if it will not return.
+
+`/api/v1/mqx/cluster` reports the active version as `membership.state_version` and each member's supported range as `state_versions` (`[oldest, newest]`). The `mqx_raft_state_version` gauge reports the active version of each node.
+
+Until the last member is upgraded, the active version has not changed: roll the upgraded nodes back to the previous release one at a time, the same way. After the active version has risen, the previous release refuses to start on that state. Going back then means stopping every node and restoring the [cold backup](#cold-backup-and-restore) taken before the upgrade, which discards later changes. A cold backup needs every node stopped, so plan that downtime before the upgrade if you need a way back.
+
+Finish an upgrade before you [change membership](#changing-membership). A new node must run a release that supports the active state version; the cluster refuses a joiner that does not.
 
 ## What clients observe when a node fails
 

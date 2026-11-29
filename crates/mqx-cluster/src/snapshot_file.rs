@@ -145,8 +145,14 @@ impl SnapshotData {
         }
         let version = read_byte(&mut reader)?;
         if version != FORMAT_VERSION {
-            return Err(invalid_data(format!(
-                "unsupported snapshot format version byte {version}"
+            if !version.is_ascii_digit() {
+                return Err(invalid_data("invalid snapshot format version byte"));
+            }
+            let supported = u16::from(FORMAT_VERSION - b'0');
+            return Err(io::Error::other(crate::version::unsupported(
+                "snapshot format",
+                u16::from(version - b'0'),
+                (supported, supported),
             )));
         }
         let mut version = [0; 2];
@@ -858,7 +864,7 @@ mod tests {
                 SnapshotData::open(file, None)
                     .unwrap_err()
                     .to_string()
-                    .contains("unsupported snapshot format version")
+                    .contains("snapshot format uses state version")
             );
         }
     }
