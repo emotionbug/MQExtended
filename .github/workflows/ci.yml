@@ -169,6 +169,34 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  static-linux-bundle:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Stage and check the static broker
+        run: |
+          bundle="$RUNNER_TEMP/mqextended-x86_64-linux-static"
+          ./scripts/stage-linux.sh --static "$bundle"
+          (cd "$bundle" && sha256sum -c SHA256SUMS)
+          "$bundle/bin/mqextended" --version
+          "$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
+          tar -C "$RUNNER_TEMP" -czf "$bundle.tar.gz" mqextended-x86_64-linux-static
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: mqextended-x86_64-linux-static-${{ github.sha }}
+          path: ${{ runner.temp }}/mqextended-x86_64-linux-static.tar.gz
+          if-no-files-found: error
+
   root-process:
     # Only a trusted revision may run a repository-built binary as root.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
