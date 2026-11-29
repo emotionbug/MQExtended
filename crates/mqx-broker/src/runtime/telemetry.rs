@@ -244,7 +244,7 @@ impl Runtime {
     }
 }
 
-fn collect_transient(live: &HashMap<Epoch, Arc<Live>>, store: &mut Store) {
+fn collect_transient(live: &HashMap<Epoch, Arc<Live>>, store: &mut Store<'_>) {
     for inbox in live.values().filter_map(|live| live.inbox.as_ref()) {
         inbox
             .lock()

@@ -11,7 +11,9 @@ pub(crate) struct Retained {
     ordinary: Branch,
     dollar: Branch,
     #[serde(skip)]
-    count: i64,
+    totals: Totals,
+    #[serde(skip)]
+    noncanonical_paths: bool,
     #[serde(skip)]
     legacy_undated: bool,
 }
@@ -25,12 +27,34 @@ struct RetainedTree {
 
 impl From<RetainedTree> for Retained {
     fn from(RetainedTree { ordinary, dollar }: RetainedTree) -> Self {
-        Self {
-            count: ordinary.count() + dollar.count(),
+        let mut tree = Self {
             ordinary,
             dollar,
-            legacy_undated: false,
-        }
+            ..Self::default()
+        };
+        tree.ordinary
+            .summarize(None, false, &mut tree.totals, &mut tree.noncanonical_paths);
+        tree.dollar
+            .summarize(None, true, &mut tree.totals, &mut tree.noncanonical_paths);
+        tree
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Totals {
+    count: i64,
+    bytes: i64,
+}
+
+impl Totals {
+    fn add(&mut self, message: &Message) {
+        self.count += 1;
+        self.bytes += message.payload.len() as i64;
+    }
+
+    fn remove(&mut self, message: &Message) {
+        self.count -= 1;
+        self.bytes -= message.payload.len() as i64;
     }
 }
 
@@ -41,6 +65,28 @@ struct Branch {
     message: Option<Arc<Message>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stored_at: Option<Duration>,
+}
+
+// A borrowed path on the traversal stack avoids building a topic or hashing it
+// again when checking a restored slot's key.
+struct TopicPath<'a> {
+    parent: Option<&'a Self>,
+    level: &'a str,
+}
+
+impl TopicPath<'_> {
+    fn matches(mut path: Option<&Self>, topic: &str) -> bool {
+        for level in topic.rsplit('/') {
+            let Some(entry) = path else {
+                return false;
+            };
+            if entry.level != level {
+                return false;
+            }
+            path = entry.parent;
+        }
+        path.is_none()
+    }
 }
 
 // A retained tombstone prunes one child without shifting all later siblings.
@@ -94,6 +140,7 @@ mod children {
 }
 
 impl Retained {
+    #[cfg(test)]
     pub(crate) fn for_each(&self, mut visit: impl FnMut(&Arc<Message>)) {
         self.for_each_stored(|message, _| visit(message));
     }
@@ -104,7 +151,15 @@ impl Retained {
     }
 
     pub(crate) fn count(&self) -> i64 {
-        self.count
+        self.totals.count
+    }
+
+    pub(crate) fn bytes(&self) -> i64 {
+        self.totals.bytes
+    }
+
+    pub(crate) fn has_canonical_paths(&self) -> bool {
+        !self.noncanonical_paths
     }
 
     // An exact lookup of the stored slot, without replay or expiry handling.
@@ -159,7 +214,7 @@ impl Retained {
             message,
             stored_at,
             create_path,
-            &mut self.count,
+            &mut self.totals,
         );
     }
 
@@ -191,7 +246,7 @@ impl Retained {
             for level in message.topic.split('/') {
                 root = root.children.as_mut().unwrap().get_mut(level).unwrap();
             }
-            root.clear_message(&mut self.count);
+            root.clear_message(&mut self.totals);
         }
         complete
     }
@@ -247,7 +302,7 @@ impl Retained {
     }
 
     pub(crate) fn has_messages(&self) -> bool {
-        self.count != 0
+        self.count() != 0
     }
 
     pub(crate) fn restore_age(&mut self) -> bool {
@@ -270,10 +325,10 @@ impl Retained {
     ) -> bool {
         self.seed_legacy_age(now);
         self.ordinary
-            .expire(now, max_age, persistence_changes, &mut self.count)
+            .expire(now, max_age, persistence_changes, &mut self.totals)
             | self
                 .dollar
-                .expire(now, max_age, persistence_changes, &mut self.count)
+                .expire(now, max_age, persistence_changes, &mut self.totals)
     }
 }
 
@@ -299,15 +354,43 @@ impl Branch {
         }
     }
 
-    fn count(&self) -> i64 {
-        i64::from(self.message.is_some()) + self.children().map(Self::count).sum::<i64>()
+    fn summarize(
+        &self,
+        path: Option<&TopicPath<'_>>,
+        dollar: bool,
+        totals: &mut Totals,
+        noncanonical_paths: &mut bool,
+    ) {
+        if let Some(message) = &self.message {
+            totals.add(message);
+            // Keep accepting snapshots that store messages under mismatched
+            // keys, but disable topic probes for their pointer intersections.
+            *noncanonical_paths |= !*noncanonical_paths
+                && (message.topic.starts_with('$') != dollar
+                    || !TopicPath::matches(path, &message.topic));
+        }
+        if let Some(children) = &self.children {
+            for (level, child) in children.iter() {
+                child.summarize(
+                    Some(&TopicPath {
+                        parent: path,
+                        level,
+                    }),
+                    dollar,
+                    totals,
+                    noncanonical_paths,
+                );
+            }
+        }
     }
 
-    fn clear_message(&mut self, count: &mut i64) -> bool {
+    fn clear_message(&mut self, totals: &mut Totals) -> bool {
         self.stored_at = None;
-        let removed = self.message.take().is_some();
-        *count -= i64::from(removed);
-        removed
+        let Some(message) = self.message.take() else {
+            return false;
+        };
+        totals.remove(&message);
+        true
     }
 
     fn store(
@@ -316,14 +399,18 @@ impl Branch {
         message: &Arc<Message>,
         stored_at: Option<Duration>,
         create_path: bool,
-        count: &mut i64,
+        totals: &mut Totals,
     ) -> bool {
         let Some(level) = levels.next() else {
             if message.payload.is_empty() {
-                return self.clear_message(count) && self.children.is_none();
+                return self.clear_message(totals) && self.children.is_none();
             }
             self.stored_at = stored_at;
-            *count += i64::from(self.message.replace(message.clone()).is_none());
+            if let Some(previous) = self.message.replace(message.clone()) {
+                totals.bytes += message.payload.len() as i64 - previous.payload.len() as i64;
+            } else {
+                totals.add(message);
+            }
             return false;
         };
         let children = if create_path {
@@ -340,7 +427,7 @@ impl Branch {
             }
             RawEntryMut::Vacant(_) => return false,
         };
-        if child.store(levels, message, stored_at, create_path, count) {
+        if child.store(levels, message, stored_at, create_path, totals) {
             children.remove(level);
             if children.is_empty() {
                 self.children = None;
@@ -413,11 +500,11 @@ impl Branch {
         now: Duration,
         max_age: Option<Duration>,
         persistence_changes: &mut u64,
-        count: &mut i64,
+        totals: &mut Totals,
     ) -> bool {
         let mut pending = false;
         for child in self.children_mut() {
-            pending |= child.expire(now, max_age, persistence_changes, count);
+            pending |= child.expire(now, max_age, persistence_changes, totals);
         }
         let Some(message) = &self.message else {
             return pending;
@@ -426,7 +513,7 @@ impl Branch {
         if Retained::expired(message, self.stored_at, now, max_age) {
             // Native persistence omits $SYS, but the expiry policy includes it.
             *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
-            self.clear_message(count);
+            self.clear_message(totals);
         } else {
             pending = true;
         }
@@ -470,8 +557,11 @@ mod tests {
         }
         tree.store(&message("b", b"replaced", None), None);
         tree.store(&message("a", b"readded", None), None);
+        tree.store(&message("$SYS/value", b"system", None), None);
         let bytes = rmp_serde::to_vec(&tree).unwrap();
         let restored: Retained = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!((restored.count(), restored.bytes()), (5, 35));
+        assert!(restored.has_canonical_paths());
         let mut order = Vec::new();
         restored.inspect("#", Duration::ZERO, false, None, |m| {
             order.push((m.topic.clone(), m.payload.clone()));
@@ -493,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_count_follows_slot_lifetime() {
+    fn retained_totals_follow_slot_lifetime() {
         let mut tree = Retained::default();
         let now = Duration::from_secs(1);
         tree.store(&message("root", b"first", None), None);
@@ -502,29 +592,29 @@ mod tests {
         tree.store(&child, None);
         tree.store(&message("swept", b"value", Some(now)), None);
         tree.store(&message("$SYS/swept", b"value", Some(now)), None);
-        assert_eq!(tree.count(), 4);
+        assert_eq!((tree.count(), tree.bytes()), (4, 26));
 
         let root = message("root", b"", None);
         tree.store(&root, None);
         tree.store(&root, None);
         tree.clear_existing(&message("missing/child", b"", None));
-        assert_eq!(tree.count(), 3);
+        assert_eq!((tree.count(), tree.bytes()), (3, 15));
 
         tree.store(&message("$SYS/cleared", b"value", None), None);
         tree.clear_existing(&message("$SYS/cleared", b"", None));
-        assert_eq!(tree.count(), 3);
+        assert_eq!((tree.count(), tree.bytes()), (3, 15));
 
         assert!(Arc::ptr_eq(tree.get("root/child").unwrap(), &child));
         assert!(tree.visit("root/#", now, false, None, |_| {
             panic!("expired retained message must not be replayed")
         }));
         assert!(tree.get("root/child").is_none());
-        assert_eq!(tree.count(), 2);
+        assert_eq!((tree.count(), tree.bytes()), (2, 10));
 
         let mut persistence_changes = 0;
         assert!(!tree.expire(now, None, &mut persistence_changes));
         assert_eq!(persistence_changes, 1);
-        assert_eq!(tree.count(), 0);
+        assert_eq!((tree.count(), tree.bytes()), (0, 0));
         assert!(!tree.has_messages());
     }
 
@@ -582,7 +672,7 @@ mod tests {
         let encoded = rmp_serde::to_vec(&(ordinary, OldBranch::default())).unwrap();
         assert_eq!(rmp_serde::to_vec(&tree).unwrap(), encoded);
         let restored = rmp_serde::from_slice::<Retained>(&encoded).unwrap();
-        assert_eq!(restored.count(), 1);
+        assert_eq!((restored.count(), restored.bytes()), (1, 16));
         assert_eq!(restored, tree);
 
         let image = PersistentState {

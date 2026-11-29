@@ -89,6 +89,8 @@ One standalone Linux release process per revision, two Tokio workers, loopback M
 
 The subscription index no longer reserves space for an entire child branch in each literal map slot. The retained gauge uses a maintained count rather than walking the retained tree on every scrape. These results describe a sparse topic layout, not a general throughput or cluster benchmark. A subsequent QoS 1 check on each populated process (eight one-to-one pairs, 2,000 publishes/s offered for three seconds) finished with every publish acknowledged and no lost or duplicate deliveries.
 
+In a separate release comparison against `2c2209e`, one client published 80,000 distinct retained topics with 32-byte payloads, then observed five idle `$SYS` tick intervals (`sys_interval 1`). Total broker CPU across those intervals fell from 81.62 to 1.53 ms; both reported 80,053 retained records including system topics. The broker maintains retained payload bytes as records change. With no queued messages the store gauges need no tree walk; for a dense queue they still scan to avoid double-counting publications held both in a queue and a retained slot.
+
 ### Clean sessions: optimized Mosquitto vs. optimized MQExtended
 
 Linux, Ryzen 5 2600X (6 cores / 12 threads), loopback MQTT, 64 one-to-one QoS 1 pairs, 256-byte payloads, 20 outstanding handshakes per publisher. Mosquitto 2.1.4 ran as one process; MQExtended had two Tokio workers **per process**, three processes and mTLS between voters for the cluster. These are deployment throughput comparisons on one host, not equal-CPU efficiency measurements. Both MQExtended revisions were checksum-verified CI release builds. Broker processes and connections were fresh for each run.
