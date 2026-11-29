@@ -10,6 +10,8 @@ pub(super) struct Thing {
     type_name: Option<String>,
     attributes: Attributes,
     pub(super) groups: BTreeSet<String>,
+    #[serde(default)]
+    pub(super) billing_group: Option<String>,
 }
 
 impl Thing {
@@ -30,6 +32,9 @@ impl Thing {
         if describe {
             result["thingId"] = json!(self.id);
             result["defaultClientId"] = json!(name);
+            if let Some(group) = &self.billing_group {
+                result["billingGroupName"] = json!(group);
+            }
         }
         result
     }
@@ -98,8 +103,6 @@ impl Store {
         let input: CreateThing = body(r)?;
         if let Some(billing_group) = &input.billing_group_name {
             check_name(billing_group, "billingGroupName")?;
-            // The registry only owns static thing groups; they are not billing groups.
-            return Err(not_found("Billing group", billing_group));
         }
         let attributes = AttributePayload::create(
             input.attribute_payload,
@@ -109,7 +112,10 @@ impl Store {
             check_name(type_name, "thingTypeName")?;
         }
         if let Some(existing) = self.things.get(name) {
-            if existing.type_name != input.thing_type_name || existing.attributes != attributes {
+            if existing.type_name != input.thing_type_name
+                || existing.attributes != attributes
+                || existing.billing_group != input.billing_group_name
+            {
                 return Err(already_exists(&arn(r, "thing", name), &existing.id));
             }
             return Ok(Response::json(200, existing.identity(r, name)));
@@ -120,6 +126,15 @@ impl Store {
         if self.things.len() >= MAX_THINGS {
             return Err(quota_error("Registry thing quota exceeded"));
         }
+        let billing = if let Some(group) = input.billing_group_name.as_deref() {
+            Some(
+                self.billing_groups
+                    .get_mut(group)
+                    .ok_or_else(|| not_found("Billing group", group))?,
+            )
+        } else {
+            None
+        };
         self.data_bytes = updated_data_bytes(self.data_bytes, 0, field_bytes(&attributes))?;
         let thing = Thing {
             id: id(r),
@@ -127,6 +142,7 @@ impl Store {
             type_name: input.thing_type_name,
             attributes,
             groups: BTreeSet::new(),
+            billing_group: input.billing_group_name,
         };
         let response = Response::json(200, thing.identity(r, name));
         thing.event(name, Operation::Created, events);
@@ -136,6 +152,9 @@ impl Store {
                 .expect("validated thing type")
                 .references += 1;
             thing.type_event(name, ty, Operation::Added, events);
+        }
+        if let Some(group) = billing {
+            group.members.insert(name.to_owned());
         }
         self.things.insert(name.to_owned(), thing);
         Ok(response)
@@ -252,6 +271,13 @@ impl Store {
             if let Some(output) = events.as_deref_mut() {
                 thing.type_event(name, ty, Operation::Removed, output);
             }
+        }
+        if let Some(group) = thing.billing_group.as_deref() {
+            self.billing_groups
+                .get_mut(group)
+                .expect("existing billing group")
+                .members
+                .remove(name);
         }
         self.remove_thing_memberships(name, &thing, events);
     }

@@ -133,7 +133,9 @@ def exercise_device(directory, mqtt_port, control, data, jobs, cert):
         assert received == reply_topic and json.loads(body)["clientToken"] == "mqtt-smoke"
         data.publish(topic="sensor/kitchen", qos=1, payload=b'{"temp":25,"owner":"not-the-rule-owner"}')
         received, body = packets.get(timeout=5)
-        assert received == "alerts/hot" and json.loads(body) == {"temp": 25, "owner": ACCOUNT, "root": 5}
+        assert received == "alerts/hot" and json.loads(body) == {
+            "temp": 25, "owner": ACCOUNT, "root": 5, "squared": 625, "sensor": "K-kitchen",
+        }
         # Jobs replies are private to the publishing session, without a subscription.
         client.publish("$aws/things/kitchen/jobs/get", b'{"clientToken":"queue"}', qos=1)
         received, body = packets.get(timeout=5)
@@ -150,6 +152,36 @@ def exercise_device(directory, mqtt_port, control, data, jobs, cert):
     control.update_certificate(certificateId=cert["certificateId"], newStatus="INACTIVE")
     with connection("kitchen") as (_, code, _, _):
         assert code != 0, "an inactive certificate must not resume device access"
+
+
+def exercise_billing(control, limited):
+    name = "cost-east"
+    tags = [{"Key": "department", "Value": "sensors"}]
+    group = control.create_billing_group(billingGroupName=name, tags=tags)
+    group_arn = f"arn:aws:iot:{REGION}:{ACCOUNT}:billinggroup/{name}"
+    assert group["billingGroupArn"] == group_arn
+    assert control.list_tags_for_resource(resourceArn=group_arn)["tags"] == tags
+    denied(lambda: control.create_billing_group(billingGroupName="cost-untaggable", tags=tags), 403)
+    control.create_billing_group(billingGroupName="cost-west")
+    first = control.list_billing_groups(namePrefixFilter="cost-", maxResults=1)
+    last = control.list_billing_groups(namePrefixFilter="cost-", maxResults=1, nextToken=first["nextToken"])
+    assert [g["groupName"] for g in first["billingGroups"] + last["billingGroups"]] == ["cost-east", "cost-west"]
+    details = control.describe_billing_group(billingGroupName=name)
+    new = control.update_billing_group(billingGroupName=name, expectedVersion=details["version"],
+                                       billingGroupProperties={"billingGroupDescription": "warehouse sensors"})
+    assert new["version"] > details["version"]
+    denied(lambda: control.delete_billing_group(billingGroupName=name, expectedVersion=details["version"]), 409)
+    thing = control.create_thing(thingName="billing-meter", billingGroupName=name)
+    assert control.describe_thing(thingName="billing-meter")["billingGroupName"] == name
+    assert control.list_things_in_billing_group(billingGroupName=name)["things"] == ["billing-meter"]
+    denied(lambda: control.add_thing_to_billing_group(thingName="billing-meter", billingGroupName="cost-west"), 400)
+    control.remove_thing_from_billing_group(thingArn=thing["thingArn"], billingGroupArn=group_arn)
+    assert "billingGroupName" not in control.describe_thing(thingName="billing-meter")
+    denied(lambda: limited.add_thing_to_billing_group(thingName="billing-meter", billingGroupName=name), 403)
+    assert control.list_things_in_billing_group(billingGroupName=name)["things"] == []
+    control.add_thing_to_billing_group(thingName="billing-meter", billingGroupName=name)
+    control.delete_billing_group(billingGroupName="cost-west")
+    return group["billingGroupId"]
 
 
 def exercise_cluster(directory, session, options):
@@ -231,6 +263,7 @@ def run(directory):
     https_port = port()
     authority = f"127.0.0.1:{https_port}"
     pem = directory / "root.pem"
+    billing_secret = secrets.token_urlsafe(32)
     secret = secrets.token_urlsafe(32)
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-sha256",
@@ -252,6 +285,8 @@ def run(directory):
         "CreateKeysAndCertificate UpdateCertificate AttachThingPrincipal ListThingPrincipals CreatePolicy AttachPolicy "
         "ListTagsForResource DescribeEventConfigurations UpdateEventConfigurations "
         "GetEffectivePolicies TestAuthorization "
+        "CreateBillingGroup DescribeBillingGroup ListBillingGroups UpdateBillingGroup DeleteBillingGroup "
+        "AddThingToBillingGroup RemoveThingFromBillingGroup ListThingsInBillingGroup "
         "CreateTopicRule GetTopicRule CreateJob DescribeJobExecution StartNextPendingJobExecution UpdateJobExecution"
     ).split()
     approved_role = f"arn:aws:iam::{ACCOUNT}:role/enrollment"
@@ -262,10 +297,14 @@ def run(directory):
         "credentials": [{"access_key": "MQXLOCALTEST", "secret_key": secret,
                          "allow": [{"action": f"iot:{a}", "resource": "*"} for a in actions] + [
                              {"action": "iot:TagResource", "resource": f"arn:aws:iot:{REGION}:{ACCOUNT}:rule/temperature"},
+                             {"action": "iot:TagResource", "resource": f"arn:aws:iot:{REGION}:{ACCOUNT}:billinggroup/cost-east"},
                              {"action": "iam:PassRole", "resource": approved_role},
                              {"action": "iot:GetConnection", "resource": f"arn:aws:iot:{REGION}:{ACCOUNT}:client/kitchen",
                               "include_socket_information": True},
-                             {"action": "iot:ListThingPrincipalsV2", "resource": f"arn:aws:iot:{REGION}:{ACCOUNT}:thing/kitchen"}]}],
+                             {"action": "iot:ListThingPrincipalsV2", "resource": f"arn:aws:iot:{REGION}:{ACCOUNT}:thing/kitchen"}]},
+                        {"access_key": "MQXBILLINGLIMITED", "secret_key": billing_secret,
+                         "allow": [{"action": "iot:AddThingToBillingGroup",
+                                    "resource": f"arn:aws:iot:{REGION}:{ACCOUNT}:thing/billing-meter"}]}],
     })
     mqtt_port = port()
     while mqtt_port == https_port:
@@ -283,10 +322,13 @@ def run(directory):
     options = {"endpoint_url": "https://" + authority, "verify": str(pem),
                "config": Config(connect_timeout=1, read_timeout=10, retries={"total_max_attempts": 1}, proxies={})}
     control = session.client("iot", **options)
+    limited = boto3.Session(aws_access_key_id="MQXBILLINGLIMITED", aws_secret_access_key=billing_secret,
+                            region_name=REGION).client("iot", **options)
     data = session.client("iot-data", **options)
     jobs = session.client("iot-jobs-data", **options)
     with broker(directory, control):
         assert control.describe_endpoint()["endpointAddress"] == authority
+        billing_id = exercise_billing(control, limited)
         denied(lambda: control.create_role_alias(roleAlias="issuer", roleArn=approved_role + "-other"), 403)
         control.create_role_alias(roleAlias="issuer", roleArn=approved_role, credentialDurationSeconds=900)
         denied(lambda: control.update_role_alias(roleAlias="issuer", roleArn=approved_role + "-other"), 403)
@@ -342,7 +384,9 @@ def run(directory):
         ])
         assert [v["authDecision"] for v in simulated["authResults"]] == ["ALLOWED", "IMPLICIT_DENY"]
         control.create_topic_rule(ruleName="temperature", tags="site=test%20lab", topicRulePayload={
-            "sql": "SELECT temp, accountid() AS owner, sqrt(temp) AS root FROM 'sensor/+' WHERE temp > 20", "awsIotSqlVersion": "2016-03-23",
+            "sql": ("SELECT temp, accountid() AS owner, sqrt(temp) AS root, power(temp, 2) AS squared, "
+                    "regexp_replace(topic(2), '^(k.*)$', 'K-$1') AS sensor FROM 'sensor/+' WHERE temp > 20"),
+            "awsIotSqlVersion": "2016-03-23",
             "actions": [{"republish": {"roleArn": f"arn:aws:iam::{ACCOUNT}:role/republish", "topic": "alerts/hot", "qos": 1}}],
         })
         assert control.get_topic_rule(ruleName="temperature")["rule"]["ruleName"] == "temperature"
@@ -350,6 +394,10 @@ def run(directory):
         exercise_device(directory, mqtt_port, control, data, jobs, cert)
     with broker(directory, control):
         assert control.describe_thing(thingName="kitchen")["attributes"] == {"room": "two"}
+        billing = control.describe_billing_group(billingGroupName="cost-east")
+        assert billing["billingGroupId"] == billing_id
+        assert billing["billingGroupProperties"]["billingGroupDescription"] == "warehouse sensors"
+        assert control.list_things_in_billing_group(billingGroupName="cost-east")["things"] == ["billing-meter"]
         if cli := os.environ.get("AWS_CLI"):
             cli_env = {"PATH": os.defpath, "HOME": str(directory), "AWS_EC2_METADATA_DISABLED": "true",
                        "AWS_ACCESS_KEY_ID": "MQXLOCALTEST", "AWS_SECRET_ACCESS_KEY": secret,

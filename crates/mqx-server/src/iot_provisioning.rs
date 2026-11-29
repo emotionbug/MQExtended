@@ -17,10 +17,7 @@ pub(crate) fn load(
     account: &str,
     settings: Settings,
 ) -> Result<Arc<Service>, &'static str> {
-    let ca = ca
-        .cloned()
-        .ok_or("fleet_provisioning requires the local certificate signing CA")?;
-    Service::new(ca, settings, account).map(Arc::new)
+    Service::new(ca.cloned(), settings, account).map(Arc::new)
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +54,10 @@ impl Identity {
         }
         let endpoint = endpoint?;
         Some(Self {
-            service: endpoint.fleet_service()?.clone(),
+            service: endpoint
+                .fleet_service()
+                .filter(|service| service.has_signing_ca())?
+                .clone(),
             provider: endpoint
                 .certificate_provider()
                 .map(|p| -> Arc<dyn mqx_broker::IotFleetProvider> { p }),
@@ -92,6 +92,7 @@ pub(crate) async fn commit(
     broker: &Broker,
     request: Request,
     policy_target: Option<String>,
+    jitp_role: Option<String>,
     deadline: Duration,
 ) -> Result<Response, Response> {
     let service = service.cloned().ok_or_else(|| {
@@ -108,21 +109,28 @@ pub(crate) async fn commit(
             "Fleet provisioning could not commit the request",
         )
     };
-    let (admin, key) = if matches!(
+    let blocking = matches!(
         request.action.as_str(),
-        "RegisterThing" | "CreateProvisioningClaim"
-    ) {
+        "RegisterThing" | "CreateProvisioningClaim" | "RegisterCACertificate"
+    );
+    let prepare = move || match jitp_role {
+        Some(role) => service
+            .prepare_jitp_ca(request, role)
+            .map(|admin| (admin, None)),
+        None => service.prepare_admin(request),
+    };
+    let (admin, key) = if blocking {
         let permit = PREPARE.try_acquire().map_err(|_| {
             Response::error(429, "ThrottlingException", "Fleet provisioning is busy")
         })?;
         spawn_blocking(move || {
             let _permit = permit;
-            service.prepare_admin(request)
+            prepare()
         })
         .await
         .map_err(|_| unavailable())??
     } else {
-        service.prepare_admin(request)?
+        prepare()?
     };
     let response = timeout(
         deadline,

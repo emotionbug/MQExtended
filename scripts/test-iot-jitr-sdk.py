@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""JITR over direct mTLS and signed AWS SDK requests; all traffic is loopback."""
+"""JITR and template-based JITP over verified loopback mTLS and signed AWS SDK requests."""
 
 import contextlib
 import hashlib
@@ -24,6 +24,7 @@ port, write_json, broker, denied = (helpers[n] for n in ("port", "write_json", "
 openssl = runpy.run_path(Path(__file__).with_name("test-iot-provisioning-sdk.py"))["openssl"]
 PREFIX = f"arn:aws:iot:{REGION}:{ACCOUNT}:"
 TELEMETRY = "jit/device"
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/jitp"
 
 
 def certificate(directory, name, extensions, ca="root"):
@@ -95,6 +96,60 @@ def make_policy(control, name, grants):
     }))
 
 
+def exercise_jitp(directory, control, limited, listener, ca_id, data):
+    cn, cert_id = ("AWS::IoT::Certificate::" + field for field in ("CommonName", "Id"))
+    document = {"Parameters": {key: {"Type": "String"} for key in (cn, cert_id)}, "Resources": {
+        "thing": {"Type": "AWS::IoT::Thing", "Properties": {
+            "ThingName": {"Ref": cn}, "AttributePayload": {"enrolledBy": "jitp"}}},
+        "cert": {"Type": "AWS::IoT::Certificate", "Properties": {"CertificateId": {"Ref": cert_id}, "Status": "ACTIVE"}},
+        "policy": {"Type": "AWS::IoT::Policy", "Properties": {"PolicyName": "jitp-connect"}},
+    }}
+    body = json.dumps(document)
+    named = {"templateName": "jitp-factory"}
+    inline = {"roleArn": ROLE, "templateBody": body}
+
+    def bind(client, config):
+        return client.update_ca_certificate(certificateId=ca_id, newAutoRegistrationStatus="ENABLE", registrationConfig=config)
+
+    def enrolled(name):
+        principal = PREFIX + "cert/" + fingerprint(directory, name)
+        certificate = control.describe_certificate(certificateId=fingerprint(directory, name))["certificateDescription"]
+        assert certificate["status"] == "ACTIVE" and certificate["caCertificateId"] == ca_id
+        assert control.list_thing_principals(thingName=name)["principals"] == [principal]
+        thing = control.describe_thing(thingName=name)
+        assert thing["attributes"] == {"enrolledBy": "jitp"}
+        return thing["thingId"]
+
+    make_policy(control, "jitp-connect", [("Connect", "client/meter-*"),
+                                          ("Subscribe", "topicfilter/" + TELEMETRY), ("Receive", "topic/" + TELEMETRY)])
+    control.create_provisioning_template(templateName=named["templateName"], type="JITP", enabled=True,
+                                         provisioningRoleArn=ROLE, templateBody=body)
+    assert control.describe_provisioning_template(templateName=named["templateName"])["type"] == "JITP"
+    limited.update_ca_certificate(certificateId=ca_id, newAutoRegistrationStatus="DISABLE")
+    for config in (named, inline):
+        denied(lambda: bind(limited, config), 403)
+    bind(control, named)
+    assert control.describe_ca_certificate(certificateId=ca_id)["registrationConfig"]["templateName"] == named["templateName"]
+    first_contact(directory, listener, "meter-named")
+    thing_id = enrolled("meter-named")
+    with connection(directory, listener, "meter-named", "meter-named") as (client, code, subscriptions, messages):
+        assert code == 0
+        client.subscribe(TELEMETRY, qos=1)
+        assert subscriptions.get(timeout=5) == [1]
+        data.publish(topic=TELEMETRY, qos=1, payload=b"provisioned")
+        assert messages.get(timeout=5) == (TELEMETRY, b"provisioned", False)
+    bind(control, inline)
+    time.sleep(0.12)  # Independent enrollment candidates must respect this listener's published 100 ms limit.
+    first_contact(directory, listener, "meter-inline")
+    enrolled("meter-inline")
+    # A CA-issued certificate cannot use its CN to claim a thing outside the configured role prefix.
+    time.sleep(0.12)
+    first_contact(directory, listener, "outside-prefix")
+    denied(lambda: control.describe_thing(thingName="outside-prefix"), 404)
+    denied(lambda: control.describe_certificate(certificateId=fingerprint(directory, "outside-prefix")), 404)
+    return thing_id
+
+
 def run(directory):
     ca_extensions = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
     device_extensions = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n"
@@ -107,7 +162,7 @@ def run(directory):
             "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "alternate.pem")
     certificate(directory, "server", "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n"
                 "subjectAltName=DNS:localhost,DNS:other.localhost,IP:127.0.0.1\n")
-    for name in ("observer", "device", "second"):
+    for name in ("observer", "device", "second", "meter-named", "meter-inline", "outside-prefix"):
         certificate(directory, name, device_extensions)
     certificate(directory, "intermediate", ca_extensions)
     certificate(directory, "indirect", device_extensions, "intermediate")
@@ -131,14 +186,19 @@ def run(directory):
     authority = f"127.0.0.1:{https_port}"
     actions = """DescribeEndpoint RegisterCACertificate UpdateCACertificate DescribeCACertificate
                  RegisterCertificateWithoutCA DescribeCertificate ListCertificatesByCA UpdateCertificate
-                 CreatePolicy AttachPolicy DeleteCertificate Publish""".split()
+                 CreatePolicy AttachPolicy DeleteCertificate Publish CreateProvisioningTemplate
+                 DescribeProvisioningTemplate DescribeThing ListThingPrincipals""".split()
     access, secret = "MQXJITRLOCAL", secrets.token_urlsafe(32)
+    limited_secret = secrets.token_urlsafe(32)
     write_json(directory / "iot.json", {
         "bind": authority, "endpoint_address": authority, "region": REGION, "account": ACCOUNT,
         "certfile": "server.pem", "keyfile": "server.key",
+        "fleet_provisioning": {"roles": {ROLE: {"thing_name_prefix": "meter-", "policies": ["jitp-connect"]}}},
         "credentials": [{"access_key": access, "secret_key": secret, "allow": [
             {"action": "iot:" + action, "resource": "*"} for action in actions
-        ]}],
+        ] + [{"action": "iam:PassRole", "resource": ROLE}]},
+                        {"access_key": "MQXCAADMIN", "secret_key": limited_secret,
+                         "allow": [{"action": "iot:UpdateCACertificate", "resource": PREFIX + "cacert/" + ca_id}]}],
     })
     listener = {"host": "127.0.0.1", "cafile": "root.pem", "certfile": "server.pem", "keyfile": "server.key",
                 "require_certificate": True}
@@ -155,6 +215,7 @@ def run(directory):
                "config": Config(retries={"max_attempts": 0}, connect_timeout=1, read_timeout=8, proxies={})}
     session = boto3.Session(aws_access_key_id=access, aws_secret_access_key=secret)
     control, data = (session.client(service, **options) for service in ("iot", "iot-data"))
+    limited = boto3.Session(aws_access_key_id="MQXCAADMIN", aws_secret_access_key=limited_secret).client("iot", **options)
 
     def description(id):
         return control.describe_certificate(certificateId=id)["certificateDescription"]
@@ -178,7 +239,7 @@ def run(directory):
         unknown()
         denied(lambda: control.update_ca_certificate(certificateId=ca_id,
                                                        newAutoRegistrationStatus="ENABLE",
-                                                       registrationConfig={"templateName": "unsupported"}), 400)
+                                                       registrationConfig={"templateName": "malformed name!"}), 400)
         assert control.describe_ca_certificate(certificateId=ca_id)["certificateDescription"]["autoRegistrationStatus"] == "DISABLE"
         control.update_ca_certificate(certificateId=ca_id, newAutoRegistrationStatus="ENABLE", newStatus="INACTIVE")
         first_contact(directory, jitr_port, "device")
@@ -248,6 +309,16 @@ def run(directory):
             assert subscriptions.get(timeout=5) == [1]
             data.publish(topic=TELEMETRY, qos=1, payload=b"explicit activation and policy")
             assert packets.get(timeout=5) == (TELEMETRY, b"explicit activation and policy", False)
+        thing_id = exercise_jitp(directory, control, limited, jitr_port, ca_id, data)
+    with broker(directory, control):
+        assert control.describe_thing(thingName="meter-named")["thingId"] == thing_id
+        with connection(directory, jitr_port, "meter-inline", "meter-inline") as (_, code, _, _):
+            assert code == 0
+        assert "registrationConfig" in control.describe_ca_certificate(certificateId=ca_id)
+        control.update_ca_certificate(certificateId=ca_id, removeAutoRegistration=True)
+        ca = control.describe_ca_certificate(certificateId=ca_id)
+        assert "registrationConfig" not in ca and ca["certificateDescription"]["autoRegistrationStatus"] == "DISABLE"
+    print("JITP: named/inline templates, authorized CA role, constrained CN, active MQTT device and persistence")
     print("JITR: exact pinned issuer, direct mTLS, private pending registration event, explicit activation and restart")
 
 

@@ -168,8 +168,8 @@ pub fn signing_service(action: &str) -> &'static str {
     }
 }
 
-/// Keep collection, attachment and multi-resource mutations behind account-wide permission.
-/// Never derive the resource from the Host header, request body or a client-supplied ARN.
+/// Resolve a URI-scoped resource from the trusted namespace, or use account-wide
+/// permission for operations without a modeled URI resource.
 pub fn resource(action: &str, path: &[String], region: &str, account: &str) -> String {
     if let Some(arn) = jobs::resource(action, path, region, account)
         .or_else(|| provisioning::resource(action, path, region, account))
@@ -195,6 +195,11 @@ pub fn resource(action: &str, path: &[String], region: &str, account: &str) -> S
         "CreateThingGroup" | "DescribeThingGroup" | "DeleteThingGroup" | "UpdateThingGroup" => {
             "thinggroup"
         }
+        "CreateBillingGroup"
+        | "DescribeBillingGroup"
+        | "DeleteBillingGroup"
+        | "UpdateBillingGroup"
+        | "ListThingsInBillingGroup" => "billinggroup",
         "GetPolicy"
         | "CreatePolicy"
         | "DeletePolicy"
@@ -245,8 +250,32 @@ pub fn resource(action: &str, path: &[String], region: &str, account: &str) -> S
     )
 }
 
-/// Resolve the authorized resource from the same modeled fields used during apply.
-pub fn request_resource(request: &Request) -> Result<String, Response> {
+pub struct RequestResources {
+    primary: String,
+    additional: Option<String>,
+}
+
+impl RequestResources {
+    pub fn all_allowed(&self, mut allows: impl FnMut(&str) -> bool) -> bool {
+        allows(&self.primary) && self.additional.as_deref().is_none_or(allows)
+    }
+}
+
+/// Resolve all required resources from the same modeled fields used during apply.
+pub fn request_resources(request: &Request) -> Result<RequestResources, Response> {
+    if let Some([primary, additional]) = registry::request_billing_resources(request)? {
+        return Ok(RequestResources {
+            primary,
+            additional: Some(additional),
+        });
+    }
+    Ok(RequestResources {
+        primary: request_resource(request)?,
+        additional: None,
+    })
+}
+
+fn request_resource(request: &Request) -> Result<String, Response> {
     if request.action == "SetDefaultAuthorizer" {
         return authorizers::set_default_resource(request);
     }
@@ -456,15 +485,17 @@ impl Store {
         attempt: certificates::jitr::Attempt,
         domain: Option<&domains::Binding>,
         now: u64,
-        region: &str,
-        account: &str,
-    ) -> Option<Event> {
+        scope @ (region, account): (&str, &str),
+        events: &mut Vec<Event>,
+    ) -> bool {
         if !self.accepts_namespace(region, account)
-            || domain.is_some_and(|binding| !self.domain_enabled(binding))
+            || domain.is_some_and(|binding| {
+                binding.protocol != domains::Protocol::SecureMqtt || !self.domain_enabled(binding)
+            })
         {
-            return None;
+            return false;
         }
-        self.certificates.apply_jitr(attempt, now, region, account)
+        self.enroll_jitr(attempt, now, scope, events)
     }
 
     pub fn certificate_provider(
@@ -558,7 +589,7 @@ impl Store {
                     Some("job") => self.jobs.tags(r, &arn),
                     Some("domainconfiguration") => self.domains.tags(r, &arn),
                     Some("cert" | "cacert") => self.certificates.tags(r, &arn),
-                    Some("thinggroup" | "thingtype") => {
+                    Some("thinggroup" | "thingtype" | "billinggroup") => {
                         self.registry.apply(r, &self.event_configurations, events)
                     }
                     _ => Response::error(

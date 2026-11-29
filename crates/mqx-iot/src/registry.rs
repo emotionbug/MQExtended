@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use crate::events::{self, Emitter, EventType, Operation};
 use crate::{Event, Request, Response};
 
+mod billing;
+pub(super) use billing::request_billing_resources;
 mod groups;
 mod tags;
 mod things;
@@ -23,6 +25,8 @@ pub(super) struct Store {
     types: BTreeMap<String, types::ThingType>,
     groups: BTreeMap<String, groups::Group>,
     data_bytes: usize,
+    #[serde(default)]
+    billing_groups: BTreeMap<String, billing::BillingGroup>,
 }
 
 pub(super) fn action(method: &str, path: &[String]) -> Option<&'static str> {
@@ -56,6 +60,16 @@ pub(super) fn action(method: &str, path: &[String]) -> Option<&'static str> {
         }
         ("PUT", "thing-groups", Some("updateThingGroupsForThing"), None) => {
             "UpdateThingGroupsForThing"
+        }
+        ("GET", "billing-groups", None, None) => "ListBillingGroups",
+        ("POST", "billing-groups", Some(_), None) => "CreateBillingGroup",
+        ("GET", "billing-groups", Some(_), None) => "DescribeBillingGroup",
+        ("PATCH", "billing-groups", Some(_), None) => "UpdateBillingGroup",
+        ("DELETE", "billing-groups", Some(_), None) => "DeleteBillingGroup",
+        ("GET", "billing-groups", Some(_), Some("things")) => "ListThingsInBillingGroup",
+        ("PUT", "billing-groups", Some("addThingToBillingGroup"), None) => "AddThingToBillingGroup",
+        ("PUT", "billing-groups", Some("removeThingFromBillingGroup"), None) => {
+            "RemoveThingFromBillingGroup"
         }
         ("GET", "tags", None, None) => "ListTagsForResource",
         ("POST", "tags", None, None) => "TagResource",
@@ -123,6 +137,14 @@ impl Store {
             "ListThingGroupsForThing" => self.list_groups_for_thing(r, name),
             "ListThingsInThingGroup" => self.list_things_in_group(r, name),
             "UpdateThingGroupsForThing" => self.update_group_memberships(r, &mut events),
+            "CreateBillingGroup" => self.create_billing_group(r, name),
+            "DescribeBillingGroup" => self.describe_billing_group(r, name),
+            "UpdateBillingGroup" => self.update_billing_group(r, name),
+            "DeleteBillingGroup" => self.delete_billing_group(r, name),
+            "ListBillingGroups" => self.list_billing_groups(r),
+            "ListThingsInBillingGroup" => self.list_things_in_billing_group(r, name),
+            "AddThingToBillingGroup" => self.change_billing_membership(r, true),
+            "RemoveThingFromBillingGroup" => self.change_billing_membership(r, false),
             "ListTagsForResource" => self.list_tags(r),
             "TagResource" => self.tag(r),
             "UntagResource" => self.untag(r),
@@ -154,9 +176,7 @@ fn field_bytes(fields: &BTreeMap<String, String>) -> usize {
 fn updated_data_bytes(total: usize, before: usize, after: usize) -> Result<usize> {
     let next = total - before + after;
     if next > MAX_DATA_BYTES && next > total {
-        return Err(quota_error(
-            "Registry attribute and tag byte quota exceeded",
-        ));
+        return Err(quota_error("Registry metadata byte quota exceeded"));
     }
     Ok(next)
 }
@@ -217,6 +237,29 @@ fn arn_resource<'a>(r: &Request, value: &'a str) -> Result<(&'a str, &'a str)> {
         (region == r.region && account == r.account && valid_name(name)).then_some((kind, name))
     };
     parse().ok_or_else(|| invalid("Invalid resource ARN for this account and region"))
+}
+
+fn resolve_name<'a>(
+    r: &Request,
+    name: Option<&'a str>,
+    resource_arn: Option<&'a str>,
+    kind: &str,
+    field: &str,
+) -> Result<&'a str> {
+    if let Some(name) = name {
+        check_name(name, field)?;
+    }
+    if let Some(resource_arn) = resource_arn {
+        let (arn_kind, arn_name) = arn_resource(r, resource_arn)?;
+        if arn_kind != kind || name.is_some_and(|name| name != arn_name) {
+            return Err(invalid(
+                "Resource name and ARN must identify the same resource",
+            ));
+        }
+        Ok(arn_name)
+    } else {
+        name.ok_or_else(|| invalid(&format!("Provide {field} or its ARN")))
+    }
 }
 
 fn id(r: &Request) -> String {
@@ -461,6 +504,15 @@ impl Page {
         self.after
             .as_deref()
             .map_or(Bound::Unbounded, Bound::Excluded)
+    }
+
+    fn start_with_prefix<'a>(&'a self, prefix: Option<&'a str>) -> Bound<&'a str> {
+        match prefix {
+            Some(prefix) if self.after.as_deref().is_none_or(|after| after < prefix) => {
+                Bound::Included(prefix)
+            }
+            _ => self.start(),
+        }
     }
 
     // Keyset cursors survive inserts and deletes without shifting page boundaries.

@@ -290,3 +290,91 @@ async fn disabled_event_namespace_is_ordinary_mqtt() {
     source.send(Packet::Publish(publication.clone())).await;
     sink.expect(Packet::Publish(publication)).await;
 }
+
+#[tokio::test]
+async fn committed_billing_group_permissions_do_not_expand_from_one_resource() {
+    let broker = broker(iot_config());
+    let target = enrollment(&broker, 3).await;
+    api(&broker, "CreateThing", &["things", "device"], json!({})).await;
+    api(
+        &broker,
+        "CreateBillingGroup",
+        &["billing-groups", "site"],
+        json!({}),
+    )
+    .await;
+
+    const THING: &str = "arn:aws:iot:us-east-1:123456789012:thing/device";
+    const GROUP: &str = "arn:aws:iot:us-east-1:123456789012:billinggroup/site";
+    policy(&broker, "billing-thing", &target, json!([
+        {"Effect":"Allow","Action":"iot:AddThingToBillingGroup","Resource":THING},
+        {"Effect":"Allow","Action":"iot:CreateThing","Resource":"arn:aws:iot:us-east-1:123456789012:thing/new"},
+        {"Effect":"Allow","Action":"iot:CreateBillingGroup","Resource":"arn:aws:iot:us-east-1:123456789012:billinggroup/new"}
+    ])).await;
+
+    let member_body = br#"{"thingName":"device","billingGroupName":"site"}"#;
+    let add = iot_request(
+        "AddThingToBillingGroup",
+        &["billing-groups", "addThingToBillingGroup"],
+        member_body,
+    );
+    for denied in [
+        add.clone(),
+        iot_request(
+            "CreateThing",
+            &["things", "new"],
+            br#"{"billingGroupName":"site"}"#,
+        ),
+        iot_request(
+            "CreateBillingGroup",
+            &["billing-groups", "new"],
+            br#"{"tags":[{"Key":"site","Value":"east"}]}"#,
+        ),
+    ] {
+        let response = broker
+            .iot_authorized_request(denied, Some(target.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 403, "{response:?}");
+    }
+    assert_eq!(
+        api(
+            &broker,
+            "ListThingsInBillingGroup",
+            &["billing-groups", "site", "things"],
+            Value::Null
+        )
+        .await,
+        json!({"things":[]})
+    );
+
+    policy(&broker, "billing-group", &target, json!([
+        {"Effect":"Allow","Action":["iot:AddThingToBillingGroup","iot:RemoveThingFromBillingGroup"],"Resource":GROUP}
+    ])).await;
+    let response = broker
+        .iot_authorized_request(add, Some(target.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200, "{response:?}");
+
+    let remove = iot_request(
+        "RemoveThingFromBillingGroup",
+        &["billing-groups", "removeThingFromBillingGroup"],
+        member_body,
+    );
+    let response = broker
+        .iot_authorized_request(remove, Some(target))
+        .await
+        .unwrap();
+    assert_eq!(response.status, 403, "{response:?}");
+    assert_eq!(
+        api(
+            &broker,
+            "ListThingsInBillingGroup",
+            &["billing-groups", "site", "things"],
+            Value::Null
+        )
+        .await,
+        json!({"things":["device"]})
+    );
+}

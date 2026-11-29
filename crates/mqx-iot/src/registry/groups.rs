@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
-use std::ops::Bound::{Included, Unbounded};
+use std::ops::Bound::Unbounded;
 
 use super::*;
 
@@ -300,12 +300,7 @@ impl Store {
         }
         let recursive = query_bool(r, "recursive")?;
         let page = Page::read(r)?;
-        let start = match prefix {
-            Some(prefix) if page.after.as_deref().is_none_or(|after| after < prefix) => {
-                Included(prefix)
-            }
-            _ => page.start(),
-        };
+        let start = page.start_with_prefix(prefix);
         let groups = self
             .groups
             .range::<str, _>((start, Unbounded))
@@ -657,27 +652,4 @@ fn membership_event(
 
 fn group_entry(r: &Request, name: &str) -> Value {
     json!({"groupName": name, "groupArn": arn(r, "thinggroup", name)})
-}
-
-fn resolve_name<'a>(
-    r: &Request,
-    name: Option<&'a str>,
-    resource_arn: Option<&'a str>,
-    kind: &str,
-    field: &str,
-) -> Result<&'a str> {
-    if let Some(name) = name {
-        check_name(name, field)?;
-    }
-    if let Some(resource_arn) = resource_arn {
-        let (arn_kind, arn_name) = arn_resource(r, resource_arn)?;
-        if arn_kind != kind || name.is_some_and(|name| name != arn_name) {
-            return Err(invalid(
-                "Resource name and ARN must identify the same resource",
-            ));
-        }
-        Ok(arn_name)
-    } else {
-        name.ok_or_else(|| invalid(&format!("Provide {field} or its ARN")))
-    }
 }

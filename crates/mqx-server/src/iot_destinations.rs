@@ -244,13 +244,13 @@ impl Destinations {
                 )
             })?;
         let action = format!("iot:{}", request.action);
-        let resource = mqx_iot::request_resource(&request)?;
+        let resources = mqx_iot::request_resources(&request)?;
         let may_send = || {
             broker.iot_destination(&arn).is_some_and(|current| {
                 current.binding == binding.identity && current.challenge == Some(digest)
-            }) && policy_target
-                .as_deref()
-                .is_none_or(|target| broker.iot_allows(target, &action, &resource))
+            }) && policy_target.as_deref().is_none_or(|target| {
+                resources.all_allowed(|resource| broker.iot_allows(target, &action, resource))
+            })
         };
         if !may_send()
             || binding

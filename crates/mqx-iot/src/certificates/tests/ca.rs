@@ -304,7 +304,7 @@ fn distinct_certificates_can_share_a_ca_subject_and_key_only_with_explicit_disam
 }
 
 #[test]
-fn ca_pagination_is_scoped_and_jitp_is_rejected_without_changing_jitr() {
+fn ca_pagination_is_scoped_and_raw_requests_cannot_configure_jitp() {
     let (_, issuer, _) = make_authority();
     let (_, second, _) = make_authority();
     let mut store = Store::default();
@@ -336,11 +336,7 @@ fn ca_pagination_is_scoped_and_jitp_is_rejected_without_changing_jitr() {
         desc["certificateDescription"]["autoRegistrationStatus"],
         "ENABLE"
     );
-    assert!(
-        desc["certificateDescription"]
-            .get("registrationConfig")
-            .is_none()
-    );
+    assert!(desc.get("registrationConfig").is_none());
 
     let mut later = ca_registration(&second, None, false);
     later.now += 1;
@@ -500,70 +496,56 @@ fn jitr_commit_rechecks_scope_and_opt_in_and_caps_pending_state() {
         .query
         .insert("allowAutoRegistration".into(), "true".into());
     success_json(do_apply(&mut store, &register));
-    let attempt = |serial| Attempt {
-        ca_id: issuer_id.clone(),
-        leaf_der: certificate(
+    let attempt = |serial| {
+        let leaf = certificate(
             &leaf_key,
             Some((&ca, &signing_key)),
             false,
             serial,
             START,
             END,
-        )
-        .to_der()
-        .unwrap(),
+        );
+        Attempt::new(&issuer_id, &leaf.to_der().unwrap(), None)
+    };
+    let apply = |store: &mut Store, attempt: &Attempt, now, region| {
+        let verified = store.verify_jitr(
+            attempt.ca_id.clone(),
+            &attempt.leaf_der,
+            now,
+            region,
+            ACCOUNT,
+        )?;
+        store.register_jitr(verified, now, region, ACCOUNT)
     };
     let first = attempt(1);
     assert!(
         store.jitr_admission(&issuer_id, &first.leaf_der, NOW, REGION, ACCOUNT)
             == Admission::Candidate
     );
-    assert!(
-        store
-            .apply_jitr(first.clone(), NOW, "us-west-2", ACCOUNT)
-            .is_none()
-    );
+    assert!(apply(&mut store, &first, NOW, "us-west-2").is_none());
     assert_eq!(
         do_apply(&mut store, &ca_status(&issuer_id, "INACTIVE")),
         Response::empty(200)
     );
-    assert!(
-        store
-            .apply_jitr(first.clone(), NOW, REGION, ACCOUNT)
-            .is_none()
-    );
+    assert!(apply(&mut store, &first, NOW, REGION).is_none());
     assert_eq!(
         do_apply(&mut store, &ca_status(&issuer_id, "ACTIVE")),
         Response::empty(200)
     );
-    let event = store
-        .apply_jitr(first.clone(), NOW, REGION, ACCOUNT)
-        .unwrap();
+    let event = apply(&mut store, &first, NOW, REGION).unwrap();
     assert!(crate::certificates::jitr::event_topic(&event.topic));
-    assert!(
-        store
-            .apply_jitr(first.clone(), NOW + 1, REGION, ACCOUNT)
-            .is_none()
-    );
+    assert!(apply(&mut store, &first, NOW + 1, REGION).is_none());
     for serial in 2..=64 {
-        assert!(
-            store
-                .apply_jitr(attempt(serial), NOW, REGION, ACCOUNT)
-                .is_some()
-        );
+        assert!(apply(&mut store, &attempt(serial), NOW, REGION).is_some());
     }
     let overflow = attempt(65);
-    assert!(
-        store
-            .apply_jitr(overflow.clone(), NOW, REGION, ACCOUNT)
-            .is_none()
-    );
+    assert!(apply(&mut store, &overflow, NOW, REGION).is_none());
     let first_id = hex::encode(sha256(&first.leaf_der));
     let mut revoke = request("PUT", &["certificates", &first_id], None);
     revoke.query.insert("newStatus".into(), "REVOKED".into());
     assert_eq!(do_apply(&mut store, &revoke), Response::empty(200));
     let delete = request("DELETE", &["certificates", &first_id], None);
     assert_eq!(do_apply(&mut store, &delete), Response::empty(200));
-    assert!(store.apply_jitr(first, NOW, REGION, ACCOUNT).is_none());
-    assert!(store.apply_jitr(overflow, NOW, REGION, ACCOUNT).is_some());
+    assert!(apply(&mut store, &first, NOW, REGION).is_none());
+    assert!(apply(&mut store, &overflow, NOW, REGION).is_some());
 }

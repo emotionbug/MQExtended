@@ -50,9 +50,9 @@ Without `--ca-certificate-pem`, the registry discovers the issuer by its subject
 
 Deactivating a CA prevents new client registrations through it; it does not deactivate or revoke clients already enrolled. For a compromised CA, revoke the affected client certificates and remove its trust from the operator's TLS bundle as applicable. A CA can only be deleted when inactive and after its associated client records have been deleted. `TagResource`, `UntagResource`, and `ListTagsForResource` work on exact local CA and client ARNs. Tags do not confer authority or change certificate identity.
 
-## Just-in-time registration
+## Just-in-time enrollment
 
-JITR is off by default. On every broker node serving the enrollment listener, pin one dedicated device CA by its lowercase SHA-256 DER fingerprint. `cafile` must contain exactly that certificate; an intermediate is supported only when it is the directly signing CA and is explicitly installed as the trust anchor. Use a TCP listener with `aws_iot_certificate`, `require_certificate`, client certificate date checks, and a server certificate covering the exact DNS SNI. For example, add this listener to `listeners`:
+Just-in-time registration (JITR) and provisioning (JITP) are off by default. On every broker node serving the enrollment listener, pin one dedicated device CA by its lowercase SHA-256 DER fingerprint. `cafile` must contain exactly that certificate; an intermediate is supported only when it directly signs the leaf and is explicitly installed as the trust anchor. Use a TCP listener with `aws_iot_certificate`, `require_certificate`, client certificate date checks, and a server certificate covering the exact DNS SNI. For example, add this listener to `listeners`:
 
 ```json
 {
@@ -70,7 +70,7 @@ JITR is off by default. On every broker node serving the enrollment listener, pi
 }
 ```
 
-If you bind an [AWS IoT domain](aws-iot-domains.md), its DNS name must be the same and its configuration must be enabled. Restart to change the local JITR binding. Neither a normal MQTT listener, WebSocket, the credentials-provider HTTPS endpoint, PROXY identity, nor a fleet claim listener can enroll certificates through JITR.
+If you bind an [AWS IoT domain](aws-iot-domains.md), its DNS name must be the same and its configuration must be enabled. Restart to change the local listener binding. Ordinary MQTT listeners, WebSocket, the credentials-provider HTTPS endpoint, PROXY identity, and fleet claim listeners cannot enroll certificates on first contact.
 
 Separately activate the **same** CA in the local account and region and explicitly opt it in:
 
@@ -79,7 +79,9 @@ aws_local iot update-ca-certificate --certificate-id "$ca_id" \
   --new-status ACTIVE --new-auto-registration-status ENABLE
 ```
 
-You can also supply `--allow-auto-registration` at CA registration. An omitted flag means `DISABLE`. Use `--new-auto-registration-status DISABLE` to stop new JITR registrations without disabling enrolled devices. CA modes retain the proof requirements above; the JITR listener requires its exact SNI in **both** modes. For enrollment, send the leaf alone or with the exact pinned issuer. The full TLS handshake must verify the device's key possession and chain, and the leaf must be valid and signed directly by that exact registered issuer.
+You can also supply `--allow-auto-registration` at CA registration. An omitted flag means `DISABLE`. Use `--new-auto-registration-status DISABLE` to pause new enrollments without removing the template association or disabling enrolled devices. CA modes retain the proof requirements above; the listener requires its exact SNI in **both** modes. Send the leaf alone or with the exact pinned issuer. The full TLS handshake must verify device key possession and trust, and the leaf must be valid and signed directly by that exact registered issuer.
+
+### Manual registration (JITR)
 
 The first verified connection of an unknown eligible device commits a `PENDING_ACTIVATION` record, then closes without starting an MQTT session. A committed new registration emits one non-retained QoS 1 JSON event on `$aws/events/certificates/registered/<caCertificateId>` with `certificateId`, `caCertificateId`, `certificateStatus`, `awsAccountId`, `timestamp` (Unix milliseconds), and `certificateRegistrationTimestamp` (the same value as a string). Reconnects using a pending certificate do not emit new events. Use `ListCertificatesByCA` to recover records if you were not subscribed. This event is independent of the [registry event configuration](aws-iot-events.md). Only enrolled clients with `iot:Subscribe` and `iot:Receive` for the filter and topic can receive it, and MQTT clients and HTTPS Publish cannot inject it. Rules can use the event fields but there is no MQTT client ID yet.
 
@@ -93,6 +95,53 @@ aws_local iot update-certificate --certificate-id "$certificate_id" --new-status
 
 Then reconnect over mTLS. An attached policy alone does not activate the certificate, and an active certificate still needs a policy permitting `iot:Connect` for its MQTT client ID. Deny unwanted registrations by revoking them; deletion of a non-revoked record does not permanently block the same certificate from returning.
 
-Each CA can have 64 pending JITR records. A departing pending record frees a slot. A candidate leaf can be at most 4 KiB of DER; new registration attempts are throttled per listener (at most one every 100 ms) and each node allows up to four in flight. Retry failed connections with backoff. `registrationConfig`, including `roleArn`, `templateBody`, and `templateName`, is rejected: JITP and provisioning-template execution on this path are not supported. Cross-account certificate transfers are not implemented by the local CA registry.
+Each CA can have 64 pending JITR records. A departing pending record frees a slot. For either enrollment mode, a candidate leaf can be at most 4 KiB of DER; new attempts are throttled per listener (at most one every 100 ms) and each node allows up to four in flight. Retry failed connections with backoff.
 
-AWS references: [Manage your CA certificates](https://docs.aws.amazon.com/iot/latest/developerguide/manage-your-CA-certs.html), [RegisterCACertificate](https://docs.aws.amazon.com/iot/latest/apireference/API_RegisterCACertificate.html), [RegisterCertificate](https://docs.aws.amazon.com/iot/latest/apireference/API_RegisterCertificate.html), [Just-in-time registration](https://docs.aws.amazon.com/iot/latest/developerguide/auto-register-device-cert.html).
+### Automatic provisioning (JITP)
+
+Configure exact local roles in `fleet_provisioning.roles` as described in [provisioning scope](aws-iot-provisioning.md#configure-trust-and-scope). JITP needs only the public CA in the listener trust bundle; it does not use a signing key on the broker. Create the allowed policy, type, and groups before enrollment. If a device joins a group, the role must allow that group, its ancestors, and any IoT policy already attached to them.
+
+Save a template like this as `jitp.json`; in this example the device's Common Name must already begin with the role's allowed prefix:
+
+```json
+{
+  "Parameters": {
+    "AWS::IoT::Certificate::CommonName": { "Type": "String" },
+    "AWS::IoT::Certificate::Id": { "Type": "String" }
+  },
+  "Resources": {
+    "thing": {
+      "Type": "AWS::IoT::Thing",
+      "Properties": { "ThingName": { "Ref": "AWS::IoT::Certificate::CommonName" } }
+    },
+    "certificate": {
+      "Type": "AWS::IoT::Certificate",
+      "Properties": { "CertificateId": { "Ref": "AWS::IoT::Certificate::Id" }, "Status": "ACTIVE" }
+    },
+    "policy": {
+      "Type": "AWS::IoT::Policy",
+      "Properties": { "PolicyName": "factory-connect" }
+    }
+  }
+}
+```
+
+Use an enabled named `JITP` template, not a fleet template. Creating the template and assigning it to the CA each require `iam:PassRole` on the exact configured role ARN:
+
+```sh
+aws_local iot create-provisioning-template --template-name factory-jitp --type JITP --enabled \
+  --provisioning-role-arn arn:aws:iam::123456789012:role/local-enrollment \
+  --template-body file://jitp.json
+aws_local iot update-ca-certificate --certificate-id "$ca_id" \
+  --new-auto-registration-status ENABLE --registration-config templateName=factory-jitp
+```
+
+Alternatively, pass `--registration-config file://jitp-config.json` on CA register or update, with `roleArn` and `templateBody` (the JSON template serialized as a string), and no `templateName`. `DescribeCACertificate` returns the configured `registrationConfig`; `ListCACertificates --template-name` lists associations to named templates. `--remove-auto-registration` removes the association and disables automatic registration. Re-enable it separately to use manual JITR.
+
+JITP uses the supported [template resources and expressions](aws-iot-provisioning.md#supported-template-features-and-limits), except `DeviceConfiguration`, defaults for certificate parameters, and inactive certificates. Declare the certificate ID and any required `AWS::IoT::Certificate::` subject fields: `Country`, `Organization`, `OrganizationalUnit`, `DistinguishedNameQualifier`, `StateName`, `CommonName`, and `SerialNumber` (the subject attribute, not the X.509 certificate serial). Every declared field must have one unambiguous value in the verified leaf. `Id` is the SHA-256 DER fingerprint.
+
+The broker checks the current registration, local role, and enabled default template version at enrollment. It commits the new thing, active certificate, thing membership, and policy attachments together or commits none of them. It never modifies an existing thing or falls back to manual enrollment if the configured template fails. The enrollment attempt closes without opening an MQTT session or emitting the manual pending-registration event. Reconnect over mTLS using the enrolled certificate; ordinary certificate and IoT policy checks authorize MQTT.
+
+Cross-account certificate transfers are not implemented by the local CA registry.
+
+AWS references: [Manage your CA certificates](https://docs.aws.amazon.com/iot/latest/developerguide/manage-your-CA-certs.html), [RegisterCACertificate](https://docs.aws.amazon.com/iot/latest/apireference/API_RegisterCACertificate.html), [RegisterCertificate](https://docs.aws.amazon.com/iot/latest/apireference/API_RegisterCertificate.html), [Just-in-time registration](https://docs.aws.amazon.com/iot/latest/developerguide/auto-register-device-cert.html), [Just-in-time provisioning](https://docs.aws.amazon.com/iot/latest/developerguide/jit-provisioning.html).

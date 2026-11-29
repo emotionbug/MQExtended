@@ -12,6 +12,7 @@ pub fn tagging_resource(r: &Request) -> Result<Option<Cow<'static, str>>, Respon
         "CreateTopicRule" => "rule",
         "CreateThingGroup" => "thinggroup",
         "CreateThingType" => "thingtype",
+        "CreateBillingGroup" => "billinggroup",
         "CreatePolicy" => "policy",
         "CreateRoleAlias" => "rolealias",
         "CreateAuthorizer" => "authorizer",

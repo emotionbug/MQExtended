@@ -63,6 +63,7 @@ impl Store {
         let tags = match kind {
             TagKind::ThingType => self.types.get(name).map(|record| &record.tags),
             TagKind::ThingGroup => self.groups.get(name).map(|record| &record.tags),
+            TagKind::BillingGroup => self.billing_groups.get(name).map(|record| &record.tags),
         }
         .ok_or_else(|| not_found("Resource", name))?;
         // All tags fit in a single page at the AWS per-resource quota.
@@ -135,6 +136,10 @@ impl Store {
         let tags = match kind {
             TagKind::ThingType => self.types.get_mut(name).map(|record| &mut record.tags),
             TagKind::ThingGroup => self.groups.get_mut(name).map(|record| &mut record.tags),
+            TagKind::BillingGroup => self
+                .billing_groups
+                .get_mut(name)
+                .map(|record| &mut record.tags),
         }
         .ok_or_else(|| not_found("Resource", name))?;
         Ok((tags, &mut self.data_bytes))
@@ -144,6 +149,7 @@ impl Store {
 enum TagKind {
     ThingType,
     ThingGroup,
+    BillingGroup,
 }
 
 fn tag_target<'a>(r: &Request, resource: &'a str) -> Result<(TagKind, &'a str)> {
@@ -151,6 +157,7 @@ fn tag_target<'a>(r: &Request, resource: &'a str) -> Result<(TagKind, &'a str)> 
     let kind = match kind {
         "thingtype" => TagKind::ThingType,
         "thinggroup" => TagKind::ThingGroup,
+        "billinggroup" => TagKind::BillingGroup,
         _ => return Err(invalid("Resource type does not support registry tags")),
     };
     Ok((kind, name))

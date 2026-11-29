@@ -26,6 +26,7 @@ use crate::{Event, Request, Response};
 use ca::{Authorities, Mode};
 use crypto::{Leaf, Validity, read_csr, read_leaf};
 
+pub(crate) use ca::{RegistrationConfig, registration_config};
 pub use crypto::CertificateAuthority;
 pub use provider::{ProviderCsr, ProviderIssue, ProviderTrust};
 

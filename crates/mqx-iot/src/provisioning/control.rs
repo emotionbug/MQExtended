@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 use super::{
     CLAIM_TTL, Claim, MAX_PAYLOAD, MAX_PENDING, Result, Role, Roles, Service, arn, conflict,
     denied, invalid, limited, missing,
-    template::{self, Document, SelectedCertificate, Source},
+    template::{self, Document, Kind, SelectedCertificate, Source},
     valid_name,
 };
 use crate::{
     Event, Request, Response,
-    certificates::{self, Issued, TransientKeyPair},
+    certificates::{self, Issued, RegistrationConfig, TransientKeyPair},
 };
 
 const MAX_TEMPLATES: usize = 512;
@@ -111,6 +111,8 @@ pub fn passing_role(r: &Request) -> Result<Option<String>> {
 pub struct Admin {
     pub request: Request,
     roles: Roles,
+    #[serde(default)]
+    jitp_role: Option<String>,
     issued: Option<Issued>,
 }
 
@@ -123,8 +125,12 @@ impl Service {
             "CreateProvisioningClaim" => {
                 queries(&request, &[])?;
                 no_body(&request)?;
-                let (issued, key) =
-                    certificates::prepare_issuance(&self.ca, None, request.now, Some(CLAIM_TTL))?;
+                let (issued, key) = certificates::prepare_issuance(
+                    self.signing_ca()?,
+                    None,
+                    request.now,
+                    Some(CLAIM_TTL),
+                )?;
                 (Some(issued), key)
             }
             "RegisterThing" => {
@@ -132,7 +138,7 @@ impl Service {
                 match plan.certificate {
                     SelectedCertificate::Csr(csr) => {
                         let (issued, _) = certificates::prepare_issuance(
-                            &self.ca,
+                            self.signing_ca()?,
                             Some(&csr),
                             request.now,
                             None,
@@ -149,10 +155,37 @@ impl Service {
             Admin {
                 request,
                 roles: self.roles.clone(),
+                jitp_role: None,
                 issued,
             },
             key,
         ))
+    }
+
+    /// The signed endpoint has already required iam:PassRole on this exact
+    /// ARN. Bind that decision to the command; apply resolves the name again.
+    pub fn prepare_jitp_ca(&self, mut request: Request, role: String) -> Result<Admin> {
+        if request.mqtt || request.body.len() > MAX_PAYLOAD {
+            return Err(invalid("Invalid JITP CA request"));
+        }
+        let scope = self.roles.roles.get(&role).ok_or_else(denied)?;
+        match certificates::registration_config(&request)? {
+            Some(RegistrationConfig::Named { .. }) => {}
+            Some(RegistrationConfig::Inline {
+                role_arn,
+                template_body,
+            }) if role_arn == role => {
+                Document::parse(&template_body, Some(Kind::Jitp))?.authorize(scope)?;
+            }
+            _ => return Err(invalid("Expected a CA registration configuration")),
+        }
+        certificates::prepare(&mut request, None)?;
+        Ok(Admin {
+            request,
+            roles: self.roles.clone(),
+            jitp_role: Some(role),
+            issued: None,
+        })
     }
 }
 
@@ -161,6 +194,8 @@ pub(super) struct Template {
     description: Option<String>,
     pub(super) enabled: bool,
     pub(super) role: String,
+    #[serde(default)]
+    pub(super) kind: Kind,
     default_version: i32,
     next_version: i32,
     created: u64,
@@ -177,14 +212,14 @@ struct Version {
 
 impl Template {
     pub(super) fn current(&self) -> Result<Document> {
-        Document::parse(&self.versions[&self.default_version].body, true)
+        Document::parse(&self.versions[&self.default_version].body, Some(self.kind))
     }
 
     fn summary(&self, r: &Request, name: &str) -> Value {
         let mut info = json!({
             "templateArn": arn(&r.region, &r.account, "provisioningtemplate", name),
             "templateName": name, "creationDate": self.created, "lastModifiedDate": self.modified,
-            "enabled": self.enabled, "type": "FLEET_PROVISIONING",
+            "enabled": self.enabled, "type": self.kind,
         });
         if let Some(d) = &self.description {
             info["description"] = d.as_str().into();
@@ -202,8 +237,8 @@ struct Create {
     description: Option<String>,
     #[serde(default)]
     enabled: bool,
-    #[serde(rename = "type")]
-    kind: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Kind,
     #[serde(default)]
     tags: Vec<crate::policy::Tag>,
 }
@@ -241,9 +276,33 @@ fn register_plan<'a>(r: &Request, roles: &'a Roles) -> Result<(template::Plan, &
         .and_then(|role| roles.roles.get(role))
         .ok_or_else(denied)?;
     let body: Register = body(r)?;
-    let plan =
-        Document::parse(&body.template_body, false)?.resolve(&body.parameters, None, role)?;
+    let plan = Document::parse(&body.template_body, None)?.resolve(&body.parameters, None, role)?;
     Ok((plan, role))
+}
+
+/// Resolve the exact ARN checked by signed IAM ingress. No local or persisted
+/// provisioning state is required for manual CA registration.
+pub fn jitp_passing_role(store: Option<&crate::Store>, r: &Request) -> Result<Option<String>> {
+    if store.is_some_and(|store| !store.accepts_namespace(&r.region, &r.account)) {
+        return Err(denied());
+    }
+    certificates::registration_config(r)?
+        .map(|config| {
+            let role = match config {
+                RegistrationConfig::Named { template_name } => store
+                    .ok_or_else(|| invalid("Expected an enabled JITP template"))?
+                    .provisioning
+                    .jitp_template(&template_name)?
+                    .role
+                    .clone(),
+                RegistrationConfig::Inline { role_arn, .. } => role_arn,
+            };
+            if !super::local_role(&role, &r.account) {
+                return Err(invalid("Expected a local JITP role ARN"));
+            }
+            Ok(role)
+        })
+        .transpose()
 }
 
 impl crate::Store {
@@ -255,9 +314,30 @@ impl crate::Store {
         let Admin {
             request: r,
             roles,
+            jitp_role,
             issued,
         } = admin;
-        if !self.pin_namespace(&r.region, &r.account) || !handles(&r) || r.mqtt {
+        if !self.pin_namespace(&r.region, &r.account) || r.mqtt {
+            return Err(denied());
+        }
+        if let Some(approved_role) = jitp_role {
+            if !matches!(
+                r.action.as_str(),
+                "RegisterCACertificate" | "UpdateCACertificate"
+            ) {
+                return Err(invalid("Invalid JITP CA request"));
+            }
+            return self.certificates.apply_ca_with(&r, |config| {
+                let (role, doc) = self.provisioning.jitp_document(config)?;
+                if role != approved_role.as_str() {
+                    return Err(conflict(
+                        "The JITP template role changed; retry the request",
+                    ));
+                }
+                doc.authorize(roles.roles.get(role).ok_or_else(denied)?)
+            });
+        }
+        if !handles(&r) {
             return Err(denied());
         }
         if r.action == "RegisterThing" {
@@ -281,12 +361,8 @@ impl crate::Store {
             "CreateProvisioningTemplate" => {
                 queries(&r, &[])?;
                 let c: Create = body(&r)?;
-                if !valid_name(&c.template_name, 36)
-                    || c.kind.is_some_and(|kind| kind != "FLEET_PROVISIONING")
-                {
-                    return Err(invalid(
-                        "Invalid template name or unsupported template type",
-                    ));
+                if !valid_name(&c.template_name, 36) {
+                    return Err(invalid("Invalid template name"));
                 }
                 description(c.description.as_deref())?;
                 let tags = crate::policy::validate_tags(c.tags)?;
@@ -294,7 +370,7 @@ impl crate::Store {
                     .roles
                     .get(&c.provisioning_role_arn)
                     .ok_or_else(denied)?;
-                Document::parse(&c.template_body, true)?.authorize(role)?;
+                Document::parse(&c.template_body, Some(c.kind))?.authorize(role)?;
                 if s.templates.contains_key(&c.template_name) {
                     return Err(conflict("Template already exists"));
                 }
@@ -314,6 +390,7 @@ impl crate::Store {
                         description: c.description,
                         enabled: c.enabled,
                         role: c.provisioning_role_arn,
+                        kind: c.kind,
                         default_version: 1,
                         next_version: 2,
                         created: r.now,
@@ -362,7 +439,7 @@ impl crate::Store {
             "CreateProvisioningClaim" => {
                 queries(&r, &[])?;
                 no_body(&r)?;
-                if !t.enabled {
+                if t.kind != Kind::FleetProvisioning || !t.enabled {
                     return Err(denied());
                 }
                 t.current()?
@@ -412,7 +489,7 @@ impl crate::Store {
                 let role = roles.roles.get(role_arn).ok_or_else(denied)?;
                 let version = u.default_version_id.unwrap_or(t.default_version);
                 let body = &t.versions.get(&version).ok_or_else(missing)?.body;
-                Document::parse(body, true)?.authorize(role)?;
+                Document::parse(body, Some(t.kind))?.authorize(role)?;
                 if let Some(d) = u.description {
                     t.description = Some(d);
                 }
@@ -449,7 +526,7 @@ impl crate::Store {
                     _ => return Err(invalid("Invalid setAsDefault")),
                 };
                 let v: Body = body(&r)?;
-                Document::parse(&v.template_body, true)?
+                Document::parse(&v.template_body, Some(t.kind))?
                     .authorize(roles.roles.get(&t.role).ok_or_else(denied)?)?;
                 if t.versions.len() >= MAX_VERSIONS {
                     return Err(limited("A provisioning template can have five versions"));
@@ -514,6 +591,29 @@ impl crate::Store {
 }
 
 impl super::Store {
+    fn jitp_template(&self, name: &str) -> Result<&Template> {
+        self.templates
+            .get(name)
+            .filter(|t| t.kind == Kind::Jitp && t.enabled)
+            .ok_or_else(|| invalid("Expected an enabled JITP template"))
+    }
+
+    pub(super) fn jitp_document<'a>(
+        &'a self,
+        config: &'a RegistrationConfig,
+    ) -> Result<(&'a str, Document)> {
+        match config {
+            RegistrationConfig::Named { template_name } => {
+                let template = self.jitp_template(template_name)?;
+                Ok((&template.role, template.current()?))
+            }
+            RegistrationConfig::Inline {
+                role_arn,
+                template_body,
+            } => Ok((role_arn, Document::parse(template_body, Some(Kind::Jitp))?)),
+        }
+    }
+
     fn tag(&mut self, r: &Request) -> Result<Response> {
         let tag_arn = crate::policy::tag_arn(r)?;
         let prefix = arn(&r.region, &r.account, "provisioningtemplate", "");

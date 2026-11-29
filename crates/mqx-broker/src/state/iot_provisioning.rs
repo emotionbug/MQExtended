@@ -24,8 +24,8 @@ impl State {
             }
             if let Some(target) = policy_target {
                 let action = format!("iot:{}", r.action);
-                let resource = match mqx_iot::request_resource(r) {
-                    Ok(resource) => resource,
+                let resources = match mqx_iot::request_resources(r) {
+                    Ok(resources) => resources,
                     Err(error) => return error,
                 };
                 let tags = match mqx_iot::tagging_resource(r) {
@@ -33,7 +33,7 @@ impl State {
                     Err(error) => return error,
                 };
                 if self.iot.as_ref().is_none_or(|store| {
-                    !store.allows(target, &action, &resource)
+                    !resources.all_allowed(|resource| store.allows(target, &action, resource))
                         || tags.is_some_and(|arn| !store.allows(target, "iot:TagResource", &arn))
                 }) {
                     return aws::forbidden("The attached IoT policies deny this action");

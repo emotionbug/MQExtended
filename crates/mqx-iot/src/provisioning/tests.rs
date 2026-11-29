@@ -10,6 +10,8 @@ use openssl::{
 
 use super::*;
 
+mod jitp;
+
 const NOW: u64 = 1_800_000_000;
 const REGION: &str = "us-east-1";
 const ACCOUNT: &str = "123456789012";
@@ -58,7 +60,7 @@ fn service() -> Service {
         "roles": { (ROLE): { "thing_name_prefix": "factory-", "policies": ["factory-policy"], "thing_groups": ["factory-group"] } },
         "register_thing_role": ROLE,
     })).unwrap();
-    Service::new(ca, settings, ACCOUNT).unwrap()
+    Service::new(Some(ca), settings, ACCOUNT).unwrap()
 }
 
 fn request(action: &str, path: &[&str], body: Value) -> Request {

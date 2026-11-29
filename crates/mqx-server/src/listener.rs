@@ -653,7 +653,11 @@ impl Server {
                         iot_authorizer,
                         iot_provisioning,
                         iot_domain,
-                        iot_jitr: jitr.map(|_| crate::iot_jitr::Gate::default()),
+                        iot_jitr: jitr.map(|_| {
+                            crate::iot_jitr::Gate::new(
+                                endpoint.and_then(IotEndpoint::fleet_service).cloned(),
+                            )
+                        }),
                         reserved_domains,
                     }),
                 });

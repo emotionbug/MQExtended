@@ -1,10 +1,10 @@
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use mqx_broker::Broker;
-use mqx_iot::{certificates::jitr::Admission, domains::Binding};
+use mqx_iot::{certificates::jitr::Admission, domains::Binding, provisioning::Service};
 use rustls::{HandshakeKind, ServerConnection};
 use tokio::sync::Semaphore;
 
@@ -13,10 +13,19 @@ use tokio::sync::Semaphore;
 static PENDING: Semaphore = Semaphore::const_new(4);
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Default)]
-pub(crate) struct Gate(Mutex<Option<Instant>>);
+pub(crate) struct Gate {
+    last_attempt: Mutex<Option<Instant>>,
+    provisioning: Option<Arc<Service>>,
+}
 
 impl Gate {
+    pub(crate) fn new(provisioning: Option<Arc<Service>>) -> Self {
+        Self {
+            last_attempt: Mutex::new(None),
+            provisioning,
+        }
+    }
+
     pub(crate) async fn admit(
         &self,
         connection: &ServerConnection,
@@ -57,16 +66,19 @@ impl Gate {
         if !self.allow_attempt() {
             return false;
         }
-        if let Err(error) = broker.iot_jitr(ca, der, domain).await {
-            tracing::debug!(%error, "AWS IoT JITR enrollment could not be confirmed");
+        if let Err(error) = broker
+            .iot_jitr(ca, der, domain, self.provisioning.as_deref())
+            .await
+        {
+            tracing::debug!(%error, "AWS IoT just-in-time enrollment could not be confirmed");
         }
-        // Never open an MQTT session using this attempt, even if the operator
-        // manages to activate the record before the handshake task returns.
+        // The enrollment attempt never opens a session, even when JITP
+        // activates the certificate before the handshake task returns.
         false
     }
 
     fn allow_attempt(&self) -> bool {
-        let Ok(mut last) = self.0.lock() else {
+        let Ok(mut last) = self.last_attempt.lock() else {
             return false;
         };
         let now = Instant::now();

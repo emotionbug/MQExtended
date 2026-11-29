@@ -303,6 +303,14 @@ impl Store {
         self.attachments.contains_key(target)
     }
 
+    pub(super) fn attached_policy_arns(&self, target: &str) -> impl Iterator<Item = &str> {
+        self.attachments
+            .get(target)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
     pub(super) fn has_policy(&self, arn: &str) -> bool {
         self.policies.contains_key(arn)
     }

@@ -215,7 +215,17 @@ async fn signed_https_checks_scope_before_committing_to_broker() {
             "session_token": credential.session_token,
             "allow": [
                 { "action": "iot:DescribeEndpoint", "resource": "*" },
-                { "action": "iot:CreateThing", "resource": "*" },
+                { "action": "iot:CreateThing", "resource": "arn:aws:iot:us-east-1:123456789012:thing/demo" },
+                { "action": "iot:CreateThing", "resource": "arn:aws:iot:us-east-1:123456789012:thing/billed" },
+                { "action": "iot:CreateThing", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/open" },
+                { "action": "iot:CreateBillingGroup", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/open" },
+                { "action": "iot:CreateBillingGroup", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/locked" },
+                { "action": "iot:TagResource", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/open" },
+                { "action": "iot:AddThingToBillingGroup", "resource": "arn:aws:iot:us-east-1:123456789012:thing/demo" },
+                { "action": "iot:AddThingToBillingGroup", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/open" },
+                { "action": "iot:RemoveThingFromBillingGroup", "resource": "arn:aws:iot:us-east-1:123456789012:thing/demo" },
+                { "action": "iot:RemoveThingFromBillingGroup", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/open" },
+                { "action": "iot:ListThingsInBillingGroup", "resource": "arn:aws:iot:us-east-1:123456789012:billinggroup/open" },
                 { "action": "iot:DescribeThing", "resource": "arn:aws:iot:us-east-1:123456789012:thing/demo" },
                 { "action": "iot:Publish", "resource": "arn:aws:iot:us-east-1:123456789012:topic/demo/events" }
             ]
@@ -298,6 +308,39 @@ async fn signed_https_checks_scope_before_committing_to_broker() {
         b"message",
     );
     assert_eq!(client.send(publish).await.0, 200);
+
+    const ADD: &str = "/billing-groups/addThingToBillingGroup";
+    const REMOVE: &str = "/billing-groups/removeThingFromBillingGroup";
+    let tags = &br#"{"tags":[{"Key":"site","Value":"east"}]}"#[..];
+    for (method, path, payload, status) in [
+        (Method::POST, "/billing-groups/locked", tags, 403),
+        (Method::POST, "/billing-groups/locked", b"{}", 200),
+        (Method::POST, "/billing-groups/open", tags, 200),
+        (Method::POST, "/things/billed", br#"{"billingGroupName":"locked"}"#, 403),
+        (Method::POST, "/things/billed", br#"{"billingGroupName":"open"}"#, 200),
+        (Method::POST, "/things/other", br#"{"billingGroupName":"open"}"#, 403),
+        (Method::PUT, ADD, br#"{"thingName":"demo","billingGroupName":"locked"}"#, 403),
+        (Method::PUT, ADD, br#"{"thingName":"billed","billingGroupName":"open"}"#, 403),
+        (
+            Method::PUT,
+            ADD,
+            br#"{"thingArn":"arn:aws:iot:us-east-1:123456789012:thing/demo","billingGroupName":"open"}"#,
+            200,
+        ),
+        (Method::PUT, REMOVE, br#"{"thingName":"demo","billingGroupName":"locked"}"#, 403),
+        (Method::PUT, REMOVE, br#"{"thingName":"billed","billingGroupName":"open"}"#, 403),
+        (Method::PUT, REMOVE, br#"{"thingName":"demo","billingGroupName":"open"}"#, 200),
+    ] {
+        let (actual, body) = client.send(client.signed(method, path, "iot", payload)).await;
+        assert_eq!(actual, status, "{path}: {body:?}");
+    }
+    let list = client.signed(Method::GET, "/billing-groups/open/things", "iot", b"");
+    let (status, body) = client.send(list).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"things": ["billed"]})
+    );
 
     server.abort();
 }

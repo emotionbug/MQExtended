@@ -1,5 +1,5 @@
-//! Local AWS IoT Fleet Provisioning. Ingress owns all private material, while the
-//! state machine applies a bounded typed enrollment against native IoT resources.
+//! Local AWS IoT provisioning. Ingress owns private material, while the state
+//! machine applies bounded enrollment transactions against native IoT resources.
 
 mod control;
 mod provider;
@@ -22,9 +22,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     Event, Request, Response,
-    certificates::{self, CertificateAuthority, TransientKeyPair},
+    certificates::{self, CertificateAuthority, TransientKeyPair, jitr::Attempt},
 };
-pub use control::{Admin, action, handles, passing_role, resource};
+pub use control::{Admin, action, handles, jitp_passing_role, passing_role, resource};
 use provider::Issuance;
 pub use wire::{Format, Topic, reserved};
 
@@ -61,14 +61,14 @@ struct Role {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct Roles {
+pub(crate) struct Roles {
     roles: BTreeMap<String, Role>,
     register_thing_role: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct Service {
-    ca: Arc<CertificateAuthority>,
+    ca: Option<Arc<CertificateAuthority>>,
     roles: Roles,
     claim_certificates: BTreeMap<String, BTreeSet<String>>,
 }
@@ -82,7 +82,7 @@ impl std::fmt::Debug for Service {
 
 impl Service {
     pub fn new(
-        ca: Arc<CertificateAuthority>,
+        ca: Option<Arc<CertificateAuthority>>,
         settings: Settings,
         account: &str,
     ) -> std::result::Result<Self, &'static str> {
@@ -111,6 +111,9 @@ impl Service {
                 "fleet provisioning requires bounded explicit local roles and resource names",
             );
         }
+        if ca.is_none() && !claim_certificates.is_empty() {
+            return Err("fleet provisioning claim certificates require the local signing CA");
+        }
         if claim_certificates.len() > 256
             || claim_certificates.iter().any(|(id, templates)| {
                 !valid_id(id)
@@ -131,6 +134,24 @@ impl Service {
             },
             claim_certificates,
         })
+    }
+
+    pub fn has_signing_ca(&self) -> bool {
+        self.ca.is_some()
+    }
+
+    fn signing_ca(&self) -> Result<&CertificateAuthority> {
+        self.ca.as_deref().ok_or_else(|| {
+            Response::error(
+                503,
+                "ServiceUnavailableException",
+                "Certificate issuance requires a configured local CA",
+            )
+        })
+    }
+
+    pub(crate) fn roles(&self) -> &Roles {
+        &self.roles
     }
 
     pub fn static_claim(&self, id: &str) -> bool {
@@ -188,7 +209,7 @@ impl Service {
                 };
                 let token = Token::generate()?;
                 let (issued, pair) =
-                    certificates::prepare_issuance(&self.ca, csr.as_deref(), now, None)?;
+                    certificates::prepare_issuance(self.signing_ca()?, csr.as_deref(), now, None)?;
                 let cert_id = issued.id()?;
                 (
                     DeviceAction::Issue(
@@ -455,6 +476,84 @@ fn arn(region: &str, account: &str, kind: &str, name: &str) -> String {
 }
 
 impl crate::Store {
+    pub(super) fn enroll_jitr(
+        &mut self,
+        Attempt {
+            ca_id,
+            leaf_der,
+            roles,
+        }: Attempt,
+        now: u64,
+        (region, account): (&str, &str),
+        events: &mut Vec<Event>,
+    ) -> bool {
+        let Some(verified) = self
+            .certificates
+            .verify_jitr(ca_id, &leaf_der, now, region, account)
+        else {
+            return false;
+        };
+        let Some(config) = self.certificates.jitp_registration(verified.ca_id()) else {
+            let Some(event) = self
+                .certificates
+                .register_jitr(verified, now, region, account)
+            else {
+                return false;
+            };
+            events.push(event);
+            return true;
+        };
+        // A configured JITP CA never falls back to manual registration.
+        let Ok((role, document)) = self.provisioning.jitp_document(config) else {
+            return false;
+        };
+        let Some(role) = roles.as_ref().and_then(|local| local.roles.get(role)) else {
+            return false;
+        };
+        let Ok(parameters) = document.jitp_parameters(&verified.leaf) else {
+            return false;
+        };
+        let id = verified.id();
+        let Ok(plan) = document.resolve(&parameters, Some(id), role) else {
+            return false;
+        };
+        let policy_prefix = arn(region, account, "policy", "");
+        if plan
+            .check_group_scope(role, &self.registry, |group| {
+                let group = arn(region, account, "thinggroup", group);
+                self.policy.attached_policy_arns(&group).all(|attached| {
+                    attached
+                        .strip_prefix(&policy_prefix)
+                        .is_some_and(|name| role.policies.contains(name))
+                })
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let mut identity = [0; 16];
+        hex::decode_to_slice(&id[..32], &mut identity).expect("SHA-256 certificate ID");
+        let context = Request {
+            action: String::new(),
+            path: Vec::new(),
+            query: BTreeMap::new(),
+            body: Vec::new(),
+            region: region.into(),
+            account: account.into(),
+            now,
+            nonce: identity,
+            mqtt: true,
+        };
+        self.enroll(
+            &context,
+            &plan,
+            template::Source::Jitp(verified),
+            &identity,
+            events,
+        )
+        .is_ok()
+    }
+
     pub fn fleet_claim_target(
         &self,
         id: &str,
@@ -515,8 +614,10 @@ impl crate::Store {
             )
             .filter_map(|name| {
                 let template = self.provisioning.templates.get(name)?;
-                (template.enabled && roles.roles.contains_key(&template.role))
-                    .then_some((name, template))
+                (template.kind == template::Kind::FleetProvisioning
+                    && template.enabled
+                    && roles.roles.contains_key(&template.role))
+                .then_some((name, template))
             })
     }
 

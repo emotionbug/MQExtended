@@ -1,11 +1,17 @@
 //! Just-in-time registration records from a verified direct MQTT TLS listener.
 
-use openssl::sha::sha256;
+use openssl::{sha::sha256, x509::X509};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Certificate, Status, Store, crypto::device_profile, valid_id};
-use crate::Event;
+use super::{
+    Certificate, Mode, RegistrationConfig, Status, Store, Validity, crypto::device_profile,
+    invalid_certificate, valid_id,
+};
+use crate::{
+    Event, Request, Response,
+    provisioning::{Roles, Service},
+};
 
 const MAX_PENDING_PER_CA: u32 = 64;
 const MAX_LEAF_DER_BYTES: usize = 4_096;
@@ -25,6 +31,37 @@ pub enum Admission {
 pub struct Attempt {
     pub ca_id: String,
     pub leaf_der: Vec<u8>,
+    #[serde(default)]
+    pub(crate) roles: Option<Roles>,
+}
+
+impl Attempt {
+    pub fn new(ca_id: &str, leaf_der: &[u8], provisioning: Option<&Service>) -> Self {
+        Self {
+            ca_id: ca_id.into(),
+            leaf_der: leaf_der.into(),
+            roles: provisioning.map(|service| service.roles().clone()),
+        }
+    }
+}
+
+/// Reconstructed at apply from a verified leaf and the exact registered issuer.
+pub(crate) struct Verified {
+    id: [u8; 64],
+    ca_id: String,
+    pub(crate) leaf: X509,
+    validity: Validity,
+    mode: Mode,
+}
+
+impl Verified {
+    pub(crate) fn id(&self) -> &str {
+        as_id(&self.id)
+    }
+
+    pub(crate) fn ca_id(&self) -> &str {
+        &self.ca_id
+    }
 }
 
 pub fn event_topic(topic: &str) -> bool {
@@ -60,22 +97,28 @@ impl Store {
     }
 
     fn jitr_eligible(&self, ca_id: &str, id: &str, now: u64, region: &str, account: &str) -> bool {
-        self.jitr_pending.get(ca_id).copied().unwrap_or_default() < MAX_PENDING_PER_CA
+        (self.authorities.registration(ca_id).is_some()
+            || self.jitr_pending.get(ca_id).copied().unwrap_or_default() < MAX_PENDING_PER_CA)
             && !self.revoked.contains(id)
             && self.authorities.jitr_eligible(ca_id, region, account, now)
     }
 
-    pub(crate) fn apply_jitr(
-        &mut self,
-        Attempt { ca_id, leaf_der }: Attempt,
+    pub(crate) fn jitp_registration(&self, ca_id: &str) -> Option<&RegistrationConfig> {
+        self.authorities.registration(ca_id)
+    }
+
+    pub(crate) fn verify_jitr(
+        &self,
+        ca_id: String,
+        leaf_der: &[u8],
         now: u64,
         region: &str,
         account: &str,
-    ) -> Option<Event> {
+    ) -> Option<Verified> {
         if leaf_der.len() > MAX_LEAF_DER_BYTES || !valid_id(&ca_id) {
             return None;
         }
-        let hash = fingerprint(&leaf_der);
+        let hash = fingerprint(leaf_der);
         let id = as_id(&hash);
         if self.certificates.contains_key(id)
             || !self.jitr_eligible(&ca_id, id, now, region, account)
@@ -86,20 +129,40 @@ impl Store {
         // One exact registered issuer, no candidate search or submitted trust
         // material. Check the same SHA-256-pinned issuer used by the TLS trust
         // store, requiring it to have signed the leaf directly at this time.
-        let (validity, leaf) = device_profile(&leaf_der)?;
+        let (validity, leaf) = device_profile(leaf_der)?;
         if !validity.contains(now) {
             return None;
         }
         let mode = self
             .authorities
             .jitr_issuer(&ca_id, region, account, now, &leaf)?;
-        let pem = String::from_utf8(leaf.to_pem().ok()?).ok()?;
+        Some(Verified {
+            id: hash,
+            ca_id,
+            leaf,
+            validity,
+            mode,
+        })
+    }
+
+    pub(crate) fn register_jitr(
+        &mut self,
+        verified: Verified,
+        now: u64,
+        region: &str,
+        account: &str,
+    ) -> Option<Event> {
+        let ca_id = &verified.ca_id;
+        if self.authorities.registration(ca_id).is_some() {
+            return None;
+        }
+        let id = verified.id();
         let timestamp = now.saturating_mul(1_000);
         let event = Event {
             topic: format!("{TOPIC_PREFIX}{ca_id}"),
             payload: json!({
                 "certificateId": id,
-                "caCertificateId": &ca_id,
+                "caCertificateId": ca_id,
                 "certificateStatus": "PENDING_ACTIVATION",
                 "awsAccountId": account,
                 "timestamp": timestamp,
@@ -110,17 +173,47 @@ impl Store {
             qos: 1,
             retain: false,
         };
-        *self.jitr_pending.entry(ca_id.clone()).or_default() += 1;
-        self.created.insert((now, id.into()));
+        self.insert_verified(verified, Status::PendingActivation, now, region, account)
+            .ok()?;
+        Some(event)
+    }
+
+    pub(crate) fn insert_jitp(&mut self, r: &Request, verified: Verified) -> Result<(), Response> {
+        self.insert_verified(verified, Status::Active, r.now, &r.region, &r.account)
+    }
+
+    fn insert_verified(
+        &mut self,
+        verified: Verified,
+        status: Status,
+        now: u64,
+        region: &str,
+        account: &str,
+    ) -> Result<(), Response> {
+        let id = verified.id().to_owned();
+        let Verified {
+            ca_id,
+            leaf,
+            validity,
+            mode,
+            ..
+        } = verified;
+        let pem = String::from_utf8(leaf.to_pem().map_err(|_| invalid_certificate())?)
+            .map_err(|_| invalid_certificate())?;
+        if status == Status::PendingActivation {
+            *self.jitr_pending.entry(ca_id.clone()).or_default() += 1;
+        }
+        let arn = format!("arn:aws:iot:{region}:{account}:cert/{id}");
+        self.created.insert((now, id.clone()));
         self.certificates.insert(
-            id.into(),
+            id,
             Certificate {
-                arn: format!("arn:aws:iot:{region}:{account}:cert/{id}"),
+                arn,
                 pem,
                 issuer_id: Some(ca_id),
                 account: account.into(),
                 region: region.into(),
-                status: Status::PendingActivation,
+                status,
                 created: now,
                 updated: now,
                 version: 1,
@@ -129,7 +222,7 @@ impl Store {
                 tags: Default::default(),
             },
         );
-        Some(event)
+        Ok(())
     }
 }
 

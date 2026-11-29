@@ -871,17 +871,37 @@ impl Broker {
         ca_id: &str,
         der: &[u8],
         domain: Option<&mqx_iot::domains::Binding>,
+        provisioning: Option<&mqx_iot::provisioning::Service>,
     ) -> Result<(), BrokerError> {
         self.submit(Command::IotJitr(
-            Box::new(mqx_iot::certificates::jitr::Attempt {
-                ca_id: ca_id.into(),
-                leaf_der: der.into(),
-            }),
+            Box::new(mqx_iot::certificates::jitr::Attempt::new(
+                ca_id,
+                der,
+                provisioning,
+            )),
             domain.cloned().map(Box::new),
             self.now(),
         ))
         .await?;
         Ok(())
+    }
+
+    pub fn iot_jitp_passing_role(
+        &self,
+        request: &mqx_iot::Request,
+    ) -> Result<Option<String>, mqx_iot::Response> {
+        if *self.0.shutdown.borrow()
+            || matches!(&self.0.log, Log::Replicated(log) if !log.iot_has_lease())
+        {
+            return Err(mqx_iot::Response::error(
+                503,
+                "ServiceUnavailableException",
+                "AWS IoT state is unavailable",
+            ));
+        }
+        self.read_state(|state| {
+            mqx_iot::provisioning::jitp_passing_role(state.iot.as_deref(), request)
+        })
     }
 
     /// Read settings for a signed UpdateDomainConfiguration request.

@@ -2,9 +2,11 @@
 
 MQExtended implements the [AWS IoT Fleet Provisioning MQTT API](https://docs.aws.amazon.com/iot/latest/developerguide/fleet-provision-api.html) and the signed REST APIs for template and version management, `CreateProvisioningClaim`, and `RegisterThing`. By default both provisioning flows use your local CA and registry. Neither needs an AWS account or assumes an AWS role. You can configure an optional [certificate-provider override](aws-iot-certificate-provider.md) for `CreateCertificateFromCsr` on MQTT only; generated keys and certificate operations on HTTPS still use the local CA.
 
+[Just-in-time provisioning (JITP)](aws-iot-ca.md#automatic-provisioning-jitp) reuses the configured roles and the template engine on a pinned direct mTLS CA listener. JITP enrolls a device's pre-issued certificate, and does not require the local signing `ca` or a bootstrap certificate.
+
 ## Configure trust and scope
 
-1. Set up the [AWS IoT HTTPS endpoint](aws-iot-endpoint.md). Configure a dedicated device signing `ca` and a TCP MQTT TLS listener with `aws_iot_certificate: true`, `require_certificate: true`, and a trust store that includes the signing CA. Bootstrap is not available on ordinary MQTT, WSS, custom-authorizer, PROXY, domain-bound, or just-in-time registration listeners.
+1. For fleet provisioning, set up the [AWS IoT HTTPS endpoint](aws-iot-endpoint.md). Configure a dedicated device signing `ca` and a TCP MQTT TLS listener with `aws_iot_certificate: true`, `require_certificate: true`, and a trust store that includes the signing CA. Bootstrap is not available on ordinary MQTT, WSS, custom-authorizer, PROXY, domain-bound, or just-in-time enrollment listeners.
 2. In the endpoint JSON, add explicit local provisioning roles. The ARN is a label for this configuration, not a credential. The role permits creation of new thing names within its prefix and attachment of only the listed, already existing local policies, thing types and thing groups. Include each allowed group's ancestors in `thing_groups` when using a hierarchy. Give device operators permission to select templates, not to edit their policies or the operator configuration.
 
    ```json
@@ -71,7 +73,7 @@ aws_local iot create-provisioning-template-version --template-name factory \
   --template-body file://factory.json --set-as-default
 ```
 
-Templates are disabled unless you enable them. Changing the default version takes effect on the next enrollment; deleting a template does not remove devices provisioned with it. A template can have five versions, and you cannot delete the default version directly.
+Templates are disabled unless you enable them. Changing the default version takes effect on the next enrollment; deleting a template does not remove devices provisioned with it. A template can have five versions, and you cannot delete the default version directly. Fleet provisioning uses the default `FLEET_PROVISIONING` type. A `JITP` template cannot be used for a claim or MQTT enrollment, and CA registration cannot select a fleet template.
 
 ## Get a bootstrap certificate
 
@@ -97,6 +99,6 @@ Templates are disabled unless you enable them. Changing the default version take
 - `String` parameters with defaults, literal values, `Ref`, `Fn::Join`, and `Fn::FindInMap` on thing names, attributes and `DeviceConfiguration`. JSON template bodies are limited to 10,240 bytes. MQTT request and response payloads are limited to 64 KiB. Use a new thing name: provisioning does not update an existing thing, reassign an existing attachment, or override groups or attributes.
 - Exactly one thing and one certificate, up to ten policies named by literal `PolicyName`. `ThingTypeName` and names in `ThingGroups` must be literal. Certificate status is `ACTIVE` (default) or `INACTIVE`; an intentionally inactive, successfully attached certificate remains registered but cannot authenticate. The principal relationship may be `EXCLUSIVE_THING` or `NON_EXCLUSIVE_THING`.
 - MQTT templates must use the reserved `AWS::IoT::Certificate::Id` reference. REST `RegisterThing` instead accepts **one** `CertificateId` for an unattached, valid, inactive local certificate, or a `CertificateSigningRequest` for local issuance; both forms use the configured `register_thing_role` and return public certificate PEM and resource ARNs.
-- JITP/JITR, pre-provisioning hooks, inline policy creation, certificate/CA PEM in a provisioning template, billing groups, package versions, arbitrary functions and override settings are not supported. Requests using them fail rather than partially enrolling a device.
+- Pre-provisioning hooks, inline policy creation, certificate/CA PEM in a provisioning template, billing groups, package versions, arbitrary functions and override settings are not supported. Requests using them fail rather than partially enrolling a device.
 
 The [loopback SDK and MQTT/TLS test](../scripts/test-iot-provisioning-sdk.py) uses the same dependencies as the [SDK smoke test](testing.md) and generates throwaway credentials locally.

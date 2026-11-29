@@ -3,7 +3,7 @@ use openssl::x509::{X509, X509Ref};
 use crate::policy::{Tag, apply_tags, validate_tags};
 
 use super::{
-    BTreeMap, BTreeSet, Deserialize, Request, Response, Serialize, Status, Store, Validity, Value,
+    BTreeMap, BTreeSet, Deserialize, Request, Response, Serialize, Status, Store, Validity,
     boolean,
     crypto::{Leaf, RegisteredCa, read_ca, read_device, read_proof, verify_registered_child},
     invalid, invalid_certificate, json, json_body, json_response, list_params, no_body, not_found,
@@ -53,6 +53,8 @@ struct Authority {
     tags: BTreeMap<String, String>,
     #[serde(default)]
     auto_registration: bool,
+    #[serde(default)]
+    registration_config: Option<RegistrationConfig>,
 }
 
 impl Authority {
@@ -71,6 +73,50 @@ pub(super) struct Authorities {
     registration_codes: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub(crate) enum RegistrationConfig {
+    Named {
+        template_name: String,
+    },
+    Inline {
+        role_arn: String,
+        template_body: String,
+    },
+}
+
+// Keep field names in compact MessagePack snapshots as well as on the wire:
+// an untagged object cannot be recovered from a positional sequence.
+impl Serialize for RegistrationConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Named { template_name } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("templateName", template_name)?;
+                map.end()
+            }
+            Self::Inline {
+                role_arn,
+                template_body,
+            } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("roleArn", role_arn)?;
+                map.serialize_entry("templateBody", template_body)?;
+                map.end()
+            }
+        }
+    }
+}
+
+pub(crate) fn registration_config(r: &Request) -> Result<Option<RegistrationConfig>, Response> {
+    match r.action.as_str() {
+        "RegisterCACertificate" => Ok(register_params(r)?.2.registration_config),
+        "UpdateCACertificate" => Ok(update_params(r)?.2.registration_config),
+        _ => Ok(None),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RegisterCaBody {
@@ -78,7 +124,7 @@ struct RegisterCaBody {
     verification_certificate: Option<String>,
     #[serde(default)]
     certificate_mode: Mode,
-    registration_config: Option<Value>,
+    registration_config: Option<RegistrationConfig>,
     #[serde(default)]
     tags: Vec<Tag>,
 }
@@ -94,7 +140,7 @@ struct RegisterDeviceBody {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateBody {
-    registration_config: Option<Value>,
+    registration_config: Option<RegistrationConfig>,
     #[serde(default)]
     remove_auto_registration: bool,
 }
@@ -168,12 +214,22 @@ pub(super) fn prepare(r: &mut Request) -> Result<(), Response> {
 
 impl Store {
     pub(super) fn apply_ca(&mut self, r: &Request) -> Result<Response, Response> {
+        self.apply_ca_with(r, |_| {
+            Err(invalid("JITP requires an authorized local role"))
+        })
+    }
+
+    pub(crate) fn apply_ca_with(
+        &mut self,
+        r: &Request,
+        authorize: impl FnOnce(&RegistrationConfig) -> Result<(), Response>,
+    ) -> Result<Response, Response> {
         match r.action.as_str() {
             "GetRegistrationCode" => self.authorities.get_code(r),
             "DeleteRegistrationCode" => self.authorities.delete_code(r),
-            "RegisterCACertificate" => self.authorities.register(r),
+            "RegisterCACertificate" => self.authorities.register(r, authorize),
             "DescribeCACertificate" => self.authorities.describe(r),
-            "UpdateCACertificate" => self.authorities.update(r),
+            "UpdateCACertificate" => self.authorities.update(r, authorize),
             "ListCACertificates" => self.authorities.list(r),
             "DeleteCACertificate" => {
                 let id = request_id(r)?;
@@ -257,8 +313,15 @@ impl Authorities {
         Ok(Response::empty(200))
     }
 
-    fn register(&mut self, r: &Request) -> Result<Response, Response> {
+    fn register(
+        &mut self,
+        r: &Request,
+        authorize: impl FnOnce(&RegistrationConfig) -> Result<(), Response>,
+    ) -> Result<Response, Response> {
         let (status, auto_registration, body) = register_params(r)?;
+        if let Some(config) = &body.registration_config {
+            authorize(config)?;
+        }
         let authority = validate_ca(&body.ca_certificate, r.now)?;
         if let Some(pem) = body.verification_certificate.as_deref() {
             let claimed_code = proof(pem, &authority, r.now)?;
@@ -312,6 +375,7 @@ impl Authorities {
                 mode: body.certificate_mode,
                 status,
                 auto_registration,
+                registration_config: body.registration_config,
                 created: r.now,
                 updated: r.now,
                 version: 1,
@@ -348,6 +412,8 @@ impl Authorities {
         #[serde(rename_all = "camelCase")]
         struct Reply<'a> {
             certificate_description: Description<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            registration_config: Option<&'a RegistrationConfig>,
         }
         Ok(json_response(&Reply {
             certificate_description: Description {
@@ -364,12 +430,20 @@ impl Authorities {
                     "DISABLE"
                 },
             },
+            registration_config: record.registration_config.as_ref(),
         }))
     }
 
-    fn update(&mut self, r: &Request) -> Result<Response, Response> {
+    fn update(
+        &mut self,
+        r: &Request,
+        authorize: impl FnOnce(&RegistrationConfig) -> Result<(), Response>,
+    ) -> Result<Response, Response> {
         let id = request_id(r)?;
-        let (status, auto_registration) = update_params(r)?;
+        let (status, auto_registration, body) = update_params(r)?;
+        if let Some(config) = &body.registration_config {
+            authorize(config)?;
+        }
         let record = self
             .rows
             .get_mut(id)
@@ -379,10 +453,18 @@ impl Authorities {
             return Err(invalid("the CA certificate is not currently valid"));
         }
         let changed = status.is_some_and(|status| status != record.status)
-            || auto_registration.is_some_and(|enabled| enabled != record.auto_registration);
+            || auto_registration.is_some_and(|enabled| enabled != record.auto_registration)
+            || body
+                .registration_config
+                .as_ref()
+                .is_some_and(|config| record.registration_config.as_ref() != Some(config))
+            || (body.remove_auto_registration && record.registration_config.is_some());
         if changed {
             record.status = status.unwrap_or(record.status);
             record.auto_registration = auto_registration.unwrap_or(record.auto_registration);
+            if body.remove_auto_registration || body.registration_config.is_some() {
+                record.registration_config = body.registration_config;
+            }
             record.updated = record.updated.max(r.now);
             record.version = record.version.saturating_add(1);
         }
@@ -416,10 +498,16 @@ impl Authorities {
     fn list(&self, r: &Request) -> Result<Response, Response> {
         no_body(r)?;
         let page = list_params(r)?;
-        // There are no CA-to-JITP-template associations without a trusted JITP path.
-        let matched = !r.query.contains_key("templateName");
+        let template = r.query.get("templateName");
         Ok(page.response(&self.created, |(_, id)| {
-            let ca = self.rows.get(id).filter(|ca| matched && ca.in_scope(r))?;
+            let ca = self.rows.get(id).filter(|ca| {
+                ca.in_scope(r) && template.is_none_or(|name| {
+                    matches!(
+                        &ca.registration_config,
+                        Some(RegistrationConfig::Named { template_name }) if template_name == name
+                    )
+                })
+            })?;
             Some(CaSummary::new(id, ca))
         }))
     }
@@ -476,6 +564,10 @@ impl Authorities {
 }
 
 impl Authorities {
+    pub(super) fn registration(&self, id: &str) -> Option<&RegistrationConfig> {
+        self.rows.get(id)?.registration_config.as_ref()
+    }
+
     pub(super) fn jitr_eligible(&self, id: &str, region: &str, account: &str, now: u64) -> bool {
         self.rows.get(id).is_some_and(|ca| {
             ca.region == region
@@ -528,9 +620,6 @@ fn register_params(r: &Request) -> Result<(CaStatus, bool, RegisterCaBody), Resp
     let active = boolean(r, "setAsActive")?;
     let body: RegisterCaBody = json_body(r)?;
     let auto_registration = boolean(r, "allowAutoRegistration")?;
-    if body.registration_config.is_some() {
-        return Err(jitp_unavailable());
-    }
     if (body.certificate_mode == Mode::Default) != body.verification_certificate.is_some() {
         return Err(invalid(
             "DEFAULT requires a verificationCertificate; SNI_ONLY forbids it",
@@ -547,15 +636,17 @@ fn register_params(r: &Request) -> Result<(CaStatus, bool, RegisterCaBody), Resp
     ))
 }
 
-fn update_params(r: &Request) -> Result<(Option<CaStatus>, Option<bool>), Response> {
+fn update_params(r: &Request) -> Result<(Option<CaStatus>, Option<bool>, UpdateBody), Response> {
     validate_queries(r, &["newStatus", "newAutoRegistrationStatus"])?;
     let body: UpdateBody = if r.body.is_empty() {
         UpdateBody::default()
     } else {
         json_body(r)?
     };
-    if body.registration_config.is_some() {
-        return Err(jitp_unavailable());
+    if body.registration_config.is_some() && body.remove_auto_registration {
+        return Err(invalid(
+            "cannot set and remove CA registration configuration together",
+        ));
     }
     let auto_registration = match r.query.get("newAutoRegistrationStatus").map(String::as_str) {
         Some("ENABLE") if body.remove_auto_registration => {
@@ -571,11 +662,11 @@ fn update_params(r: &Request) -> Result<(Option<CaStatus>, Option<bool>), Respon
     let status = match r.query.get("newStatus").map(String::as_str) {
         Some("ACTIVE") => Some(CaStatus::Active),
         Some("INACTIVE") => Some(CaStatus::Inactive),
-        None if auto_registration.is_some() => None,
+        None if auto_registration.is_some() || body.registration_config.is_some() => None,
         None => return Err(invalid("no CA update was specified")),
         _ => return Err(invalid("invalid CA certificate status")),
     };
-    Ok((status, auto_registration))
+    Ok((status, auto_registration, body))
 }
 
 fn device_params(r: &Request) -> Result<(Status, RegisterDeviceBody), Response> {
@@ -631,12 +722,6 @@ fn proof(pem: &str, authority: &RegisteredCa, now: u64) -> Result<String, Respon
         ));
     }
     Ok(code)
-}
-
-fn jitp_unavailable() -> Response {
-    invalid(
-        "registrationConfig (roleArn, templateBody, templateName) requires JITP, which is unsupported",
-    )
 }
 
 fn registration_error(message: &str) -> Response {

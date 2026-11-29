@@ -1012,10 +1012,12 @@ impl Namespace {
         }
         copy_iot_headers(action, headers, &mut query)?;
         let request = self.broker_request(action, path, query, body, now)?;
-        let resource = mqx_iot::request_resource(&request)?;
+        let resources = mqx_iot::request_resources(&request)?;
         let include_socket_information =
             action == "GetConnection" && mqx_iot::get_connection_socket_information(&request)?;
-        if !principal.allows("iot", operation, &resource, include_socket_information) {
+        if !resources.all_allowed(|resource| {
+            principal.allows("iot", operation, resource, include_socket_information)
+        }) {
             if action == "GetConnection" {
                 return Err(IotResponse::error(
                     403,
@@ -1031,7 +1033,8 @@ impl Namespace {
         // GetConnection evaluates its signed query condition in the committed state.
         if action != "GetConnection"
             && principal.policy_target.as_ref().is_some_and(|target| {
-                !broker.iot_allows(target, &format!("iot:{operation}"), &resource)
+                let action = format!("iot:{operation}");
+                !resources.all_allowed(|resource| broker.iot_allows(target, &action, resource))
             })
         {
             return Err(denied());
@@ -1080,6 +1083,23 @@ impl Namespace {
         };
         if role.is_some_and(|role| !principal.allows_pass_role(&role)) {
             return Err(denied());
+        }
+        if matches!(action, "RegisterCACertificate" | "UpdateCACertificate")
+            && let Some(role) = broker.iot_jitp_passing_role(&request)?
+        {
+            if !principal.allows_pass_role(&role) {
+                return Err(denied());
+            }
+            return crate::iot_provisioning::commit(
+                self.fleet_provisioning.as_ref(),
+                broker,
+                request,
+                principal.policy_target.clone(),
+                Some(role),
+                BROKER_TIMEOUT,
+            )
+            .await
+            .map(http_response);
         }
         domains::validate_request(&request, &self.domain_bindings, |name| {
             broker.iot_domain_binding(name)
@@ -1142,6 +1162,7 @@ impl Namespace {
                 broker,
                 request,
                 policy_target,
+                None,
                 BROKER_TIMEOUT,
             )
             .await;

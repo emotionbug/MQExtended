@@ -31,4 +31,4 @@ Jobs monitoring events describe committed job or execution transitions. They are
 
 `POLICY`, `CERTIFICATE`, and `CA_CERTIFICATE` are not configurable through this API. Enabling any of them rejects the entire update; they always read as disabled here.
 
-The local registry limits are 16,384 things, 4,096 thing types, 4,096 static thing groups, 1,024 direct members per group, and a shared 64 MiB for raw attribute and tag keys and values. These limits apply even when events are disabled. Deleting a leaf group removes its direct memberships in the same operation, so the direct-member limit also bounds the resulting membership events.
+The local registry limits are 16,384 things, 4,096 thing types, 4,096 static thing groups, 1,024 direct members per static group, and 20,000 billing groups. Attribute and tag data and billing-group descriptions share a 64 MiB budget. These limits apply even when events are disabled. Deleting a leaf thing group removes its direct memberships in the same operation, so the direct-member limit also bounds the resulting membership events. Billing groups do not emit static thing-group events.

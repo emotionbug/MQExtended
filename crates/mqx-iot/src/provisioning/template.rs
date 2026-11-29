@@ -1,15 +1,40 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use openssl::{nid::Nid, x509::X509Ref};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
     Result, Role, arn, conflict, denied, internal, invalid, missing, valid_id, valid_name,
 };
-use crate::{Event, Request, Response, certificates::Issued};
+use crate::{
+    Event, Request, Response,
+    certificates::{Issued, jitr::Verified},
+};
 
 const CERTIFICATE_ID: &str = "AWS::IoT::Certificate::Id";
 const MAX_DOCUMENT: usize = 10240;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum Kind {
+    #[default]
+    FleetProvisioning,
+    Jitp,
+}
+
+fn subject_field(name: &str) -> Option<Nid> {
+    Some(match name.strip_prefix("AWS::IoT::Certificate::")? {
+        "Country" => Nid::COUNTRYNAME,
+        "Organization" => Nid::ORGANIZATIONNAME,
+        "OrganizationalUnit" => Nid::ORGANIZATIONALUNITNAME,
+        "DistinguishedNameQualifier" => Nid::DNQUALIFIER,
+        "StateName" => Nid::STATEORPROVINCENAME,
+        "CommonName" => Nid::COMMONNAME,
+        "SerialNumber" => Nid::SERIALNUMBER,
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
@@ -125,12 +150,13 @@ pub(super) enum Source<'a> {
     Pending(&'a str),
     Existing(&'a str),
     Issued(Issued),
+    Jitp(Verified),
 }
 
 pub(super) fn check_parameters(values: &BTreeMap<String, String>) -> Result<()> {
     if values.len() > 48
         || values.iter().any(|(key, val)| {
-            !valid_name(key, 64) && key != CERTIFICATE_ID
+            !valid_name(key, 64) && key != CERTIFICATE_ID && subject_field(key).is_none()
                 || val.len() > 16 * 1024
                 || val.contains('\0')
         })
@@ -141,7 +167,7 @@ pub(super) fn check_parameters(values: &BTreeMap<String, String>) -> Result<()> 
 }
 
 impl Document {
-    pub(super) fn parse(body: &str, fleet: bool) -> Result<Self> {
+    pub(super) fn parse(body: &str, kind: Option<Kind>) -> Result<Self> {
         if body.len() > MAX_DOCUMENT {
             return Err(invalid("Provisioning template exceeds 10240 bytes"));
         }
@@ -151,14 +177,15 @@ impl Document {
             || doc.resources.len() > 12
             || doc.device_configuration.len() > 32
             || !doc.resources.keys().all(|s| valid_name(s, 64))
-            || !doc
-                .parameters
-                .keys()
-                .all(|s| valid_name(s, 64) || fleet && s == CERTIFICATE_ID)
-            || doc
-                .parameters
-                .get(CERTIFICATE_ID)
-                .is_some_and(|p| p.default.is_some())
+            || !doc.parameters.iter().all(|(name, param)| match kind {
+                Some(Kind::Jitp) => {
+                    (name == CERTIFICATE_ID || subject_field(name).is_some())
+                        && param.default.is_none()
+                }
+                Some(Kind::FleetProvisioning) if name == CERTIFICATE_ID => param.default.is_none(),
+                _ => valid_name(name, 64),
+            })
+            || kind == Some(Kind::Jitp) && !doc.device_configuration.is_empty()
             || doc.device_configuration.keys().any(|k| !valid_name(k, 64))
         {
             return Err(invalid(
@@ -174,23 +201,51 @@ impl Document {
         match (
             &certificate.certificate_id,
             &certificate.certificate_signing_request,
-            fleet,
+            kind,
         ) {
-            (Some(Text::Expression(Expression::Ref(r))), None, true) if r == CERTIFICATE_ID => {}
-            (Some(_), None, false) | (None, Some(_), false) => {}
+            (Some(Text::Expression(Expression::Ref(r))), None, Some(kind))
+                if r == CERTIFICATE_ID
+                    && (kind != Kind::Jitp || doc.parameters.contains_key(CERTIFICATE_ID)) => {}
+            (Some(_), None, None) | (None, Some(_), None) => {}
             _ => {
                 return Err(invalid(
-                    "Fleet templates require CertificateId referencing AWS::IoT::Certificate::Id; RegisterThing requires one CertificateId or CertificateSigningRequest",
+                    "Device enrollment templates require a certificate ID reference; RegisterThing requires one CertificateId or CertificateSigningRequest",
                 ));
             }
         }
         if !(certificate.status.eq_ignore_ascii_case("ACTIVE")
-            || certificate.status.eq_ignore_ascii_case("INACTIVE"))
+            || kind != Some(Kind::Jitp) && certificate.status.eq_ignore_ascii_case("INACTIVE"))
         {
+            if kind == Some(Kind::Jitp) {
+                return Err(invalid("JITP requires an ACTIVE certificate"));
+            }
             return Err(invalid("Certificate status must be ACTIVE or INACTIVE"));
         }
         doc.visit_text(thing, certificate, |text| doc.check_text(text, 0))?;
         Ok(doc)
+    }
+
+    pub(super) fn jitp_parameters(&self, leaf: &X509Ref) -> Result<BTreeMap<String, String>> {
+        let subject = leaf.subject_name();
+        let mut values = BTreeMap::new();
+        for name in self
+            .parameters
+            .keys()
+            .filter(|name| *name != CERTIFICATE_ID)
+        {
+            let field = subject_field(name).ok_or_else(internal)?;
+            let mut entries = subject.entries_by_nid(field);
+            let value = entries
+                .next()
+                .and_then(|entry| entry.data().to_string().ok())
+                .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+                .ok_or_else(|| invalid("Missing or invalid JITP certificate subject field"))?;
+            if entries.next().is_some() {
+                return Err(invalid("Ambiguous JITP certificate subject field"));
+            }
+            values.insert(name.clone(), value);
+        }
+        Ok(values)
     }
 
     fn resources(&self) -> Result<(&Thing, &Certificate)> {
@@ -437,11 +492,20 @@ impl Plan {
         role: &Role,
         registry: &crate::registry::Store,
     ) -> Result<()> {
+        self.check_group_scope(role, registry, |_| true)
+    }
+
+    pub(super) fn check_group_scope(
+        &self,
+        role: &Role,
+        registry: &crate::registry::Store,
+        mut allows: impl FnMut(&str) -> bool,
+    ) -> Result<()> {
         for group in &self.groups {
             let parents = registry.group_ancestors(group).ok_or_else(missing)?;
-            if parents
-                .iter()
-                .any(|name| !role.thing_groups.contains(*name))
+            if std::iter::once(group.as_str())
+                .chain(parents)
+                .any(|name| !role.thing_groups.contains(name) || !allows(name))
             {
                 return Err(denied());
             }
@@ -473,6 +537,7 @@ impl crate::Store {
         let cert_id = match &source {
             Source::Pending(id) | Source::Existing(id) => (*id).to_owned(),
             Source::Issued(issued) => issued.id()?,
+            Source::Jitp(verified) => verified.id().to_owned(),
         };
         let principal = arn(&context.region, &context.account, "cert", &cert_id);
         if self.policy.has_attachments(&principal)
@@ -481,12 +546,19 @@ impl crate::Store {
         {
             return Err(denied());
         }
-        let public_pem = match &source {
-            Source::Pending(id) => self.certificates.validate_enrollment(context, id, true)?,
-            Source::Existing(id) => self.certificates.validate_enrollment(context, id, false)?,
-            Source::Issued(public) => public.pem(),
+        let certificate = match &source {
+            Source::Pending(id) => {
+                self.certificates.validate_enrollment(context, id, true)?;
+                None
+            }
+            Source::Existing(id) => Some(
+                self.certificates
+                    .validate_enrollment(context, id, false)?
+                    .to_owned(),
+            ),
+            Source::Issued(public) => Some(public.pem().to_owned()),
+            Source::Jitp(_) => None,
         };
-        let certificate = (!context.mqtt).then(|| public_pem.to_owned());
         let mut request = Request {
             action: "CreateThing".into(), path: vec!["things".into(), plan.name.clone()],
             query: BTreeMap::new(), body: serde_json::to_vec(&json!({"thingTypeName": plan.kind, "attributePayload": {"attributes": plan.attributes}})).expect("serializable thing"),
@@ -523,6 +595,7 @@ impl crate::Store {
                     self.certificates
                         .insert_enrolled(context, issued, plan.active)?;
                 }
+                Source::Jitp(verified) => self.certificates.insert_jitp(context, verified)?,
             }
             Ok(())
         })();

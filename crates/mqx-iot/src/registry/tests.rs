@@ -1,5 +1,7 @@
 use super::*;
 
+mod billing_groups;
+
 const NOW: u64 = 1_730_000_000;
 
 fn request(method: &str, path: &str, query: &[(&str, &str)], input: Value, now: u64) -> Request {
@@ -114,6 +116,26 @@ fn routes_match_the_sdk_control_plane_without_matching_other_services() {
             "PUT",
             "/thing-groups/updateThingGroupsForThing",
             "UpdateThingGroupsForThing",
+        ),
+        ("POST", "/billing-groups/a:b", "CreateBillingGroup"),
+        ("GET", "/billing-groups/a:b", "DescribeBillingGroup"),
+        ("PATCH", "/billing-groups/a:b", "UpdateBillingGroup"),
+        ("DELETE", "/billing-groups/a:b", "DeleteBillingGroup"),
+        ("GET", "/billing-groups", "ListBillingGroups"),
+        (
+            "GET",
+            "/billing-groups/a:b/things",
+            "ListThingsInBillingGroup",
+        ),
+        (
+            "PUT",
+            "/billing-groups/addThingToBillingGroup",
+            "AddThingToBillingGroup",
+        ),
+        (
+            "PUT",
+            "/billing-groups/removeThingFromBillingGroup",
+            "RemoveThingFromBillingGroup",
         ),
         ("GET", "/tags", "ListTagsForResource"),
         ("POST", "/tags", "TagResource"),

@@ -67,15 +67,20 @@ impl State {
         let Some((region, account)) = self.config.iot.as_ref() else {
             return;
         };
-        let Some(event) = self
-            .iot
-            .as_mut()
-            .and_then(|store| store.apply_jitr(attempt, domain, now.as_secs(), region, account))
-        else {
+        let mut events = Vec::new();
+        if !self.iot.as_mut().is_some_and(|store| {
+            store.apply_jitr(
+                attempt,
+                domain,
+                now.as_secs(),
+                (region, account),
+                &mut events,
+            )
+        }) {
             return;
-        };
+        }
         self.persistence_changes += 1;
-        self.publish_iot_events([event], VerdictContext::new(now), effects, true);
+        self.publish_iot_events(events, VerdictContext::new(now), effects, true);
     }
 
     pub(crate) fn iot_delivery_allowed(
@@ -146,16 +151,18 @@ impl State {
             false
         };
         if let Some(target) = policy_target {
-            let resource = match mqx_iot::request_resource(&request) {
-                Ok(arn) => arn,
+            let resources = match mqx_iot::request_resources(&request) {
+                Ok(resources) => resources,
                 Err(error) => return error,
             };
             if self.iot.as_ref().is_none_or(|store| {
                 if request.action == "GetConnection" {
-                    !store.allows_get_connection(target, &resource, include_socket_information)
+                    !resources.all_allowed(|resource| {
+                        store.allows_get_connection(target, resource, include_socket_information)
+                    })
                 } else {
                     let action = format!("iot:{}", mqx_iot::iam_operation(&request.action));
-                    !store.allows(target, &action, &resource)
+                    !resources.all_allowed(|resource| store.allows(target, &action, resource))
                 }
             }) {
                 if request.action == "GetConnection" {
