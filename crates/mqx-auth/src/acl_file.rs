@@ -3,7 +3,7 @@
 //! Parsing mirrors `plugins/acl-file/acl_parse.c` and checking mirrors
 //! `plugins/acl-file/acl_check.c` from Mosquitto 2.1.4.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use mqx_topic::{matches, matches_with_pattern, validate_topic_filter};
@@ -35,6 +35,7 @@ struct Entry {
     topic: Box<str>,
     prefix_len: usize,
     access: u8,
+    requires_username: bool,
 }
 
 impl Entry {
@@ -46,7 +47,12 @@ impl Entry {
 #[derive(Debug, Clone, Default)]
 struct TopicRules {
     exact: HashMap<Box<str>, u8>,
-    wildcards: Vec<Entry>,
+    wildcards: Filters,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Filters {
+    entries: Vec<Entry>,
     // Contiguous ranges of filters with the same literal prefix length.
     groups: Vec<std::ops::Range<usize>>,
 }
@@ -56,10 +62,11 @@ impl TopicRules {
         if let Some(wildcard) = topic.find(['+', '#']) {
             // A validated wildcard occupies a whole level. Omit its preceding
             // slash so the parent topic itself is a candidate for `a/#`.
-            self.wildcards.push(Entry {
+            self.wildcards.entries.push(Entry {
                 topic: topic.into(),
                 prefix_len: wildcard.saturating_sub(1),
                 access,
+                requires_username: false,
             });
         } else if let Some(previous) = self.exact.get_mut(topic) {
             *previous = if access == ACL_DENY || *previous == ACL_DENY {
@@ -72,55 +79,56 @@ impl TopicRules {
         }
     }
 
+    fn check(&self, topic: &str, wanted: u8) -> Option<bool> {
+        let topic = topic.split_once('\0').map_or(topic, |(prefix, _)| prefix);
+        let allowed = match self.exact.get(topic) {
+            Some(&ACL_DENY) => return Some(false),
+            Some(access) => access & wanted != 0,
+            None => false,
+        };
+        self.wildcards
+            .check(topic, wanted, |entry| {
+                matches(&entry.topic, topic).unwrap_or(false)
+            })
+            .or(allowed.then_some(true))
+    }
+}
+
+impl Filters {
     fn index(&mut self) {
         // For a few filters, scanning in deny-first order is cheaper than
         // allocating and searching an index for each user.
-        if self.wildcards.len() <= 8 {
-            self.wildcards.sort_unstable_by_key(|entry| entry.access);
+        if self.entries.len() <= 8 {
+            self.entries.sort_unstable_by_key(|entry| entry.access);
             return;
         }
         // Keep each filter once. A binary search selects the matching range
         // without allocating a map and a list for each distinct prefix.
-        self.wildcards.sort_unstable_by(|a, b| {
+        self.entries.sort_unstable_by(|a, b| {
             (a.prefix_len, a.prefix(), a.access).cmp(&(b.prefix_len, b.prefix(), b.access))
         });
         let mut start = 0;
-        for group in self.wildcards.chunk_by(|a, b| a.prefix_len == b.prefix_len) {
+        for group in self.entries.chunk_by(|a, b| a.prefix_len == b.prefix_len) {
             let end = start + group.len();
             self.groups.push(start..end);
             start = end;
         }
     }
 
-    fn check(&self, topic: &str, wanted: u8) -> Option<bool> {
-        let topic = if self.exact.is_empty() && self.groups.is_empty() {
-            topic // The Mosquitto matcher stops at NUL itself.
-        } else {
-            topic.split_once('\0').map_or(topic, |(prefix, _)| prefix)
-        };
-        let mut allowed = match self.exact.get(topic) {
-            Some(&ACL_DENY) => return Some(false),
-            Some(access) => access & wanted != 0,
-            None => false,
-        };
+    fn check(&self, topic: &str, wanted: u8, matches: impl Fn(&Entry) -> bool) -> Option<bool> {
         let decision = |entry: &Entry| {
             let deny = entry.access == ACL_DENY;
-            ((deny || entry.access & wanted != 0) && matches(&entry.topic, topic).unwrap_or(false))
-                .then_some(!deny)
+            ((deny || entry.access & wanted != 0) && matches(entry)).then_some(!deny)
         };
         if self.groups.is_empty() {
-            return self
-                .wildcards
-                .iter()
-                .find_map(decision)
-                .or(allowed.then_some(true));
+            return self.entries.iter().find_map(decision);
         }
-
+        let mut allowed = false;
         // acl_parse.c: acl__add_to_user puts all denies before all grants,
         // including across repeated user sections. Check every matching
         // prefix for denies even if a different prefix already granted access.
         for range in &self.groups {
-            let group = &self.wildcards[range.clone()];
+            let group = &self.entries[range.clone()];
             let len = group[0].prefix_len;
             if len > topic.len() {
                 break;
@@ -139,15 +147,6 @@ impl TopicRules {
         }
         allowed.then_some(true)
     }
-}
-
-#[derive(Debug, Clone)]
-struct PatternEntry {
-    topic: String,
-    access: u8,
-    /// Number of `%u` occurrences (`ucount`); such patterns are skipped for
-    /// clients without a username.
-    username_refs: usize,
 }
 
 /// Non-fatal findings Mosquitto logs as warnings while loading.
@@ -185,7 +184,7 @@ pub struct AclFile {
     anonymous: TopicRules,
     /// Keyed by raw bytes: Mosquitto does not require the file to be UTF-8.
     users: HashMap<Vec<u8>, TopicRules>,
-    patterns: VecDeque<PatternEntry>,
+    patterns: Filters,
     warnings: Vec<AclWarning>,
 }
 
@@ -262,24 +261,26 @@ impl AclFile {
                             acl.anonymous.add(topic, access);
                         }
                     } else {
-                        let username_refs = count(topic, "%u");
-                        if username_refs == 0 && count(topic, "%c") == 0 {
+                        // acl__add_pattern counts %u even within literal levels.
+                        let requires_username = topic.contains("%u");
+                        if !requires_username && !topic.contains("%c") {
                             acl.warnings.push(AclWarning::PatternWithoutSubstitution {
                                 line: line_no,
                                 topic: topic.to_owned(),
                             });
                         }
-                        let entry = PatternEntry {
-                            topic: topic.to_owned(),
+                        let prefix_len = topic
+                            .split('/')
+                            .take_while(|level| !matches!(*level, "%c" | "%u" | "+" | "#"))
+                            .map(|level| level.len() + 1)
+                            .sum::<usize>()
+                            .saturating_sub(1);
+                        acl.patterns.entries.push(Entry {
+                            topic: topic.into(),
+                            prefix_len,
                             access,
-                            username_refs,
-                        };
-                        // acl_parse.c: acl__add_pattern prepends denies.
-                        if access == ACL_DENY {
-                            acl.patterns.push_front(entry);
-                        } else {
-                            acl.patterns.push_back(entry);
-                        }
+                            requires_username,
+                        });
                     }
                 }
                 b"user" => {
@@ -292,9 +293,10 @@ impl AclFile {
                 _ => return Err(AclFileError::InvalidLine { line: line_no }),
             }
         }
-        acl.anonymous.index();
+        acl.patterns.index();
+        acl.anonymous.wildcards.index();
         for rules in acl.users.values_mut() {
-            rules.index();
+            rules.wildcards.index();
         }
         Ok(acl)
     }
@@ -330,33 +332,22 @@ impl AclFile {
             return allowed;
         }
 
-        if !self.patterns.is_empty() {
-            // A username or client id containing a wildcard could otherwise
-            // widen a pattern to other clients' topics.
-            let dangerous = |s: &str| s.contains(['+', '#']);
-            if username.is_some_and(dangerous) || dangerous(client_id) {
-                return false;
-            }
+        if self.patterns.entries.is_empty() {
+            return false;
         }
-
-        for pattern in &self.patterns {
-            if pattern.username_refs > 0 && username.is_none() {
-                continue;
-            }
-            match matches_with_pattern(&pattern.topic, topic, Some(client_id), username) {
-                Err(_) => return false,
-                Ok(true) => {
-                    if pattern.access == ACL_DENY {
-                        return false;
-                    }
-                    if pattern.access & wanted != 0 {
-                        return true;
-                    }
-                }
-                Ok(false) => {}
-            }
+        // A wildcard in a principal must never widen a pattern.
+        let dangerous = |s: &str| s.contains(['+', '#']);
+        if username.is_some_and(dangerous) || dangerous(client_id) {
+            return false;
         }
-        false
+        let topic = topic.split_once('\0').map_or(topic, |(prefix, _)| prefix);
+        self.patterns
+            .check(topic, wanted, |entry| {
+                (!entry.requires_username || username.is_some())
+                    && matches_with_pattern(&entry.topic, topic, Some(client_id), username)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -368,11 +359,6 @@ fn parse_access(word: &[u8]) -> Option<u8> {
         b"deny" => Some(ACL_DENY),
         _ => None,
     }
-}
-
-/// Non-overlapping occurrences, like the `strstr` loops in `acl__add_pattern`.
-fn count(haystack: &str, needle: &str) -> usize {
-    haystack.matches(needle).count()
 }
 
 #[cfg(test)]
@@ -438,13 +424,7 @@ mod tests {
         assert!(a.check("c", Some("john doe"), "one", Read));
         assert!(!a.check("c", Some("john doe"), "first", Read));
         assert!(!a.check("c", Some("john doe"), "second", Write));
-        assert_eq!(
-            a.patterns
-                .iter()
-                .map(|entry| entry.topic.as_str())
-                .collect::<Vec<_>>(),
-            ["p/%u/second", "p/%u/first", "p/%u/#", "p/%u/#"]
-        );
+        assert!(!a.check("c", Some("john doe"), "p/john doe/second", Write));
         assert!(a.check("c", Some("john doe"), "one", Write));
         assert!(a.check("c", Some("john doe"), "p/john doe/other", Write));
         assert!(!a.check("c", Some("john doe"), "p/john doe/first", Read));

@@ -175,29 +175,53 @@ fn query(
     let username = &username as &dyn ToSql;
     let all: [&dyn ToSql; 2] = [username, &access];
     let mut args = &all[..if access.is_some() { 2 } else { 1 }];
+    // Cache the compiled program, not its rows or authorization decision.
+    // Keep the driver's statement-by-statement argument binding for batches.
+    let single = sql.trim().strip_suffix(';').unwrap_or(sql.trim());
+    if !single.contains(';')
+        && single
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("select"))
+    {
+        let mut stmt = conn.prepare_cached(sql).map_err(database_error)?;
+        bind(&mut stmt, &mut args)?;
+        return read_cells(&mut stmt, access);
+    }
     let mut batch = Batch::new(conn, sql);
     let mut last = None;
     // go-sqlite3 sqlite3.go: query prepares and binds each statement, only
     // returning the rows from the last one. Unused positional args are ignored.
     while let Some(mut stmt) = batch.next().map_err(database_error)? {
-        let count = stmt.parameter_count();
-        let Some(bound) = args.get(..count) else {
-            return Err(BackendError::new(format!(
-                "not enough args to execute query: want {count} got {}",
-                args.len()
-            )));
-        };
-        for (i, value) in bound.iter().enumerate() {
-            stmt.raw_bind_parameter(i + 1, *value)
-                .map_err(database_error)?;
-        }
-        args = &args[count..];
+        bind(&mut stmt, &mut args)?;
         last = Some(stmt);
     }
-    let mut cells = Cells::new(access);
-    let Some(mut stmt) = last else {
-        return Ok(cells);
+    match last {
+        Some(mut stmt) => read_cells(&mut stmt, access),
+        None => Ok(Cells::new(access)),
+    }
+}
+
+fn bind(stmt: &mut rusqlite::Statement<'_>, args: &mut &[&dyn ToSql]) -> Result<(), BackendError> {
+    let count = stmt.parameter_count();
+    let Some((bound, remaining)) = args.split_at_checked(count) else {
+        return Err(BackendError::new(format!(
+            "not enough args to execute query: want {count} got {}",
+            args.len()
+        )));
     };
+    for (i, value) in bound.iter().enumerate() {
+        stmt.raw_bind_parameter(i + 1, *value)
+            .map_err(database_error)?;
+    }
+    *args = remaining;
+    Ok(())
+}
+
+fn read_cells(
+    stmt: &mut rusqlite::Statement<'_>,
+    access: Option<i32>,
+) -> Result<Cells, BackendError> {
+    let mut cells = Cells::new(access);
     let columns = stmt.column_count();
     if columns > 1 {
         return Err(BackendError::new(format!(
@@ -230,6 +254,22 @@ fn cell(value: ValueRef<'_>) -> Result<Option<String>, BackendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_acl_queries_see_revocations_and_rebind_each_principal() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE acl(user, access, topic); INSERT INTO acl VALUES('u', 1, 'r/#'), ('v', 2, 'w/#');").unwrap();
+        let sql = "SELECT topic FROM acl WHERE user = ? AND access = ?;";
+        let read = |name, access| match query(&db, sql, name, Some(access)).unwrap() {
+            Cells::Acls(rows) => rows,
+            _ => panic!("expected ACL rows"),
+        };
+        assert_eq!(read("u", 1), ["r/#"]);
+        assert_eq!(read("v", 2), ["w/#"]);
+        assert!(read("v", 1).is_empty());
+        db.execute("DELETE FROM acl", []).unwrap();
+        assert!(read("u", 1).is_empty());
+    }
 
     #[test]
     fn cancelled_sqlite_waiter_never_executes_its_query_later() {

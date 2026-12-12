@@ -48,6 +48,14 @@ topic read $test/#
 pattern readwrite devices/%c/#
 pattern read users/%u/inbox
 pattern deny devices/%c/locked
+pattern read sensors/%u/#
+pattern write sensors/%c/out
+pattern deny +/%u/private
+pattern read a%u/literal
+pattern read $test/%u/#
+pattern write 名/%c/#
+pattern read /%u/+
+pattern deny %c/blocked
 ";
 
 const PASSWORD: &str = "pw";
@@ -263,6 +271,17 @@ fn acl_decisions_match_mosquitto() {
         (user("c-bob", "bob"), "bob/out", Access::Write),
         (user("c-carol", "carol"), "devices/c-carol/x", Access::Write),
         (user("c-carol", "carol"), "public/x", Access::Read),
+        (user("c-carol", "carol"), "sensors/carol", Access::Read),
+        (
+            user("c-carol", "carol"),
+            "sensors/carol/private",
+            Access::Read,
+        ),
+        (user("c-carol", "carol"), "$test/carol/value", Access::Read),
+        (user("c-carol", "carol"), "/carol/", Access::Read),
+        (user("c-carol", "carol"), "a%u/literal", Access::Read),
+        (anon("dev1"), "名/dev1/on", Access::Write),
+        (anon("dev1"), "a%u/literal", Access::Read),
         (user("c-ab", "a+b"), "anon/out", Access::Write),
     ];
 
