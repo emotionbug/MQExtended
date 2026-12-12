@@ -44,6 +44,7 @@ This configuration accepts connections from your own machine only and asks for n
 | --- | --- |
 | Install it on a server | [Install on Linux](docs/install/linux.md) |
 | Run a cluster on Kubernetes | [Install on Kubernetes](docs/install/kubernetes.md) |
+| Run several brokers against one PostgreSQL database | [Shared database](docs/operate/cluster.md#shared-postgresql-database) |
 | Replace a running Mosquitto | [Migrating from Mosquitto](docs/install/migrate-from-mosquitto.md) |
 | Look up a setting | [Broker configuration](docs/operate/configuration.md) |
 | Move to a new version | [Upgrades](docs/operate/upgrades.md) |

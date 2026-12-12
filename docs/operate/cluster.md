@@ -4,9 +4,41 @@ A cluster is several MQExtended brokers that share their data. A client can conn
 
 This page explains how to set up and run a cluster: the `cluster` settings, the network between brokers, starting and restarting, disk use, adding and removing brokers, what happens when brokers are lost, and what clients notice. On Kubernetes, start with [Install on Kubernetes](../install/kubernetes.md). [Upgrades](upgrades.md) and [Backup and restore](backup-and-restore.md) have their own pages. For how the brokers copy data to each other, see [Data model](../internals/data-model.md) and [Architecture](../internals/architecture.md).
 
+## Shared PostgreSQL database
+
+If you already operate PostgreSQL, you can run several brokers against one writable database instead of running Raft. The same `mqextended` binary supports both modes. Each broker accepts MQTT clients. A client can reconnect to a different broker with the same client ID and resume its persistent session.
+
+Create a dedicated database owned by the broker role. Put a PostgreSQL connection string in a file only the broker user can read, for example `/etc/mqextended/postgres.conf`:
+
+```text
+host=db.example.org port=5432 dbname=mqtt user=mqx password='replace-me' sslmode=require
+```
+
+Use the same database, MQTT limits, listener security policies and plugins on all brokers. Set a different positive `node_id` on each one. For example, on the first host:
+
+```json
+{
+  "password_file": "/etc/mqextended/passwd",
+  "listeners": [{"host": "127.0.0.1", "port": 1883}],
+  "shared_database": {
+    "node_id": 1,
+    "connection_file": "/etc/mqextended/postgres.conf",
+    "cafile": "/etc/mqextended/postgres-ca.pem"
+  }
+}
+```
+
+Use `node_id: 2` on the second host. Adjust the MQTT bind address and configure [listener TLS](configuration.md) before exposing the listener. The database connection uses TLS with certificate and hostname verification by default. Omit `cafile` for system trust roots. `sslmode=disable` is only accepted for a local Unix socket or loopback IP without `cafile`. `--test-config` checks the connection file and CA, not database reachability.
+
+- Point all brokers at the same primary, not a read replica or a transaction-pooling proxy. The first start creates the `mqextended` schema. No peer ports or local Raft directories are needed.
+- PostgreSQL orders writes. Acknowledged subscriptions, retained messages, persistent inboxes and in-flight QoS state survive broker restarts. Each broker keeps the active data in memory. Budget for the whole MQTT state on each host, and for the journal and checkpoints in PostgreSQL. Even non-retained QoS 0 traffic passes through the database; this mode is not a latency guarantee.
+- If a broker loses its database connection or cannot renew its lease, it stops instead of serving stale state. Use a service manager to restart it. An existing node ID is reserved for up to six seconds after a crash. Other brokers handle the lost sessions and wills after the lease expires. Clients must reconnect.
+- If the database is unavailable, **all brokers stop**. Use PostgreSQL for HA, encryption at rest and backups. Keep `fsync` enabled. Stop the brokers before restoring the database and restart all of them against the same restored primary. Do not copy Raft or `mosquitto.db` files into the database.
+- This mode cannot be combined with `cluster`, `persistence: true`, `storage_kms`, `aws_iot_config` or `auto_recover` settings. Restart to change database settings. The Helm chart and the remaining sections of this page describe Raft.
+
 ## Configuration
 
-Put peer settings in the `cluster` object of your [broker JSON](configuration.md). Leave the object out to run standalone; state then survives a restart only if you enable standalone persistence.
+Put peer settings in the `cluster` object of your [broker JSON](configuration.md). Leave both `cluster` and `shared_database` out to run standalone; state then survives a restart only if you enable standalone persistence.
 
 | `cluster` key | JSON value and meaning | Default |
 | --- | --- | --- |

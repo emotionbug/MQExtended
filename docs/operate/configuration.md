@@ -36,7 +36,8 @@ between explicit listeners and the local-only defaults, or to change
 ## Root settings
 
 Use `listeners`, `plugins`, and `bridges` for arrays of declarations. Use a
-`cluster` object for Raft settings. The AWS IoT endpoint configuration, if
+`cluster` object for Raft or [shared_database](cluster.md#shared-postgresql-database)
+for PostgreSQL, never both. The AWS IoT endpoint configuration, if
 used, is a separate file selected by the `aws_iot_config` path string.
 
 | Keys | JSON value and meaning |
@@ -54,6 +55,7 @@ used, is a separate file selected by the `aws_iot_config` path string.
 | `queue_qos0_messages`, `retain_available`, `upgrade_outgoing_qos`, `allow_duplicate_messages`, `check_retain_source`, `set_tcp_nodelay`, `enable_control_api` | Booleans. `allow_duplicate_messages` is deprecated. |
 | `clientid_prefixes` | String; deprecated. |
 | `packet_buffer_size`, `websockets_headers_size` | Aliases; integer bytes in 0–65535. Set at most one. |
+| `shared_database` | PostgreSQL settings: `node_id` (unique positive signed 64-bit integer), `connection_file` (path to a PostgreSQL connection string) and optional `cafile` (CA path). Requires a restart. |
 | `persistence`, `retained_persistence` | Aliases; boolean, default `false`. Set at most one. Cluster mode stores durable state in Raft instead. |
 | `persistence_file`, `persistence_location` | Filename (default `mosquitto.db`) and directory path strings. |
 | `storage_kms` | Optional object for [storage encryption with AWS KMS](storage-encryption.md). |

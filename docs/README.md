@@ -14,6 +14,7 @@ New here? Read the [Overview](overview.md), then install on [Linux](install/linu
 
 - [Broker configuration](operate/configuration.md) — every setting in the JSON file.
 - [Cluster](operate/cluster.md) — run several brokers together, and what happens when one fails.
+- [Shared PostgreSQL database](operate/cluster.md#shared-postgresql-database) — run several brokers without Raft.
 - [Upgrades](operate/upgrades.md) — move to a new version, or go back.
 - [Backup and restore](operate/backup-and-restore.md) — what to copy and how to bring it back.
 - [Storage encryption](operate/storage-encryption.md) — encrypt stored data with an AWS KMS key.
