@@ -441,8 +441,18 @@ async fn prometheus(broker: &Broker) -> String {
     if let Some(metrics) = broker.wal_metrics().await {
         write_wal_metrics(&mut body, metrics);
     }
-    let histogram = stats.proposal_latency;
-    let name = "mqx_raft_proposal_duration_seconds";
+    write_histogram(
+        &mut body,
+        "mqx_raft_proposal_duration_seconds",
+        stats.proposal_latency,
+    );
+    if let Some(queue) = broker.proposal_queue_latency() {
+        write_histogram(&mut body, "mqx_raft_proposal_queue_seconds", queue);
+    }
+    body
+}
+
+fn write_histogram(body: &mut String, name: &str, histogram: mqx_broker::ProposalHistogram) {
     writeln!(body, "# TYPE {name} histogram").unwrap();
     for (bound, count) in histogram.buckets {
         writeln!(body, "{name}_bucket{{le=\"{bound}\"}} {count}").unwrap();
@@ -453,7 +463,6 @@ async fn prometheus(broker: &Broker) -> String {
         histogram.count, histogram.sum_seconds, histogram.count
     )
     .unwrap();
-    body
 }
 
 fn write_wal_metrics(body: &mut String, metrics: mqx_cluster::WalMetrics) {
@@ -685,6 +694,7 @@ mod metrics_tests {
         let body = prometheus(&broker).await;
         assert!(body.contains("mqx_connections"));
         assert!(!body.contains("mqx_raft_wal_"));
+        assert!(!body.contains("mqx_raft_proposal_queue_seconds"));
         assert!(!body.contains("mqx_raft_snapshot_size_bytes"));
         assert!(!body.contains("mqx_storage_"));
         assert!(!body.contains("mqx_cluster_clock_offset_seconds"));
@@ -719,6 +729,7 @@ mod metrics_tests {
         assert!(body.contains(
             "# TYPE mqx_cluster_clock_offset_seconds gauge\nmqx_cluster_clock_offset_seconds "
         ));
+        assert!(body.contains("# TYPE mqx_raft_proposal_queue_seconds histogram\n"));
         for metric in ["mqx_storage_available_bytes", "mqx_storage_reserve_bytes"] {
             assert!(body.contains(&format!("# TYPE {metric} gauge\n{metric} ")));
         }

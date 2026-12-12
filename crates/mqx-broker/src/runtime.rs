@@ -118,6 +118,7 @@ struct ReplicatedLog {
     batch_limits: proposals::Limits,
     max_command_size: usize,
     proposal_latency: Box<ProposalLatency>,
+    proposal_queue_latency: Box<ProposalLatency>,
 }
 
 const CLOCK_REFRESH: Duration = Duration::from_secs(10);
@@ -487,6 +488,7 @@ impl Broker {
                 batch_limits,
                 max_command_size,
                 proposal_latency: Box::default(),
+                proposal_queue_latency: Box::default(),
             }),
         }));
         let Log::Replicated(log) = &broker.0.log else {
@@ -2230,6 +2232,7 @@ impl ReplicatedLog {
         let (result, replies) = oneshot::channel();
         self.proposals
             .send(proposals::Proposal {
+                queued_at: Instant::now(),
                 entry,
                 result,
                 local_inbox,

@@ -66,6 +66,14 @@ impl Broker {
         BrokerMetrics::new(values, latency)
     }
 
+    /// Local wait before submitting a batch, not the quorum round trip.
+    pub fn proposal_queue_latency(&self) -> Option<crate::ProposalHistogram> {
+        match &self.0.log {
+            Log::Local { .. } => None,
+            Log::Replicated(log) => Some(log.proposal_queue_latency.snapshot()),
+        }
+    }
+
     pub fn raft_metrics(&self) -> Option<mqx_cluster::ClusterMetrics> {
         match &self.0.log {
             Log::Local { .. } => None,

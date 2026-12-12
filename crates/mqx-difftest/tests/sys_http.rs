@@ -704,10 +704,18 @@ fn cluster_http_reports_members_and_raft_progress() {
             .lines()
             .any(|line| line.starts_with("mqx_raft_apply_index "))
     );
-    assert!(metrics.body.lines().any(|line| {
-        line.strip_prefix("mqx_raft_proposal_duration_seconds_count ")
-            .is_some_and(|count| count.parse::<u64>().unwrap() > 0)
-    }));
+    for counter in [
+        "mqx_raft_proposal_duration_seconds_count ",
+        "mqx_raft_proposal_queue_seconds_count ",
+    ] {
+        assert!(
+            metrics.body.lines().any(|line| {
+                line.strip_prefix(counter)
+                    .is_some_and(|count| count.parse::<u64>().unwrap() > 0)
+            }),
+            "missing proposal after CONNECT: {counter}"
+        );
+    }
     let readiness = || request(http[leader], "GET", "/api/v1/mqx/ready", None).unwrap();
     assert_eq!(readiness().status, 200);
     for (i, (process, _)) in processes.iter_mut().enumerate() {

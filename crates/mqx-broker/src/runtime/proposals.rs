@@ -37,6 +37,7 @@ impl Limits {
 }
 
 pub(super) struct Proposal {
+    pub(super) queued_at: Instant,
     pub(super) entry: BatchEntry,
     pub(super) result: oneshot::Sender<Result<Vec<Reply>, ClusterError>>,
     pub(super) local_inbox: bool,
@@ -272,6 +273,10 @@ async fn submit(inner: Arc<Inner>, mut group: Vec<Proposal>, eager: bool) {
     let Log::Replicated(log) = &inner.log else {
         unreachable!()
     };
+    // One observation per batch, starting with its first request. Include
+    // channel backpressure, coalescing and waiting for earlier groups.
+    log.proposal_queue_latency
+        .record(group[0].queued_at.elapsed());
     if !eager
         && group.len() == 1
         && !matches!(&group[0].entry, BatchEntry::Act(entry) if entry.operations.len() != 1)
@@ -361,6 +366,7 @@ mod tests {
         let reply_cost = |local_inbox, operation| {
             let (result, _receiver) = oneshot::channel();
             Proposal {
+                queued_at: Instant::now(),
                 entry: BatchEntry::Act(Mutations {
                     lease: Lease {
                         id: "source".into(),
