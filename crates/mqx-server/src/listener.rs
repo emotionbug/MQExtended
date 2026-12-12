@@ -1042,17 +1042,18 @@ impl Server {
             listeners: Vec::new(),
         };
         let (mqtt_fds, http_fds) = descriptor_budgets(&self.listeners);
-        let pressure = (self.memory_high_watermark != 0).then(|| {
-            let pressure = Arc::new(AtomicBool::new(false));
-            update_pressure(
-                self.memory_high_watermark,
-                &pressure,
-                self.observed_broker.as_ref(),
-            );
+        let limit = self.memory_high_watermark;
+        let pressure = (limit != 0).then(|| {
+            let pressure = Arc::new(match &self.observed_broker {
+                Some(broker) => MemoryPressure::Broker(broker.clone()),
+                None => MemoryPressure::Listener(AtomicBool::new(false)),
+            });
+            // Sample before accepting sockets. Subsequent samples must not
+            // wait for a backup, reload or policy check on the control loop.
+            pressure.update(limit);
+            serving.spawn(pressure.clone().monitor(limit, cancel.subscribe()));
             pressure
         });
-        let mut memory_tick = tokio::time::interval(Duration::from_millis(100));
-        memory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         for listener in self.listeners {
             let mqtt = listener.options.config.protocol != ListenerProtocol::HttpApi;
             certificates.listeners.push(CertificateWatch::new(
@@ -1099,17 +1100,12 @@ impl Server {
                 biased;
                 () = &mut stop => break Ok(()),
                 Some(result) = serving.join_next() => {
-                    // A worker only returns on cancellation. One that ended
-                    // otherwise left its socket unserved; exit non-zero so the
-                    // service manager restarts the broker with every listener.
+                    // Both accept workers and the RSS monitor run until cancellation.
                     let error = match result {
                         Err(error) => error.to_string(),
-                        Ok(()) => "accept loop ended".into(),
+                        Ok(()) => "listener worker ended".into(),
                     };
                     break Err(ServerError::ListenerTask(error));
-                }
-                _ = memory_tick.tick(), if pressure.is_some() => {
-                    update_pressure(self.memory_high_watermark, pressure.as_ref().unwrap(), self.observed_broker.as_ref());
                 }
                 event = signals() => {
                     if !matches!(event, BrokerSignal::Reload) {
@@ -1158,31 +1154,57 @@ fn resident_bytes() -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing VmRSS"))
 }
 
-fn update_pressure(limit: u64, pressure: &AtomicBool, broker: Option<&mqx_broker::Broker>) {
-    let was_high = pressure.load(Ordering::Relaxed);
-    let threshold = if was_high { limit - limit / 10 } else { limit };
-    let rss = resident_bytes();
-    let high = match rss {
-        Ok(bytes) => bytes >= threshold,
-        Err(error) => {
-            if !was_high {
-                tracing::error!("Cannot measure memory usage: {error}");
+// With a broker, use the very same flag for accept, CONNECT, packets and readiness.
+enum MemoryPressure {
+    Broker(mqx_broker::Broker),
+    Listener(AtomicBool),
+}
+
+impl MemoryPressure {
+    fn high(&self) -> bool {
+        match self {
+            Self::Broker(broker) => broker.memory_pressure(),
+            Self::Listener(high) => high.load(Ordering::Relaxed),
+        }
+    }
+
+    fn update(&self, limit: u64) {
+        let was_high = self.high();
+        let threshold = if was_high { limit - limit / 10 } else { limit };
+        let high = match resident_bytes() {
+            Ok(bytes) => bytes >= threshold,
+            Err(error) => {
+                if !was_high {
+                    tracing::error!("Cannot measure memory usage: {error}");
+                }
+                true
             }
-            true
+        };
+        if high != was_high {
+            match self {
+                Self::Broker(broker) => broker.set_memory_pressure(high),
+                Self::Listener(flag) => flag.store(high, Ordering::Relaxed),
+            }
+            tracing::warn!(high, limit, "MQTT memory pressure changed");
         }
-    };
-    if high != was_high {
-        pressure.store(high, Ordering::Relaxed);
-        if let Some(broker) = broker {
-            broker.set_memory_pressure(high);
+    }
+
+    async fn monitor(self: Arc<Self>, limit: u64, mut cancel: watch::Receiver<bool>) {
+        let period = Duration::from_millis(100);
+        let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cancel.changed() => return,
+                _ = ticks.tick() => self.update(limit),
+            }
         }
-        tracing::warn!(high, limit, "MQTT memory pressure changed");
     }
 }
 
 struct SocketWorker {
     socket: ListeningSocket,
-    pressure: Option<Arc<AtomicBool>>,
+    pressure: Option<Arc<MemoryPressure>>,
     options: Arc<ListenerOptions>,
     global_limit: Option<Arc<Semaphore>>,
     fd_budget: Option<Arc<Semaphore>>,
@@ -1234,7 +1256,7 @@ impl SocketWorker {
                     if let Some(broker) = &observed_broker {
                         broker.record_socket_accept();
                     }
-                    if pressure.as_ref().is_some_and(|high| high.load(Ordering::Relaxed)) {
+                    if pressure.as_ref().is_some_and(|pressure| pressure.high()) {
                         continue;
                     }
                     let accepted_at = Instant::now();
@@ -1942,6 +1964,41 @@ mod tests {
         fs::write(key_path, signing_key.serialize_pem()).unwrap();
         reload.refresh_changed();
         assert_eq!(peer_certificate(&bound.options).await, cert.der().as_ref());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn rss_monitor_recovers_admission_while_backup_is_blocked() {
+        let mut config = ServerConfig::parse(
+            r#"{"listeners":[{"port":1883,"host":"127.0.0.1"}],"memory_high_watermark":1099511627776}"#,
+        )
+        .unwrap();
+        config.listeners[0].port = 0;
+        let broker = mqx_broker::Broker::new(mqx_broker::BrokerConfig::default());
+        let server = Server::bind(&config)
+            .await
+            .unwrap()
+            .with_broker_observation(broker.clone());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let backup = entered.clone();
+        let serving = tokio::spawn(server.serve(
+            |_| async {},
+            async |_: &mut CertificateReloader| Ok::<_, io::Error>(()),
+            async || BrokerSignal::Backup,
+            async move |_| {
+                backup.notify_one();
+                pending::<()>().await;
+            },
+            pending(),
+            || {},
+        ));
+        entered.notified().await;
+        // Simulate a previous high sample. Actual RSS is now well below 1 TiB.
+        broker.set_memory_pressure(true);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!broker.memory_pressure());
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test(start_paused = true)]

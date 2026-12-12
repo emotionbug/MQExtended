@@ -70,16 +70,34 @@ async fn unix_listener_preserves_occupied_paths_and_a_replacement_on_shutdown() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn rss_pressure_refuses_mqtt_but_leaves_diagnostics_reachable() {
-    let mut config = local_config_with_root(json!({}), json!({"memory_high_watermark":1}));
+    let mut config = local_config_with_root(
+        json!({}),
+        json!({"memory_high_watermark":1,"allow_anonymous":true}),
+    );
     let mut http = config.listeners[0].clone();
     http.protocol = mqx_server::ListenerProtocol::HttpApi;
     config.listeners.push(http);
-    let server = Server::bind(&config).await.unwrap();
+    let broker = Broker::new(BrokerConfig::default());
+    let server = Server::bind(&config)
+        .await
+        .unwrap()
+        .with_broker_observation(broker.clone());
+    let api = mqx_server::HttpApi::new(&config, &server);
     let addrs: Vec<_> = server.local_addrs().map(Result::unwrap).collect();
     let (stop, stopped) = oneshot::channel();
     let serving = tokio::spawn(server.run_until(
-        |mut connection| async move {
-            connection.stream.write_u8(42).await.unwrap();
+        move |connection| {
+            let broker = broker.clone();
+            let api = api.clone();
+            async move {
+                assert_eq!(
+                    connection.listener.protocol,
+                    mqx_server::ListenerProtocol::HttpApi
+                );
+                api.serve(connection, &broker, &SecurityHandle::default(), &|| true)
+                    .await
+                    .unwrap();
+            }
         },
         async {
             stopped.await.unwrap();
@@ -95,11 +113,22 @@ async fn rss_pressure_refuses_mqtt_but_leaves_diagnostics_reachable() {
             .kind(),
         io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
     ));
-    let mut http = TcpStream::connect(addrs[1]).await.unwrap();
-    assert_eq!(
-        timeout(DEADLINE, http.read_u8()).await.unwrap().unwrap(),
-        42
-    );
+    for (path, status) in [("ready", 503), ("live", 200)] {
+        let mut http = TcpStream::connect(addrs[1]).await.unwrap();
+        let request = format!(
+            "GET /api/v1/mqx/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        http.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(DEADLINE, http.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+    }
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
 }

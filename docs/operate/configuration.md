@@ -76,8 +76,9 @@ Set `memory_high_watermark` **below** the container or service memory limit.
 For example, `402653184` starts shedding work at 384 MiB. The broker samples
 RSS every 100 ms. At the threshold it refuses new MQTT connections and closes
 clients that send PUBLISH or SUBSCRIBE. Other clients can still acknowledge
-messages, unsubscribe or ping. HTTP diagnostics stay available. Admission
-resumes when RSS drops to 90% of the threshold. This is not a hard cap:
+messages, unsubscribe or ping. Readiness returns `503`; liveness and HTTP
+diagnostics stay available. Admission resumes when RSS drops below 90% of
+the threshold. This is not a hard cap:
 in-flight work, queued data and cluster activity can still use memory.
 Keep packet, queue and connection limits in place.
 

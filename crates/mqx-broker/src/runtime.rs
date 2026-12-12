@@ -609,9 +609,13 @@ impl Broker {
             .map_err(BrokerError::from)
     }
 
-    /// Refuse new publishes and subscriptions locally, without changing replicated state.
+    /// Pause local MQTT admission without changing replicated state.
     pub fn set_memory_pressure(&self, high: bool) {
         self.0.memory_pressure.store(high, Ordering::Relaxed);
+    }
+
+    pub fn memory_pressure(&self) -> bool {
+        self.0.memory_pressure.load(Ordering::Relaxed)
     }
 
     /// Connection notices are reloadable independently of broker-wide protocol rules.
@@ -1223,6 +1227,9 @@ impl Broker {
                 claim.publisher.security = security.0.id;
                 claim.verdicts = self.resolve_claim(&claim).await;
                 let mut runtime = self.0.runtime.lock().unwrap();
+                if claim.internal_bridge.is_none() && self.memory_pressure() {
+                    return Ok(ClaimResult::Full);
+                }
                 claim.now = self.now();
                 if runtime.local.as_ref().unwrap().state.expiry_due(claim.now) {
                     runtime.apply_local(Command::Expire(claim.now), &self.0.config, None);
@@ -1262,6 +1269,11 @@ impl Broker {
                 Box::pin(log.ensure_boot()).await?;
                 claim.publisher.security = Box::pin(log.security(security, false)).await?;
                 claim.verdicts = self.resolve_claim(&claim).await;
+                // Registration and resume ACLs can outlast the last RSS sample.
+                // Refuse locally before allocating a pending claim or submitting it.
+                if claim.internal_bridge.is_none() && self.memory_pressure() {
+                    return Ok(ClaimResult::Full);
+                }
                 claim.now = self.now();
                 let token = new_token()?;
                 {
@@ -1297,6 +1309,9 @@ impl Broker {
                     && log.wait_for_session_capacity(&request.publisher.id).await
                 {
                     request.verdicts = self.resolve_claim(&request).await;
+                    if self.memory_pressure() {
+                        return Ok(ClaimResult::Full);
+                    }
                     request.now = self.now();
                     reply = log.propose_one(proposal(request), false).await?;
                 }

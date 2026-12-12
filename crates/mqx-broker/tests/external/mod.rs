@@ -26,6 +26,7 @@ pub(super) struct Scripted {
     connect_only: bool,
     basic: Mutex<HashMap<String, Verdict>>,
     basic_calls: Mutex<Vec<BasicCall>>,
+    basic_gate: Mutex<Option<Arc<Gate>>>,
     acl: Mutex<HashMap<AclCall, Rule>>,
     acl_calls: Mutex<Vec<AclCall>>,
 }
@@ -41,6 +42,7 @@ impl Scripted {
             connect_only,
             basic: Mutex::default(),
             basic_calls: Mutex::default(),
+            basic_gate: Mutex::default(),
             acl: Mutex::default(),
             acl_calls: Mutex::default(),
         })
@@ -126,6 +128,11 @@ impl ExternalSecurity for Scripted {
                 username.map(str::to_owned),
                 password.map(Bytes::copy_from_slice),
             ));
+            let gate = self.basic_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                let _ = gate.release.acquire().await;
+            }
             self.basic
                 .lock()
                 .unwrap()
@@ -260,6 +267,45 @@ fn subscribe_packet(filters: &[&str]) -> Packet {
             .map(|filter| ((*filter).into(), Q1))
             .collect(),
     })
+}
+
+#[tokio::test]
+async fn memory_pressure_blocks_delayed_connect_and_takeover_during_authentication() {
+    let plugin = Scripted::new();
+    plugin.basic("owner", Verdict::Allow);
+    let (broker, info) = setup(BrokerConfig::default(), &plugin).await;
+    let mut owner = connected(&broker, "owner", false, false).await;
+
+    let (mut delayed, _) = Client::spawn(&broker, info.clone());
+    delayed.io.write_all(&[0x10]).await.unwrap();
+    silent(&mut delayed).await;
+    broker.set_memory_pressure(true);
+    let mut frame = BytesMut::new();
+    encode(&Packet::Connect(request("owner", true)), &mut frame).unwrap();
+    delayed.io.write_all(&frame[1..]).await.unwrap();
+    assert_eq!(delayed.recv().await, None);
+    assert!(plugin.basic_calls.lock().unwrap().is_empty());
+    owner.ping().await;
+
+    broker.set_memory_pressure(false);
+    let gate = Arc::new(Gate::new());
+    *plugin.basic_gate.lock().unwrap() = Some(gate.clone());
+    let (mut replacement, _) = Client::spawn(&broker, info.clone());
+    replacement
+        .send(Packet::Connect(request("owner", true)))
+        .await;
+    gate.entered().await;
+    broker.set_memory_pressure(true);
+    gate.resolve();
+    assert_eq!(replacement.recv().await, None);
+    owner.ping().await;
+
+    broker.set_memory_pressure(false);
+    owner.disconnect().await;
+    connect_external(&broker, &info, "owner", false, true)
+        .await
+        .disconnect()
+        .await;
 }
 
 #[tokio::test]

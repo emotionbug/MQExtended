@@ -218,7 +218,11 @@ impl HttpApi {
                 data.push_str("\n}");
                 api_response(data)
             }
-            "/api/v1/mqx/ready" => health_response(ready(), "ready\n", "not ready\n"),
+            "/api/v1/mqx/ready" => health_response(
+                !broker.memory_pressure() && ready(),
+                "ready\n",
+                "not ready\n",
+            ),
             "/api/v1/mqx/live" => {
                 // The accept tasks could still reply while the signal/reload
                 // loop is wedged. Require progress on both paths.

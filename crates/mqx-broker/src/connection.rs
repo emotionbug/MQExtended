@@ -57,7 +57,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     // context.c: context__init gives peers 20 seconds of keepalive before CONNECT.
     let initial_deadline = accepted_at + keepalive_period(20);
     let (mut connect, options, v5_settings) = loop {
-        if *shutdown.borrow() || Instant::now() >= initial_deadline {
+        // The socket may have been accepted before pressure began, including
+        // during a transport handshake or between fragments of CONNECT.
+        if *shutdown.borrow() || broker.memory_pressure() || Instant::now() >= initial_deadline {
             return Ok(());
         }
         match wire.connect(config, info.listener.mount_point.is_none()) {
@@ -222,7 +224,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         identity.password = None;
     }
     drop(dynamic);
-    if *shutdown.borrow() {
+    if *shutdown.borrow() || broker.memory_pressure() {
         return Ok(());
     }
 
@@ -1692,7 +1694,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         let command = self.input.first().copied().unwrap_or_default();
         // Check the fixed header before growing a partial PUBLISH or SUBSCRIBE.
         // Keep ACKs, UNSUBSCRIBE and other traffic that drains queues flowing.
-        if matches!(command >> 4, 3 | 8) && self.broker.0.memory_pressure.load(Ordering::Relaxed) {
+        if matches!(command >> 4, 3 | 8) && self.broker.memory_pressure() {
             return Err(BrokerError::MemoryPressure);
         }
         let large = self.input.capacity() > LARGE_BUFFER;
