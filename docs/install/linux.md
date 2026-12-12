@@ -1,14 +1,24 @@
 # Install on Linux
 
-You don't need Rust on the server. For an x86_64 device with an old glibc, use the static bundle. On other servers you can use a native build that matches the installed libraries.
+You don't need Rust on the server. Use a static bundle for a device with an old glibc, or a native build that matches the installed libraries.
 
 For other cases, see [Cluster](../operate/cluster.md) to join several servers, [Migrating from Mosquitto](migrate-from-mosquitto.md) to replace a Mosquitto you already run, and [Upgrades](../operate/upgrades.md) to install a newer version.
 
 ## Linux broker build
 
-### Static bundle for x86_64
+### Static bundle
 
-Download the `mqextended-x86_64-linux-static-<commit>` artifact from a successful `main` CI run and unzip it. Copy the `.tar.gz` inside to the device. It includes musl, OpenSSL and SQLite; you do not need to install or upgrade glibc.
+Choose a `.tar.gz` archive on [GitHub Releases](https://github.com/emotionbug/MQExtended/releases) to match `uname -m` on the device. Verify the download against the release's `SHA256SUMS`. Each archive includes musl and OpenSSL; it doesn't use the device's glibc.
+
+| Device | Archive |
+| --- | --- |
+| `x86_64` | `mqextended-x86_64-linux-static.tar.gz` |
+| `aarch64` (ARM64) | `mqextended-aarch64-linux-static.tar.gz` |
+| `armv7l` (ARMv7, hard float) | `mqextended-armv7-linux-static.tar.gz` |
+
+Use the `-lite.tar.gz` variant if you don't need external authentication plugins or the KMS plugin. It keeps file passwords, ACLs, TLS and clustering. Configurations that require an omitted plugin are rejected, not run without authentication. Check your own configuration before replacing a broker.
+
+For an unreleased x86_64 build, unzip the `mqextended-x86_64-linux-static-<commit>` artifact from a successful `main` CI run and copy the `.tar.gz` inside to the device.
 
 The broker passed an MQTT publish/subscribe and shutdown test on the CentOS 6.10 x86_64 kernel (`2.6.32-754.el6`) with glibc 2.12. A different device kernel can behave differently. For TLS, supply the CA certificates your connections trust. To pick up a fix in a bundled library, replace the broker binary.
 
@@ -20,6 +30,10 @@ rustup target add x86_64-unknown-linux-musl
 ./scripts/stage-linux.sh --static mqextended-x86_64-linux-static
 tar -czf mqextended-x86_64-linux-static.tar.gz mqextended-x86_64-linux-static
 ```
+
+Add `--lite` to either staging command for a smaller binary (`cargo build --release -p mqx-server --no-default-features` for a local build).
+
+To cross-compile, install the matching Rust target, put the musl 1.2 cross-compiler on `PATH` and set `MQX_STATIC_TARGET`. Use `aarch64-unknown-linux-musl` with `aarch64-linux-musl-gcc`, or `armv7-unknown-linux-musleabihf` with `arm-linux-musleabihf-gcc`. The [release workflow](../../.github/workflows/release.yml) lists the toolchains and runs the binaries under QEMU.
 
 ### Native bundle
 

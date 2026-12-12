@@ -1,0 +1,97 @@
+name: Linux release bundles
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64, armv7]
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            toolchain: aarch64-linux-musl-cross
+            sha512: 8695ff86979cdf30fbbcd33061711f5b1ebc3c48a87822b9ca56cde6d3a22abd4dab30fdcd1789ac27c6febbaeb9e5bde59d79d66552fae53d54cc1377a19272
+            emulator: qemu-aarch64
+          - arch: armv7
+            target: armv7-unknown-linux-musleabihf
+            toolchain: arm-linux-musleabihf-cross
+            sha512: fe006d9176cedb453fd817f892f61f6bac273c15879f9c537e22c75b8da4995991211f6d23b0c0c97a87121fe55cf9f9f29cc3d1cf9376804535f07b6c017729
+            emulator: qemu-arm
+    env:
+      MQX_STATIC_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update --target "$MQX_STATIC_TARGET"
+      - name: Install musl compiler and emulator
+        env:
+          CROSS: ${{ matrix.toolchain }}
+          SHA512: ${{ matrix.sha512 }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools qemu-user
+          if [[ -n $CROSS ]]; then
+            cd "$RUNNER_TEMP"
+            curl -fsSLO "https://musl.cc/$CROSS.tgz"
+            echo "$SHA512  $CROSS.tgz" | sha512sum --check --strict
+            tar xzf "$CROSS.tgz"
+            echo "$RUNNER_TEMP/$CROSS/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build and check the distributed executables
+        env:
+          ARCH: ${{ matrix.arch }}
+          QEMU: ${{ matrix.emulator }}
+        run: |
+          mkdir dist
+          for variant in full lite; do
+            name="mqextended-$ARCH-linux-static"
+            options=(--static)
+            if [[ $variant == lite ]]; then
+              name+=-lite
+              options+=(--lite)
+            fi
+            dir="$RUNNER_TEMP/$name"
+            ./scripts/stage-linux.sh "${options[@]}" "$dir"
+            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
+            $QEMU "$dir/bin/mqextended" --version
+            $QEMU "$dir/bin/mqextended" --test-config -c "$dir/etc/mqextended.json"
+            tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: package
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: dist
+      - name: Attach archives and checksums to this release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" *.tar.gz SHA256SUMS

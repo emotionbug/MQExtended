@@ -42,6 +42,8 @@ You need:
    docker buildx build --platform linux/amd64 -t "$repo:$tag" --push .
    ```
 
+   For a smaller image without external authentication or KMS plugins, add `--build-arg MQX_LITE=true` to `docker buildx build`. The chart's password and ACL files work in either image.
+
 2. Choose the listeners your devices already use and create their secrets. The chart writes the broker's JSON configuration for you. Every client listener you enable uses the same password and ACL files.
 
    | Values | Listener |

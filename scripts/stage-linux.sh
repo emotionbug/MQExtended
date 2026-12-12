@@ -2,12 +2,17 @@
 set -eu
 
 static=false
-if [ "${1:-}" = --static ]; then
-    static=true
+lite=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --static) static=true ;;
+        --lite) lite=true ;;
+        *) break ;;
+    esac
     shift
-fi
-if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-    printf 'Usage: %s [--static] <new-bundle-directory>\n' "$0" >&2
+done
+if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "${1#-}" != "$1" ]; then
+    printf 'Usage: %s [--static] [--lite] <new-bundle-directory>\n' "$0" >&2
     exit 2
 fi
 
@@ -29,22 +34,47 @@ case $host in
 esac
 target=$host
 if "$static"; then
-    case $host in
-        x86_64-*) ;;
-        *) printf 'The static bundle requires an x86_64 Linux builder.\n' >&2; exit 1 ;;
+    target=${MQX_STATIC_TARGET:-x86_64-unknown-linux-musl}
+    case "$target" in
+        x86_64-unknown-linux-musl) prefix=x86_64-linux-musl ;;
+        aarch64-unknown-linux-musl) prefix=aarch64-linux-musl ;;
+        armv7-unknown-linux-musleabihf)
+            prefix=arm-linux-musleabihf
+            # musl 1.2 uses 64-bit time_t even on ARMv7. Use the same ABI
+            # for Rust libc and the C compiler building vendored OpenSSL.
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg=libc_unstable_musl_v1_2"
+            ;;
+        *) printf 'Unsupported static target: %s\n' "$target" >&2; exit 1 ;;
     esac
-    target=x86_64-unknown-linux-musl
     if [ "$host" != "$target" ]; then
-        export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-musl-gcc}"
-        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-$CC_x86_64_unknown_linux_musl}"
+        arch=${target%%-*}
+        key=$(printf '%s' "$target" | tr '-' '_')
+        linker=CARGO_TARGET_$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')_LINKER
+        case "$host" in
+            "$arch"-*) cc=musl-gcc ;;
+            *) cc=$prefix-gcc
+               export "AR_$key=$(printenv "AR_$key" || printf '%s-ar' "$prefix")"
+               export "CXX_$key=$(printenv "CXX_$key" || printf '%s-g++' "$prefix")" ;;
+        esac
+        cc=$(printenv "CC_$key" || printf '%s' "$cc")
+        export "CC_$key=$cc" "$linker=$(printenv "$linker" || printf '%s' "$cc")"
     fi
 fi
 
 target_dir=${CARGO_TARGET_DIR:-target}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cargo build --locked --release --target "$target" --target-dir "$target_dir" -p mqx-server --bin mqextended \
-    --message-format=json-render-diagnostics > "$work/artifacts"
+set -- --locked --release --target "$target" --target-dir "$target_dir" -p mqx-server --bin mqextended
+if "$lite"; then
+    set -- "$@" --no-default-features
+fi
+# Strip the shipped executable, not the developer's libraries or test binaries.
+set -- "$@" --message-format=json-render-diagnostics -- -C strip=symbols
+if [ "$target" = armv7-unknown-linux-musleabihf ]; then
+    # The 32-bit jemalloc build uses GCC's 64-bit bit-scan helper (__ffsdi2).
+    set -- "$@" -C link-arg=-lgcc
+fi
+cargo rustc "$@" > "$work/artifacts"
 python3 scripts/bundle-notices.py "$target" < "$work/artifacts" > "$work/THIRD-PARTY-NOTICES"
 binary=$target_dir/$target/release/mqextended
 if "$static"; then
