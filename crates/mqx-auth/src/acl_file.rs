@@ -32,123 +32,112 @@ pub enum Access {
 
 #[derive(Debug, Clone)]
 struct Entry {
-    topic: String,
-    rule: Rule,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Rule {
+    topic: Box<str>,
+    prefix_len: usize,
     access: u8,
-    line: usize,
 }
 
-impl Rule {
-    // acl_parse.c: acl__add_to_user prepends denies and appends grants,
-    // even across repeated sections. Preserve that precedence in the index.
-    fn order(self) -> (bool, usize) {
-        if self.access == ACL_DENY {
-            (false, usize::MAX - self.line)
-        } else {
-            (true, self.line)
-        }
-    }
-
-    fn allows(self) -> bool {
-        self.access != ACL_DENY
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct ExactRules {
-    // File precedence uses one-based line numbers; 0 means no rule.
-    deny: usize,
-    read: usize,
-    write: usize,
-}
-
-impl ExactRules {
-    fn add(&mut self, rule: Rule) {
-        if rule.access == ACL_DENY {
-            self.deny = rule.line; // Latest deny was prepended.
-        } else {
-            if rule.access & ACL_READ != 0 && self.read == 0 {
-                self.read = rule.line;
-            }
-            if rule.access & ACL_WRITE != 0 && self.write == 0 {
-                self.write = rule.line;
-            }
-        }
-    }
-
-    fn first(&self, wanted: u8) -> Option<Rule> {
-        if self.deny != 0 {
-            return Some(Rule {
-                access: ACL_DENY,
-                line: self.deny,
-            });
-        }
-        let line = if wanted == ACL_READ {
-            self.read
-        } else {
-            self.write
-        };
-        (line != 0).then_some(Rule {
-            access: wanted,
-            line,
-        })
+impl Entry {
+    fn prefix(&self) -> &str {
+        &self.topic[..self.prefix_len]
     }
 }
 
 #[derive(Debug, Clone, Default)]
 struct TopicRules {
-    exact: HashMap<String, ExactRules>,
-    wildcards: VecDeque<Entry>,
+    exact: HashMap<Box<str>, u8>,
+    wildcards: Vec<Entry>,
+    // Contiguous ranges of filters with the same literal prefix length.
+    groups: Vec<std::ops::Range<usize>>,
 }
 
 impl TopicRules {
-    fn add(&mut self, topic: &str, access: u8, line: usize) {
-        let rule = Rule { access, line };
-        if topic.contains(['+', '#']) {
-            let entry = Entry {
-                topic: topic.to_owned(),
-                rule,
-            };
-            if rule.allows() {
-                self.wildcards.push_back(entry);
+    fn add(&mut self, topic: &str, access: u8) {
+        if let Some(wildcard) = topic.find(['+', '#']) {
+            // A validated wildcard occupies a whole level. Omit its preceding
+            // slash so the parent topic itself is a candidate for `a/#`.
+            self.wildcards.push(Entry {
+                topic: topic.into(),
+                prefix_len: wildcard.saturating_sub(1),
+                access,
+            });
+        } else if let Some(previous) = self.exact.get_mut(topic) {
+            *previous = if access == ACL_DENY || *previous == ACL_DENY {
+                ACL_DENY
             } else {
-                self.wildcards.push_front(entry);
-            }
-        } else if let Some(rules) = self.exact.get_mut(topic) {
-            rules.add(rule);
+                *previous | access
+            };
         } else {
-            let mut rules = ExactRules::default();
-            rules.add(rule);
-            self.exact.insert(topic.to_owned(), rules);
+            self.exact.insert(topic.into(), access);
+        }
+    }
+
+    fn index(&mut self) {
+        // For a few filters, scanning in deny-first order is cheaper than
+        // allocating and searching an index for each user.
+        if self.wildcards.len() <= 8 {
+            self.wildcards.sort_unstable_by_key(|entry| entry.access);
+            return;
+        }
+        // Keep each filter once. A binary search selects the matching range
+        // without allocating a map and a list for each distinct prefix.
+        self.wildcards.sort_unstable_by(|a, b| {
+            (a.prefix_len, a.prefix(), a.access).cmp(&(b.prefix_len, b.prefix(), b.access))
+        });
+        let mut start = 0;
+        for group in self.wildcards.chunk_by(|a, b| a.prefix_len == b.prefix_len) {
+            let end = start + group.len();
+            self.groups.push(start..end);
+            start = end;
         }
     }
 
     fn check(&self, topic: &str, wanted: u8) -> Option<bool> {
-        let exact = if self.exact.is_empty() {
-            None
+        let topic = if self.exact.is_empty() && self.groups.is_empty() {
+            topic // The Mosquitto matcher stops at NUL itself.
         } else {
-            let topic = topic.split_once('\0').map_or(topic, |(prefix, _)| prefix);
-            self.exact.get(topic).and_then(|rules| rules.first(wanted))
+            topic.split_once('\0').map_or(topic, |(prefix, _)| prefix)
         };
-        for entry in &self.wildcards {
-            if let Some(rule) = exact
-                && rule.order() < entry.rule.order()
-            {
-                return Some(rule.allows());
+        let mut allowed = match self.exact.get(topic) {
+            Some(&ACL_DENY) => return Some(false),
+            Some(access) => access & wanted != 0,
+            None => false,
+        };
+        let decision = |entry: &Entry| {
+            let deny = entry.access == ACL_DENY;
+            ((deny || entry.access & wanted != 0) && matches(&entry.topic, topic).unwrap_or(false))
+                .then_some(!deny)
+        };
+        if self.groups.is_empty() {
+            return self
+                .wildcards
+                .iter()
+                .find_map(decision)
+                .or(allowed.then_some(true));
+        }
+
+        // acl_parse.c: acl__add_to_user puts all denies before all grants,
+        // including across repeated user sections. Check every matching
+        // prefix for denies even if a different prefix already granted access.
+        for range in &self.groups {
+            let group = &self.wildcards[range.clone()];
+            let len = group[0].prefix_len;
+            if len > topic.len() {
+                break;
             }
-            if entry.rule.allows() && entry.rule.access & wanted == 0 {
+            if len != 0 && len != topic.len() && topic.as_bytes()[len] != b'/' {
                 continue;
             }
-            // acl_check.c ignores the matcher's return code.
-            if matches(&entry.topic, topic).unwrap_or(false) {
-                return Some(entry.rule.allows());
+            let prefix = &topic[..len];
+            let start = group.partition_point(|e| e.prefix() < prefix);
+            let mut candidates = group[start..].iter().take_while(|e| e.prefix() == prefix);
+            match candidates.find_map(decision) {
+                Some(false) => return Some(false),
+                Some(true) => allowed = true,
+                None => {}
             }
         }
-        exact.map(Rule::allows)
+        allowed.then_some(true)
     }
 }
 
@@ -263,14 +252,14 @@ impl AclFile {
                     if keyword == b"topic" {
                         if let Some(name) = user {
                             if let Some(entries) = acl.users.get_mut(name) {
-                                entries.add(topic, access, line_no);
+                                entries.add(topic, access);
                             } else {
                                 let mut entries = TopicRules::default();
-                                entries.add(topic, access, line_no);
+                                entries.add(topic, access);
                                 acl.users.insert(name.to_vec(), entries);
                             }
                         } else {
-                            acl.anonymous.add(topic, access, line_no);
+                            acl.anonymous.add(topic, access);
                         }
                     } else {
                         let username_refs = count(topic, "%u");
@@ -302,6 +291,10 @@ impl AclFile {
                 }
                 _ => return Err(AclFileError::InvalidLine { line: line_no }),
             }
+        }
+        acl.anonymous.index();
+        for rules in acl.users.values_mut() {
+            rules.index();
         }
         Ok(acl)
     }
@@ -442,10 +435,9 @@ mod tests {
             "pattern deny p/%u/second\n",
             "pattern write p/%u/#\n",
         ));
-        let rules = a.users.get(b"john doe".as_slice()).unwrap();
-        assert_eq!(rules.exact.len(), 3);
-        assert_eq!(rules.exact["one"].first(ACL_READ).unwrap().line, 5);
-        assert_eq!(rules.exact["one"].first(ACL_WRITE).unwrap().line, 12);
+        assert!(a.check("c", Some("john doe"), "one", Read));
+        assert!(!a.check("c", Some("john doe"), "first", Read));
+        assert!(!a.check("c", Some("john doe"), "second", Write));
         assert_eq!(
             a.patterns
                 .iter()
@@ -511,6 +503,44 @@ mod tests {
                     "{topic:?} {access:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wildcard_buckets_preserve_denies_and_pattern_fallback() {
+        let a = acl(concat!(
+            "user u\ntopic read tenants/#\ntopic write tenants/+/data\n",
+            "topic deny tenants//private/#\ntopic read tenants//private/status\n",
+            "topic write tenants/é/#\ntopic deny +/é/locked\n",
+            "topic write /+/#\ntopic read $SYS/node/#\n",
+            "user u\ntopic deny tenants/é/+/blocked\ntopic tenants/é/locked\n",
+            "topic deny isolated\ntopic isolated\ntopic blocked\ntopic deny blocked\n",
+            "topic read devices/a/#\ntopic deny devices/b/#\ntopic write devices/+/#\n",
+            "topic read devices/c/#\ntopic deny devices/+/off\n",
+            "pattern write tenants/%u/#\n",
+        ));
+        for (topic, read, write) in [
+            ("tenants", true, false),
+            ("isolated", false, false),
+            ("blocked", false, false),
+            ("devices/a", true, true),
+            ("devices/b", false, false),
+            ("devices/c/off", false, false),
+            ("devices/d", false, true),
+            ("tenants//data", true, true),
+            ("tenants//private", false, false),
+            ("tenants//private/status", false, false),
+            ("tenants/é", true, true),
+            ("tenants/é/locked", false, false),
+            ("tenants/é/x/blocked\0suffix", false, false),
+            ("tenants/u/own", true, true),
+            ("tenants/u2/own", true, false),
+            ("/x", false, true),
+            ("$SYS/node", true, false),
+            ("$SYS/other", false, false),
+        ] {
+            assert_eq!(a.check("c", Some("u"), topic, Read), read, "{topic}");
+            assert_eq!(a.check("c", Some("u"), topic, Write), write, "{topic}");
         }
     }
 

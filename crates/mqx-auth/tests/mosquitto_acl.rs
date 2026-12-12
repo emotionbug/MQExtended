@@ -23,6 +23,15 @@ user alice
 topic readwrite alice/#
 topic read shared/+/data
 topic deny alice/private
+topic deny alice/+/private/#
+topic read alice/group/private
+topic write shared/alpha/#
+topic deny +/alpha/locked
+topic read devices/a/#
+topic deny devices/b/#
+topic write devices/+/#
+topic read devices/c/#
+topic deny devices/+/off
 
 user bob
 topic read bob/in
@@ -227,6 +236,22 @@ fn acl_decisions_match_mosquitto() {
         (anon("dev+"), "devices/devx/t", Access::Write),
         (user("c-alice", "alice"), "alice/x", Access::Write),
         (user("c-alice", "alice"), "alice/private", Access::Read),
+        (
+            user("c-alice", "alice"),
+            "alice/group/private",
+            Access::Read,
+        ),
+        (user("c-alice", "alice"), "alice//private/x", Access::Read),
+        (user("c-alice", "alice"), "shared/alpha", Access::Write),
+        (
+            user("c-alice", "alice"),
+            "shared/alpha/locked",
+            Access::Write,
+        ),
+        (user("c-alice", "alice"), "devices/a", Access::Read),
+        (user("c-alice", "alice"), "devices/b", Access::Write),
+        (user("c-alice", "alice"), "devices/c/off", Access::Read),
+        (user("c-alice", "alice"), "devices/d", Access::Write),
         (user("c-alice", "alice"), "shared/a/data", Access::Read),
         (user("c-alice", "alice"), "shared/a/b/data", Access::Read),
         (user("c-alice", "alice"), "public/x", Access::Read),
