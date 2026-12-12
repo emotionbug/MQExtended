@@ -14,7 +14,7 @@ use rcgen::{
 };
 use rustls::{
     ClientConfig, RootCertStore,
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{PrivatePkcs8KeyDer, ServerName},
 };
 use serde_json::{Value, json};
@@ -79,7 +79,7 @@ fn device_tls(
 ) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
-    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots);

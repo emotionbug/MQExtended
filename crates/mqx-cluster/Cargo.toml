@@ -9,22 +9,23 @@ license.workspace = true
 [dependencies]
 bytes = { workspace = true, features = ["serde"] }
 futures-util = "0.3"
+getrandom = "0.4"
 mqx-atrest.workspace = true
-openraft = { version = "=0.10.1", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
-raft-log = "0.4.7"
+openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
+raft-log = "0.4.8"
 rmp-serde = "1"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls.workspace = true
 serde = { version = "1", features = ["derive", "rc"] }
-sha2 = "0.10"
+sha2.workspace = true
 tempfile = "3.27.0"
 thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-rustls.workspace = true
 tracing.workspace = true
 x509-parser = "0.18.1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", features = ["fs", "net"] }
+nix = { workspace = true, features = ["fs", "net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
@@ -33,5 +34,5 @@ rustix = { version = "1", features = ["fs"] }
 workspace = true
 
 [dev-dependencies]
-rcgen = "0.14.10"
+rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

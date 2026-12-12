@@ -33,11 +33,17 @@ mqx-extauth = { path = "crates/mqx-extauth" }
 mqx-iot = { path = "crates/mqx-iot" }
 mqx-broker = { path = "crates/mqx-broker" }
 
-bytes = "1.12"
-hashlink = "0.10"
-thiserror = "2.0"
+base64 = "0.23.1"
+bytes = "1.12.2"
+hashlink = "0.12.3"
+nix = "0.32"
+rcgen = "0.14.12"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
 proptest = "1.12"
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1.44"
 
 [workspace.lints.rust]

@@ -41,7 +41,7 @@ fn connector(
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> TlsConnector {
     let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_protocol_versions(versions)
             .unwrap()
             .with_root_certificates(roots.clone());

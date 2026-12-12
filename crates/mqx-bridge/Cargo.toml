@@ -12,7 +12,7 @@ mqx-broker.workspace = true
 mqx-codec.workspace = true
 mqx-topic.workspace = true
 getrandom = "0.4"
-socket2 = { version = "0.6.5", features = ["all"] }
+socket2 = { version = "0.6.7", features = ["all"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

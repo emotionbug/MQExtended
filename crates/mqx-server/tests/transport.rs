@@ -8,7 +8,7 @@ use rcgen::{
     CertifiedIssuer, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod,
     KeyPair, KeyUsagePurpose, RevokedCertParams, date_time_ymd,
 };
-use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -677,7 +677,7 @@ impl TestPki {
     fn client_config_with(&self, client: Option<(&Certificate, &KeyPair)>) -> ClientConfig {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca.der().clone()).unwrap();
-        let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let builder = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots);
@@ -847,15 +847,18 @@ async fn capath_symlink_target_replacement_updates_client_trust() {
     let client = |pki: &TestPki| {
         let mut roots = RootCertStore::empty();
         roots.add(original.ca.der().clone()).unwrap();
-        ClientConfig::builder_with_details(Arc::new(ring::default_provider()), Arc::new(TestClock))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(
-                vec![pki.client.der().clone()],
-                pki.client_key.serialize_der().try_into().unwrap(),
-            )
-            .unwrap()
+        ClientConfig::builder_with_details(
+            aws_lc_rs::default_provider().into(),
+            Arc::new(TestClock),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![pki.client.der().clone()],
+            pki.client_key.serialize_der().try_into().unwrap(),
+        )
+        .unwrap()
     };
     let (addr, _identities, stop, serving) = serve_tls(&config).await;
     assert_eq!(dial(addr, client(&original)).await.unwrap(), 42);

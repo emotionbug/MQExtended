@@ -14,7 +14,7 @@ use mqx_iot::sigv4::{self, Credential};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{PrivateKeyDer, ServerName},
 };
 use serde_json::{Value, json};
@@ -51,7 +51,7 @@ fn identity(name: &str, ca: &CertifiedIssuer<'_, KeyPair>) -> (rcgen::Certificat
 }
 
 fn acceptor(leaf: &rcgen::Certificate, key: &KeyPair) -> TlsAcceptor {
-    let config = ServerConfig::builder_with_provider(ring::default_provider().into())
+    let config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -66,7 +66,7 @@ fn acceptor(leaf: &rcgen::Certificate, key: &KeyPair) -> TlsAcceptor {
 fn connector(ca: &CertifiedIssuer<'_, KeyPair>) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
-    let config = ClientConfig::builder_with_provider(ring::default_provider().into())
+    let config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)

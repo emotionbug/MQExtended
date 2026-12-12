@@ -1,4 +1,4 @@
-https://raw.githubusercontent.com/mongodb/mongo-rust-driver/2bde36dba3e8ea75dd3a60dda0321816a7f916ce/LICENSE
+https://raw.githubusercontent.com/mongodb/mongo-rust-driver/ea756de533cd682fc8b47d56ae8e11707c0a861f/LICENSE
 
                                  Apache License
                            Version 2.0, January 2004

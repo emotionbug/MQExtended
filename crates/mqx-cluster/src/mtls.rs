@@ -166,7 +166,7 @@ impl Tls {
 
 impl Configs {
     fn parse(node_id: u64, [ca, cert, key]: &[Vec<u8>; 3]) -> Result<Self, ClusterError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(ca) {
             roots
@@ -347,7 +347,8 @@ mod tests {
             .unwrap();
         let verifier = NodeVerifier {
             roots: Arc::new(roots),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
         };
         let now = UnixTime::now();
         assert!(

@@ -276,7 +276,7 @@ async fn exercise_presigned_listener() {
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
     let tls_connector = TlsConnector::from(Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)

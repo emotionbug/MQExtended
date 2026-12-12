@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64.workspace = true
 chrono = "0.4"
 hex = "0.4"
 http = "1"
@@ -21,7 +21,7 @@ ring = "0.17"
 openssl = "0.10.82"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.11"
+sha2.workspace = true
 uuid = { version = "1", features = ["serde", "v4"] }
 x509-parser = "0.18.1"
 zeroize = "1"

@@ -1,4 +1,4 @@
-https://raw.githubusercontent.com/databendlabs/openraft/6d3ede17b4b7999db92225b48ae5909680212780/LICENSE-MIT
+https://raw.githubusercontent.com/databendlabs/openraft/949610b8add14d9509fcdfa52089da21144272d4/LICENSE-MIT
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

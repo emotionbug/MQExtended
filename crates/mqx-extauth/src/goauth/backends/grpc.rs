@@ -199,7 +199,7 @@ async fn tls_config(ca: &str, cert: &str, key: &str, log: &Log) -> Result<TlsCon
         ));
     }
     let config = ClientConfig::builder_with_details(
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         Arc::new(TlsTime),
     )
     .with_safe_default_protocol_versions()

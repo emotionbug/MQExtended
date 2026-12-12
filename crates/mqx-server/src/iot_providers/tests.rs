@@ -2,7 +2,7 @@ use std::{convert::Infallible, net::Ipv4Addr};
 
 use hyper::{body::Incoming, server::conn::http1 as server_http1, service::service_fn};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
-use rustls::{ServerConfig, crypto::ring, pki_types::PrivateKeyDer};
+use rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivateKeyDer};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -394,7 +394,7 @@ fn tls_fixture(name: &str) -> (tempfile::TempDir, PathBuf, TlsAcceptor) {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     std::fs::write(&ca_file, cert.pem()).unwrap();
-    let server_tls = ServerConfig::builder_with_provider(ring::default_provider().into())
+    let server_tls = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

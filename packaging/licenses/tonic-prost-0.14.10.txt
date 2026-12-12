@@ -1,4 +1,4 @@
-https://raw.githubusercontent.com/grpc/grpc-rust/4c0f455c264fe2ec9f9ab5d0cc7fd2824d5daf70/LICENSE
+https://raw.githubusercontent.com/grpc/grpc-rust/d58edc2d0013a5a8644209555423416ce4594202/LICENSE
 
 Copyright 2019 gRPC authors.
 

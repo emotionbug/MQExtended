@@ -252,7 +252,7 @@ pub(crate) fn pg_tls_connector(
     key: Option<PathBuf>,
 ) -> Result<TlsConnector, LoadError> {
     let error = || LoadError::new(CONNECTION_ERROR);
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     let verifier = PgVerifier {
         algorithms: provider.signature_verification_algorithms,
         roots,

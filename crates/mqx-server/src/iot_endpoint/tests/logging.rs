@@ -91,7 +91,7 @@ async fn logging_uses_exact_operator_grants_and_delivers_committed_mqtt_metadata
     let server = tokio::spawn(endpoint.run(broker.clone(), Arc::new(|| true)));
     let mut roots = RootCertStore::empty();
     roots.add(ca.der().clone()).unwrap();
-    let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)

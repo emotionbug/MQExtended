@@ -25,7 +25,7 @@ use openssl::{
 
 use rustls::{
     RootCertStore, ServerConfig, SupportedCipherSuite,
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier,
     version::{TLS12, TLS13},
@@ -236,7 +236,7 @@ fn openssl_acceptor(
     let provider = cipher_provider(tls.ciphers.as_deref(), tls.ciphers_tls13.as_deref())?;
     let (mut tls12, mut tls13) = (String::new(), String::new());
     for suite in provider.cipher_suites {
-        let (name, _) = cipher_names(suite).expect("known ring cipher suite");
+        let (name, _) = cipher_names(suite).expect("known rustls cipher suite");
         let list = if suite.version() == &TLS13 {
             &mut tls13
         } else {
@@ -334,7 +334,7 @@ fn cipher_provider(
     ciphers: Option<&str>,
     ciphers_tls13: Option<&str>,
 ) -> Result<rustls::crypto::CryptoProvider, String> {
-    let mut provider = ring::default_provider();
+    let mut provider = aws_lc_rs::default_provider();
     if ciphers.is_some() || ciphers_tls13.is_some() {
         let mut suites = Vec::new();
         let (tls13, tls12) = provider.cipher_suites.split_at(3);

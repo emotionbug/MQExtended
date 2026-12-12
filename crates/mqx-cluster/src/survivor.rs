@@ -111,9 +111,7 @@ impl Incarnation {
         hash.update(self.number.to_be_bytes());
         hash.update(node_id.to_be_bytes());
         let mut nonce = [0; 32];
-        rustls::crypto::ring::default_provider()
-            .secure_random
-            .fill(&mut nonce)
+        getrandom::fill(&mut nonce)
             .map_err(|_| io::Error::other("unable to generate a cluster identity"))?;
         hash.update(nonce);
         let lineage = Arc::make_mut(&mut self.lineage);

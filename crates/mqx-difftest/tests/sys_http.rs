@@ -178,9 +178,13 @@ fn scenario(kind: BrokerKind, mode: Mode, [mqtt, http]: [u16; 2]) -> Transcript 
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
+            ClientConfig::builder_with_provider(
+                rustls::crypto::aws_lc_rs::default_provider().into(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
         )
     });
     let mut process = start(kind, temp.path(), conf);
