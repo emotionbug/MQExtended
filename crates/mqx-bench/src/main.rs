@@ -62,6 +62,9 @@ enum Command {
         /// Separate existing state parents for cluster voters 1, 2 and 3.
         #[arg(long, num_args = 3, value_names = ["NODE1", "NODE2", "NODE3"])]
         voter_state_dirs: Vec<PathBuf>,
+        /// Also run this earlier MQExtended executable, on fresh state.
+        #[arg(long)]
+        baseline_bin: Option<PathBuf>,
         /// Tokio runtime workers per MQExtended process.
         #[arg(long, default_value_t = 2)]
         broker_workers: usize,
@@ -207,11 +210,11 @@ struct Report<'a> {
 fn print_table(out: &mut impl Write, rows: &[Comparison]) -> io::Result<()> {
     writeln!(
         out,
-        "| Broker | Pattern | Publishers → subscribers | QoS | Publish/s | Deliver/s | P50 ms | P95 ms | P99 ms | Lost | Duplicates | Connect/s |"
+        "| Broker | Build | Pattern | Publishers → subscribers | QoS | Publish/s | Deliver/s | P50 ms | P95 ms | P99 ms | Lost | Duplicates | Connect/s | RSS B/conn | CPU s/M pub | Disk B/pub |"
     )?;
     writeln!(
         out,
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     )?;
     for row in rows {
         let workload = &row.workload;
@@ -220,12 +223,14 @@ fn print_table(out: &mut impl Write, rows: &[Comparison]) -> io::Result<()> {
         let fmt = |ns: Option<u64>| {
             ns.map_or_else(|| "—".to_owned(), |ns| format!("{:.3}", ns as f64 / 1e6))
         };
+        let units = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
         let pattern = clap::ValueEnum::to_possible_value(&workload.pattern).unwrap();
         let qos = clap::ValueEnum::to_possible_value(&workload.qos).unwrap();
         writeln!(
             out,
-            "| {} | {} | {} → {} | {} | {:.0} | {:.0} | {} | {} | {} | {} | {} | {:.0} |",
+            "| {} | {} | {} | {} → {} | {} | {:.0} | {:.0} | {} | {} | {} | {} | {} | {:.0} | {} | {} | {} |",
             row.broker,
+            row.build,
             pattern.get_name(),
             workload.publishers,
             workload.subscribers,
@@ -237,7 +242,10 @@ fn print_table(out: &mut impl Write, rows: &[Comparison]) -> io::Result<()> {
             fmt(latency.p99_ns),
             result.lost,
             result.duplicates,
-            result.connections_per_second
+            result.connections_per_second,
+            units(row.resources.rss_bytes_per_connection),
+            units(row.resources.cpu_seconds_per_million_publishes),
+            units(row.resources.write_bytes_per_publish),
         )?;
     }
     Ok(())
@@ -291,12 +299,14 @@ async fn run(command: Command) -> Result<(), Box<dyn error::Error>> {
             state_dir,
             voter_state_dirs,
             broker_workers,
+            baseline_bin,
             json,
         } => {
             let options = ComparisonOptions {
                 state_dir,
                 voter_state_dirs,
                 broker_workers,
+                baseline_bin,
             };
             let workloads = match pattern {
                 Some(pattern) => vec![shape.workload(&traffic, pattern)],
@@ -315,8 +325,8 @@ async fn run(command: Command) -> Result<(), Box<dyn error::Error>> {
             for row in &results {
                 traffic.qualify(&row.result).map_err(|error| {
                     format!(
-                        "{} {:?}/{:?}: {error}",
-                        row.broker, row.workload.pattern, row.workload.qos
+                        "{} ({}) {:?}/{:?}: {error}",
+                        row.broker, row.build, row.workload.pattern, row.workload.qos
                     )
                 })?;
             }

@@ -18,7 +18,9 @@ use serde_json::{Map, json};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::{Error, Load, LoadResult, load, mqtt::Client};
+use crate::{
+    Error, Load, LoadResult, Resources, mqtt::Client, resources::Sample, workload::measured_load,
+};
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -45,6 +47,8 @@ pub struct ComparisonOptions {
     /// Optional cluster-only overrides, in voter order. Empty means `state_dir` for all.
     pub voter_state_dirs: Vec<PathBuf>,
     pub broker_workers: usize,
+    /// Run the same workload on this older executable before the candidate.
+    pub baseline_bin: Option<PathBuf>,
 }
 
 impl ComparisonOptions {
@@ -56,6 +60,9 @@ impl ComparisonOptions {
 #[derive(Debug, Clone, Serialize)]
 pub struct Comparison {
     pub broker: Broker,
+    pub build: &'static str,
+    pub executable: PathBuf,
+    pub resources: Resources,
     pub workload: Load,
     pub storage: &'static str,
     pub result: LoadResult,
@@ -95,32 +102,44 @@ pub async fn compare(
             version: version.to_owned(),
         });
     }
-    let mut results = Vec::with_capacity(workloads.len() * 3);
+    let baseline = options.baseline_bin.clone().map(binary).transpose()?;
+    let mut builds = vec![(Broker::Mosquitto, "reference", &mosquitto)];
+    for broker in [Broker::Standalone, Broker::Cluster] {
+        if let Some(old) = &baseline {
+            builds.push((broker, "baseline", old));
+        }
+        builds.push((broker, "candidate", &mqextended));
+    }
+    let mut results = Vec::with_capacity(workloads.len() * builds.len());
     for workload in workloads {
-        for (broker, binary) in [
-            (Broker::Mosquitto, &mosquitto),
-            (Broker::Standalone, &mqextended),
-            (Broker::Cluster, &mqextended),
-        ] {
+        for &(broker, build, binary) in &builds {
             let autosave = !workload.clean_session && !matches!(broker, Broker::Cluster);
             let processes = Processes::start(broker, binary, options, autosave).await?;
-            let result = load(&processes.addresses, workload)
-                .await
-                .map_err(|source| {
-                    let mut logs = String::new();
-                    for (idx, node) in processes.nodes.iter().enumerate() {
-                        writeln!(logs, "Node {}:\n{}", idx + 1, node.log_tail()).unwrap();
-                    }
-                    Error::Workload {
-                        broker,
-                        pattern: workload.pattern,
-                        qos: workload.qos,
-                        source: Box::new(source),
-                        logs,
-                    }
-                })?;
+            let sample = || Sample::read(processes.nodes.iter().map(|node| node.child.id()));
+            let idle = sample();
+            let mut connected = None;
+            let result = measured_load(&processes.addresses, workload, || {
+                connected = Some(sample());
+            })
+            .await
+            .map_err(|source| {
+                let mut logs = String::new();
+                for (idx, node) in processes.nodes.iter().enumerate() {
+                    writeln!(logs, "Node {}:\n{}", idx + 1, node.log_tail()).unwrap();
+                }
+                Error::Workload {
+                    broker,
+                    pattern: workload.pattern,
+                    qos: workload.qos,
+                    source: Box::new(source),
+                    logs,
+                }
+            })?;
             results.push(Comparison {
                 broker,
+                build,
+                executable: binary.clone(),
+                resources: Resources::measure(idle, connected.unwrap(), sample(), &result),
                 workload: workload.clone(),
                 storage: match broker {
                     Broker::Cluster => "raft-quorum",

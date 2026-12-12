@@ -21,5 +21,8 @@ tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["feature"] }
+
 [lints]
 workspace = true

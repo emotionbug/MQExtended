@@ -23,6 +23,7 @@
 
 mod accounting;
 mod mqtt;
+mod resources;
 mod runner;
 mod workload;
 
@@ -33,6 +34,7 @@ use mqx_codec::QoS;
 use serde::Serialize;
 use thiserror::Error;
 
+pub use resources::Resources;
 pub use runner::{Broker, Comparison, ComparisonOptions, compare};
 pub use workload::{load, storm};
 

@@ -2326,6 +2326,7 @@ dependencies = [
  "bytes",
  "clap",
  "mqx-codec",
+ "nix",
  "rcgen",
  "serde",
  "serde_json",

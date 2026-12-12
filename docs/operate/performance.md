@@ -11,8 +11,9 @@ cargo build --release -p mqx-server -p mqx-bench
 export MOSQUITTO_BUILD_DIR=$HOME/mqx-reference/mosquitto/build
 target/release/mqx-bench compare \
     --seconds 30 --rate 100 --json results.json
-# persistent sessions, one-to-one:
-target/release/mqx-bench compare --pattern one-to-one --publishers 200 --subscribers 200 \
+# Compare a previous binary with this build, using persistent sessions:
+target/release/mqx-bench compare --baseline-bin /path/to/previous/mqextended \
+    --pattern one-to-one --publishers 200 --subscribers 200 \
     --qos 1 --persistent --rate 1000 --seconds 30 --drain-seconds 10 \
     --require-p99-below-ms 50 --json persistent.json
 ```
@@ -20,6 +21,17 @@ target/release/mqx-bench compare --pattern one-to-one --publishers 200 --subscri
 Run the comparison as an unprivileged user. MQTT clients use loopback TCP; the three cluster peers use mutual TLS with fresh credentials. `--state-dir` selects the parent for fresh process directories. To use separate local devices, also pass `--voter-state-dirs /disk1/bench /disk2/bench /disk3/bench` with three existing, writable parents. Each voter keeps its WAL and snapshots in its own private run directory. The report records the three parents, not their physical independence. For separate hosts, run `load` against their endpoints instead.
 
 `compare --persistent` enables disk persistence with default autosave for both Mosquitto and standalone MQExtended. Clean standalone rows stay in memory. The report's `storage` field distinguishes `memory`, `autosave` and `raft-quorum`.
+
+With `--baseline-bin`, the report includes Mosquitto once and both MQExtended builds in each mode. On Linux, `resources` sums the broker processes, not the load generator. Missing counters are `null`.
+
+- Memory per connection is the RSS increase from startup to the point where all clients are ready, divided by their count. It includes subscriptions. Use enough clients to outweigh startup noise.
+- CPU seconds per million publishes and disk bytes per publish cover the load and drain, not startup. A fan-out publish counts once regardless of the number of subscribers. Linux `write_bytes` counts storage writes attributed to the processes, not syncs or durable messages. A short autosave run can show zero.
+- To check for leaks, keep the same broker running. Sample `/proc/<pid>/status` (`VmRSS`) and `/proc/<pid>/fd` after each identical burst. Compare latency and descriptor counts after the same drain period. For example:
+
+```sh
+target/release/mqx-bench storm --endpoint 127.0.0.1:1883 \
+    --clients 2000 --persistent --rate 8000 --seconds 60
+```
 
 To test a CI release, use the `mqextended-linux-<full commit SHA>` and `mqx-bench-linux-<full commit SHA>` artifacts from the `linux-bundle` job. After extracting each bundle, verify it with `sha256sum --check --strict SHA256SUMS` in its directory and restore the executable bit on `bin/mqextended` and `mqx-bench`, respectively. Set `MQEXTENDED_RELEASE_BIN` to the broker binary's absolute path. For comparable runs, keep the load generator, worker count, storage and Mosquitto binary fixed.
 

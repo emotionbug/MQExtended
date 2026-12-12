@@ -185,6 +185,14 @@ async fn establish(
 
 /// Run one workload. Endpoints are assigned round-robin for each client role.
 pub async fn load(addresses: &[SocketAddr], config: &Load) -> Result<LoadResult, Error> {
+    measured_load(addresses, config, || {}).await
+}
+
+pub(crate) async fn measured_load(
+    addresses: &[SocketAddr],
+    config: &Load,
+    connected: impl FnOnce(),
+) -> Result<LoadResult, Error> {
     validate_load(addresses, config)?;
     let run = nonce();
     let connecting = Instant::now();
@@ -197,6 +205,7 @@ pub async fn load(addresses: &[SocketAddr], config: &Load) -> Result<LoadResult,
         connect_latency.record(connection.latency);
     }
     let connections = (publishers.len() + subscribers.len()) as u64;
+    connected();
     let window = Window::new(config.duration)?;
     let drain_deadline = window
         .end
