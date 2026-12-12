@@ -40,6 +40,7 @@
         "max_packet_size": { "type": "integer", "minimum": 0 },
         "max_queued_bytes": { "type": "integer", "minimum": 0 },
         "max_queued_messages": { "type": "integer", "minimum": 0 },
+        "memory_high_watermark": { "type": "integer", "minimum": 0 },
         "message_size_limit": { "type": "integer", "minimum": 0 },
         "persistent_client_expiration": { "type": "string", "pattern": "^(never|[0-9]+[shdwmy])$" },
         "queue_qos0_messages": { "type": "boolean" },

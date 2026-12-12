@@ -98,6 +98,8 @@ Each voter gets its own numbered StatefulSet, a peer Service with a fixed IP, a 
 
 The chart probes `/api/v1/mqx/live` on loopback every 10 seconds. At startup the probe allows up to 30 minutes (180 failures) for the broker to replay its log. After startup, the container is restarted after 18 failures in a row, about three minutes. Neither probe needs a quorum. Whether a Pod receives MQTT traffic is still decided by `/api/v1/mqx/ready`.
 
+To stop routing new clients to a Pod before it reaches its memory limit, set `brokerOptions.memory_high_watermark` in bytes (for example, `402653184` for 384 MiB). Leave room for queued messages and work in progress. At the threshold the Pod becomes unready, not unhealthy. Set `0` to disable this check.
+
 ### Upgrade or roll back
 
 To upgrade MQExtended, run `helm upgrade` with the new chart and image. Keep the namespace, the release name and the PVCs. The brokers then replace themselves with the new release one at a time. The cluster keeps serving and keeps its sessions, queues and retained messages. `helm rollback` goes back the same way. [Upgrades](../operate/upgrades.md) explains when going back is no longer possible.
