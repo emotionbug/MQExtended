@@ -42,6 +42,7 @@ pub struct ServerConfig {
     pub sparkplug_aware: bool,
     /// Explicit plugins in initialization order.
     pub plugin_inventory: Vec<&'static str>,
+    #[cfg(feature = "external-auth")]
     /// Natively implemented third-party auth plugins in declaration order.
     /// A listener refers to one by its index.
     pub external_plugins: Vec<ExternalPluginConfig>,
@@ -70,6 +71,7 @@ pub struct DynamicSecurityConfig {
     pub before_file: bool,
 }
 
+#[cfg(feature = "external-auth")]
 /// A built-in auth plugin selected by its library filename, and its options.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternalPluginConfig {
@@ -164,7 +166,7 @@ pub struct ListenerConfig {
     pub mount_point: Option<String>,
     pub security: SecurityConfig,
     pub dynamic_security: Option<DynamicSecurityConfig>,
-    /// Index into [`ServerConfig::external_plugins`].
+    /// Index into the configured external plugins, if enabled.
     pub external_plugin: Option<usize>,
     pub sparkplug_aware: bool,
     pub tls: TlsConfig,
@@ -542,6 +544,7 @@ impl Default for Parser {
                 dynamic_security: None,
                 sparkplug_aware: false,
                 plugin_inventory: Vec::new(),
+                #[cfg(feature = "external-auth")]
                 external_plugins: Vec::new(),
                 limits: BrokerLimits::default(),
                 log: LogConfig::default(),

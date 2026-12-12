@@ -1,8 +1,9 @@
 use super::{
-    Arc, BTreeSet, DynamicSecurityConfig, ExternalPluginConfig, ListenerConfig, ListenerProtocol,
-    ParseError, ParseResult, Parser, Path, PathBuf, ServerConfig, ServerError, Value, empty,
-    member, required, unsupported,
+    Arc, BTreeSet, DynamicSecurityConfig, ListenerConfig, ParseError, ParseResult, Parser, Path,
+    PathBuf, ServerConfig, ServerError, Value, empty, member, required, unsupported,
 };
+#[cfg(feature = "external-auth")]
+use super::{ExternalPluginConfig, ListenerProtocol};
 
 /// Startup-only file callbacks declared through the plugin directives.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -46,6 +47,7 @@ impl ServerConfig {
         self.security.file_plugins = bound.security.file_plugins.clone();
         self.sparkplug_aware = bound.sparkplug_aware;
         self.plugin_inventory.clone_from(&bound.plugin_inventory);
+        #[cfg(feature = "external-auth")]
         self.external_plugins.clone_from(&bound.external_plugins);
         self.dynamic_security = bound.dynamic_security.clone();
         for (fresh, bound) in self.listeners.iter_mut().zip(&bound.listeners) {
@@ -82,6 +84,7 @@ impl ServerConfig {
                 )));
             }
             let builtin = self.security_for(listener);
+            #[cfg(feature = "external-auth")]
             if listener
                 .external_plugin
                 .is_some_and(|id| self.external_plugins[id].library == mqx_extauth::Library::Kms)
@@ -174,6 +177,7 @@ enum Kind {
     PasswordFile(Option<PathBuf>),
     AclFile(Option<PathBuf>),
     SparkplugAware,
+    #[cfg(feature = "external-auth")]
     External(ExternalPluginConfig),
 }
 
@@ -184,6 +188,7 @@ impl Kind {
             Self::PasswordFile(_) => "password-file",
             Self::AclFile(_) => "acl-file",
             Self::SparkplugAware => "sparkplug-aware",
+            #[cfg(feature = "external-auth")]
             Self::External(plugin) => plugin.library.label(),
         }
     }
@@ -216,6 +221,7 @@ impl Kind {
             Self::AclFile(file) if key == "acl_file" => *file = Some(option_path(key, value)?),
             Self::SparkplugAware => {}
             // plugin_v4.c: plugin__load_v4 hands every option to the library.
+            #[cfg(feature = "external-auth")]
             Self::External(plugin) => plugin.options.push((key.into(), value.into())),
             other => return Err(format!("{}: Unknown option '{key}'.", other.label()).into()),
         }
@@ -296,7 +302,7 @@ impl Parser {
         }
         let path = required(object, "path")?.text()?;
         let name = member(object, "name").map(Value::text).transpose()?;
-        let deny = member(object, "deny_special_chars")
+        let deny_special_chars = member(object, "deny_special_chars")
             .map(Value::boolean)
             .transpose()?;
         let options = member(object, "options").map(Value::object).transpose()?;
@@ -321,8 +327,12 @@ impl Parser {
         } else {
             loaded.global = name.is_none();
         }
-        if let (Some(deny), Kind::External(plugin)) = (deny, &mut loaded.kind) {
-            // V5 callbacks ignore deny_special_chars; the v2-v4 implementations honor it.
+        // Stock v5 callbacks ignore this option in both builds. Still check
+        // its JSON type above; only external v2-v4 callbacks use the value.
+        #[cfg(not(feature = "external-auth"))]
+        let _ = deny_special_chars;
+        #[cfg(feature = "external-auth")]
+        if let (Some(deny), Kind::External(plugin)) = (deny_special_chars, &mut loaded.kind) {
             if plugin.library == mqx_extauth::Library::Kms {
                 return Err("mqext-kms does not accept deny_special_chars; use acl_file for topic authorization.".into());
             }
@@ -382,6 +392,11 @@ impl Parser {
             Some(("mosquitto_password_file", "so" | "dll")) => Kind::PasswordFile(None),
             Some(("mosquitto_acl_file", "so" | "dll")) => Kind::AclFile(None),
             Some(("mosquitto_sparkplug_aware", "so" | "dll")) => Kind::SparkplugAware,
+            #[cfg(not(feature = "external-auth"))]
+            _ => {
+                return Err(format!("Plugin '{path}' is not available in the lite build.").into());
+            }
+            #[cfg(feature = "external-auth")]
             _ => match mqx_extauth::Library::from_path(path) {
                 Some(library) => Kind::External(ExternalPluginConfig {
                     path: path.into(),
@@ -481,6 +496,7 @@ impl Parser {
                     })?;
                     config.sparkplug_aware |= plugin.global;
                 }
+                #[cfg(feature = "external-auth")]
                 Kind::External(external) => {
                     let id = config.external_plugins.len();
                     apply_to_listeners(config, plugin.global, local, |listener| {

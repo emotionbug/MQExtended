@@ -22,11 +22,12 @@ mod transport;
 
 use std::{io, path::PathBuf};
 
+#[cfg(feature = "external-auth")]
+pub use config::ExternalPluginConfig;
 pub use config::{
-    BrokerLimits, DynamicSecurityConfig, ExternalPluginConfig, FilePlugins, IotJitr,
-    ListenerConfig, ListenerProtocol, LogConfig, LogDestination, LogType, PersistenceConfig,
-    ProxyProtocol, SecurityConfig, ServerConfig, SocketDomain, TlsConfig, TlsVersion,
-    parse_command_line_port,
+    BrokerLimits, DynamicSecurityConfig, FilePlugins, IotJitr, ListenerConfig, ListenerProtocol,
+    LogConfig, LogDestination, LogType, PersistenceConfig, ProxyProtocol, SecurityConfig,
+    ServerConfig, SocketDomain, TlsConfig, TlsVersion, parse_command_line_port,
 };
 pub use http_api::{HttpApi, broker_is_live};
 pub use iot_dispatch::IotDispatch;

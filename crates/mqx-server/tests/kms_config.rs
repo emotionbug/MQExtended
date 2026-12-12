@@ -1,3 +1,5 @@
+#![cfg(feature = "external-auth")]
+
 use std::{fs, path::Path};
 
 use mqx_extauth::Library;

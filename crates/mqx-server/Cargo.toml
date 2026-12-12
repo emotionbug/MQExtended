@@ -10,6 +10,10 @@ license.workspace = true
 name = "mqextended"
 path = "src/main.rs"
 
+[features]
+default = ["external-auth"]
+external-auth = ["dep:mqx-extauth"]
+
 [dependencies]
 mqx-auth.workspace = true
 mqx-atrest.workspace = true
@@ -17,7 +21,7 @@ mqx-bridge = { path = "../mqx-bridge" }
 mqx-broker.workspace = true
 mqx-cluster = { path = "../mqx-cluster" }
 mqx-codec.workspace = true
-mqx-extauth.workspace = true
+mqx-extauth = { workspace = true, optional = true }
 mqx-iot.workspace = true
 mqx-proxy = { path = "../mqx-proxy", features = ["tokio"] }
 mqx-topic.workspace = true

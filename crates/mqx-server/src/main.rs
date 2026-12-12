@@ -367,6 +367,7 @@ fn add_local_http(config: &mut ServerConfig) {
 /// Mosquitto src/plugin_init.c: plugin__load_all initializes plugins before
 /// any listener opens; plugin_v4.c: plugin__load_v4 logs the callbacks it
 /// found and registers them.
+#[cfg(feature = "external-auth")]
 async fn load_external_plugins(
     config: &ServerConfig,
 ) -> Result<Vec<Arc<dyn ExternalSecurity>>, ServerError> {
@@ -671,7 +672,10 @@ async fn run_broker(
     log_topics: LogTopics,
     shutdown: &mut ShutdownLog,
 ) -> Result<(), ServerError> {
+    #[cfg(feature = "external-auth")]
     let external = load_external_plugins(&config).await?;
+    #[cfg(not(feature = "external-auth"))]
+    let external: [Arc<dyn ExternalSecurity>; 0] = [];
     let result = serve_broker(config, cli, logging, log_topics, shutdown, &external).await;
     // Mosquitto plugin_v4.c: plugin__cleanup_v4 runs each plugin's cleanup
     // only after serving has stopped.

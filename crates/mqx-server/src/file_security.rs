@@ -109,7 +109,7 @@ struct PolicyGroup {
 
 impl SecurityHandles {
     /// `external` holds the initialized auth plugins, indexed like
-    /// [`ServerConfig::external_plugins`].
+    /// the external plugins in the order they were configured.
     pub(super) fn new(
         config: &ServerConfig,
         external: &[Arc<dyn ExternalSecurity>],
