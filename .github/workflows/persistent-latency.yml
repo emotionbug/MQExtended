@@ -31,13 +31,13 @@ jobs:
             select(.head_repository.full_name == $repo and .event == "push" and .head_branch == "main" and
                    .path == ".github/workflows/ci.yml" and .conclusion == "success") | .head_sha')
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.release_run }}
           name: mqextended-linux-${{ steps.release.outputs.sha }}
           path: broker
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.release_run }}
@@ -81,7 +81,7 @@ jobs:
               --require-p99-below-ms 50 --state-dir "$TMPDIR" --json "results/$rate.json" || failed=1
           done
           exit "$failed"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: persistent-first-${{ matrix.first }}

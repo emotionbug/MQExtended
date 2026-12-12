@@ -4,11 +4,12 @@ Set up your toolchain and build the Mosquitto references you need to develop and
 
 ## Toolchain
 
-Rust stable via rustup; `rust-toolchain.toml` pins the channel and adds clippy and rustfmt. Ubuntu's packaged `rustc` ships without Cargo, so install rustup even if `rustc` is present:
+Use rustup to get the Rust release, Clippy and rustfmt specified in `rust-toolchain.toml`. Run these commands from the repository root:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
 export PATH="$HOME/.cargo/bin:$PATH"
+rustup toolchain install
 ```
 
 ## Mosquitto reference build
