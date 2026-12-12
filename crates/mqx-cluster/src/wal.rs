@@ -1,11 +1,12 @@
 // The Raft storage integration follows OpenRaft's examples/log-wal (MIT OR Apache-2.0).
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::io;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use mqx_atrest::{DataKey, OVERHEAD};
@@ -38,6 +39,10 @@ const ENTRY_VERSION: u16 = 2;
 pub struct WalMetrics {
     /// Entries accepted for append, including Raft control and lease entries.
     pub appended_entries: u64,
+    /// Append callbacks still waiting for the WAL worker.
+    pub pending_appends: usize,
+    /// Age of the oldest such append, or zero when none are pending.
+    pub oldest_pending: Duration,
     /// Filesystem-sync batches attempted by the WAL worker. A batch spanning
     /// multiple WAL files can sync more than one file.
     pub sync_batches: u64,
@@ -51,8 +56,12 @@ pub struct WalMetrics {
     pub queue_wait_max: Duration,
 }
 
+// The WAL completes append callbacks in enqueue order, including grouped syncs.
+type Pending = Arc<Mutex<VecDeque<Instant>>>;
+
 struct Inner {
     log: raft_log::RaftLog<WalTypes>,
+    pending: Pending,
     pending_commit: Option<LogId>,
     appended_entries: u64,
     truncations: u64,
@@ -144,6 +153,7 @@ impl Wal {
         Ok(Self {
             inner: Arc::new(RwLock::new(Some(Inner {
                 log,
+                pending: Pending::default(),
                 pending_commit: None,
                 appended_entries: 0,
                 truncations: 0,
@@ -173,8 +183,11 @@ impl Wal {
         // raft-log exposes the worker's counters only through its full stats.
         // Counting flush callbacks does not account for syncs during rotation.
         let flush = inner.log.stat().flush_metrics;
+        let pending = inner.pending.lock().unwrap();
         Ok(WalMetrics {
             appended_entries: inner.appended_entries,
+            pending_appends: pending.len(),
+            oldest_pending: pending.front().map_or(Duration::ZERO, Instant::elapsed),
             sync_batches: flush.sync_batch_count,
             sync_time: Duration::from_micros(flush.sync_us),
             sync_max: Duration::from_micros(flush.sync_max_us),
@@ -369,7 +382,12 @@ impl RaftLogStorage<Types> for Wal {
         log.record_commit()?;
         let count = encoded.len() as u64;
         log.log.append(encoded)?;
-        log.log.flush(true, Some(Flushed::Raft(callback)))?;
+        let pending = log.pending.clone();
+        pending.lock().unwrap().push_back(Instant::now());
+        if let Err(error) = log.log.flush(true, Some(Flushed::Raft(callback, pending))) {
+            log.pending.lock().unwrap().pop_back();
+            return Err(error);
+        }
         log.appended_entries = log.appended_entries.saturating_add(count);
         Ok(())
     }
@@ -587,14 +605,17 @@ impl Decode for StoredVote {
 }
 
 enum Flushed {
-    Raft(IOFlushed<Types>),
+    Raft(IOFlushed<Types>, Pending),
     Await(oneshot::Sender<io::Result<()>>),
 }
 
 impl raft_log::Callback for Flushed {
     fn send(self, result: io::Result<()>) {
         match self {
-            Self::Raft(callback) => callback.io_completed(result),
+            Self::Raft(callback, pending) => {
+                pending.lock().unwrap().pop_front();
+                callback.io_completed(result);
+            }
             Self::Await(tx) => {
                 let _ = tx.send(result);
             }
@@ -641,6 +662,8 @@ mod tests {
         rx.await.unwrap().unwrap();
         let appended = wal.metrics().await.unwrap();
         assert_eq!(appended.appended_entries, 1);
+        assert_eq!(appended.pending_appends, 0);
+        assert_eq!(appended.oldest_pending, Duration::ZERO);
         assert!(appended.sync_batches > voted.sync_batches);
         assert!(appended.sync_time >= voted.sync_time);
         assert!(appended.sync_max >= voted.sync_max);

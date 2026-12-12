@@ -644,6 +644,34 @@ fn log_none_clears_previous_selections_but_not_following_selections() {
     assert!(!config.log.connection_messages);
 }
 
+#[test]
+fn shared_database_rejects_mixed_authorities_and_ambiguous_ownership() {
+    let db = json!({"node_id": 2, "connection_file": "/secrets/pg"});
+    let mut config = json!({"shared_database": db});
+    let parsed = parse(&config);
+    assert_eq!(parsed.shared_database.unwrap().node_id, 2);
+    assert!(!parsed.auto_recover);
+    for (key, value) in [
+        ("cluster", cluster()["cluster"].clone()),
+        ("persistence", json!(true)),
+        ("auto_recover", json!(true)),
+        ("auto_recover_timeout", json!(1000)),
+        ("aws_iot_config", json!("aws.json")),
+    ] {
+        config[key] = value;
+        reject(&config);
+        config.as_object_mut().unwrap().remove(key);
+    }
+    for invalid in [
+        json!({"node_id":0,"connection_file":"pg"}),
+        json!({"node_id":1,"connection_file":""}),
+        json!({"node_id":1,"password":"do-not-log"}),
+        json!({"node_id":1,"connection_file":"pg","cluster":"wrong"}),
+    ] {
+        reject(&json!({"shared_database":invalid}));
+    }
+}
+
 fn cluster() -> Value {
     json!({"cluster":{
         "node_id":u64::MAX, "bind":"[::]:9001", "data_dir":"raft storage",

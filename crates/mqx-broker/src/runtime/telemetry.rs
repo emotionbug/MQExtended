@@ -74,10 +74,20 @@ impl Broker {
         }
     }
 
+    /// Time between a successful Raft reply and local application.
+    pub fn raft_apply_latency(&self) -> Option<crate::ProposalHistogram> {
+        let Log::Replicated(log) = &self.0.log else {
+            return None;
+        };
+        log.apply_wait
+            .as_ref()
+            .map(|histogram| histogram.snapshot())
+    }
+
     pub fn raft_metrics(&self) -> Option<mqx_cluster::ClusterMetrics> {
         match &self.0.log {
             Log::Local { .. } => None,
-            Log::Replicated(log) => Some(log.cluster.metrics()),
+            Log::Replicated(log) => log.cluster.raft().map(Cluster::metrics),
         }
     }
 
@@ -100,7 +110,7 @@ impl Broker {
     pub async fn wal_metrics(&self) -> Option<mqx_cluster::WalMetrics> {
         match &self.0.log {
             Log::Local { .. } => None,
-            Log::Replicated(log) => log.cluster.wal_metrics().await.ok(),
+            Log::Replicated(log) => log.cluster.raft()?.wal_metrics().await.ok(),
         }
     }
 
@@ -194,6 +204,9 @@ impl Broker {
     }
 
     async fn sample_cluster(&self, log: &ReplicatedLog, wall: u64, interval: u64) {
+        if let Replica::Database(db) = &log.cluster {
+            db.sample(self.sample_node(log.owner));
+        }
         if log.cluster.leader() != Some(log.owner.node) || log.clock_anchor().is_none() {
             return;
         }
@@ -202,33 +215,11 @@ impl Broker {
         if last == Some(wall) || !(startup || wall.is_multiple_of(interval)) {
             return;
         }
-        let mut nodes = BTreeMap::from([(log.owner.node, self.sample_node(log.owner))]);
-        let mut requests = JoinSet::new();
-        let Ok(body) = rmp_serde::to_vec(&fast::Request::SysSample) else {
-            unreachable!()
+        let mut nodes = match &log.cluster {
+            Replica::Database(db) => db.samples(),
+            Replica::Raft(raft) => Self::peer_samples(raft, log.owner.node).await,
         };
-        let body = Bytes::from(body);
-        for (node, status) in log.cluster.node_statuses() {
-            if node != log.owner.node && status == NodeStatus::Alive {
-                let cluster = log.cluster.clone();
-                let body = body.clone();
-                requests.spawn(async move {
-                    let result = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        cluster.mesh().request(node, body),
-                    )
-                    .await;
-                    (node, result)
-                });
-            }
-        }
-        while let Some(result) = requests.join_next().await {
-            if let Ok((node, Ok(Ok(body)))) = result
-                && let Ok(sample) = rmp_serde::from_slice(&body)
-            {
-                nodes.insert(node, sample);
-            }
-        }
+        nodes.insert(log.owner.node, self.sample_node(log.owner));
         let started = Instant::now();
         let cluster_store = Some(
             log.cluster
@@ -249,6 +240,37 @@ impl Broker {
         if let Err(error) = result {
             tracing::debug!(%error, "$SYS tick did not complete");
         }
+    }
+
+    async fn peer_samples(raft: &Cluster<Machine>, local: u64) -> BTreeMap<u64, NodeSample> {
+        let mut nodes = BTreeMap::new();
+        let mut requests = JoinSet::new();
+        let Ok(body) = rmp_serde::to_vec(&fast::Request::SysSample) else {
+            unreachable!()
+        };
+        let body = Bytes::from(body);
+        for (node, status) in raft.node_statuses() {
+            if node != local && status == NodeStatus::Alive {
+                let cluster = raft.clone();
+                let body = body.clone();
+                requests.spawn(async move {
+                    let result = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        cluster.mesh().request(node, body),
+                    )
+                    .await;
+                    (node, result)
+                });
+            }
+        }
+        while let Some(result) = requests.join_next().await {
+            if let Ok((node, Ok(Ok(body)))) = result
+                && let Ok(sample) = rmp_serde::from_slice(&body)
+            {
+                nodes.insert(node, sample);
+            }
+        }
+        nodes
     }
 }
 

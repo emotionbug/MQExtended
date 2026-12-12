@@ -161,6 +161,10 @@ fn start() -> Result<ExitCode, StartupError> {
     // Mosquitto src/mosquitto.c: main tests configuration before any
     // privilege, daemon, pid-file or log-destination changes.
     if cli.test_config {
+        if let Some(db) = &config.shared_database {
+            db.validate()
+                .map_err(|error| StartupError::invalid(error.to_string()))?;
+        }
         if let Some(path) = &config.aws_iot_config {
             let connectors = IotEndpoint::check_config_with_listeners(path, &config.listeners)
                 .map_err(|error| StartupError::invalid(error.to_string()))?;
@@ -577,6 +581,11 @@ fn reload_config(
     if let Some(location) = std::env::var_os("MOSQUITTO_PERSISTENCE_LOCATION") {
         fresh.persistence.location = Some(location.into());
     }
+    if bound.shared_database != fresh.shared_database {
+        return Err(ServerError::Arguments(
+            "Changing shared_database requires a restart.".into(),
+        ));
+    }
     if bound.storage_kms != fresh.storage_kms
         || (bound.storage_kms.is_some()
             && match (
@@ -761,7 +770,7 @@ async fn serve_broker(
     broker_options.iot = iot.as_ref().map(|(endpoint, _)| endpoint.namespace());
     broker_options.iot_logging = iot.as_ref().and_then(|(_, worker)| worker.logging_sink());
     let file_limits = broker_options.reloadable_limits();
-    let persistence = cluster.is_none().then(|| {
+    let persistence = (cluster.is_none() && config.shared_database.is_none()).then(|| {
         Arc::new(Persistence::new(
             config.persistence.clone(),
             storage_key.clone(),
@@ -814,6 +823,27 @@ async fn serve_broker(
             }
         }
         (broker, Some(membership), server)
+    } else if let Some(db) = &config.shared_database {
+        let server = Server::bind_with_iot(&config, None)
+            .await
+            .map_err(|error| ServerError::Listen(Box::new(error)))?;
+        let broker = Broker::shared_database(broker_options, db.clone(), &security.handles())
+            .await
+            .map_err(ServerError::Cluster)?;
+        let ready = async {
+            security.register(&broker).await?;
+            dynsec_config::register(&broker, config.dynamic_security.as_ref(), true).await?;
+            warn_on_committed_limits(&broker, &file_limits);
+            Ok::<_, ServerError>(())
+        }
+        .await;
+        if let Err(error) = ready {
+            if let Err(error) = broker.shutdown_cluster().await {
+                tracing::error!("Database shutdown failed: {error}");
+            }
+            return Err(error);
+        }
+        (broker, None, server)
     } else {
         let broker = Broker::new(broker_options);
         security.register(&broker).await?;
@@ -882,9 +912,13 @@ async fn serve_broker(
         })
     });
     let serving_membership = membership.clone();
+    let database = config.shared_database.as_ref().map(|_| broker.clone());
     let serving_registered = registered.clone();
     let ready = Arc::new(move || {
         serving_registered.load(Ordering::Acquire)
+            && database
+                .as_ref()
+                .is_none_or(|broker| broker.database_status().is_some_and(|(_, _, live)| live))
             && serving_membership
                 .as_ref()
                 .is_none_or(|m| m.lease_valid_until().is_some())
@@ -1165,6 +1199,9 @@ async fn serve_broker(
     let result = tokio::select! {
         result = serve => result,
         result = serve_iot => result,
+        () = broker.wait_database_failure() => Err(ServerError::ListenerTask(
+            "Lost the shared PostgreSQL session or lease; stopping this broker.".into(),
+        )),
         // The node stopped itself: report its failure, or the recovery switch
         // that `start` re-execs for.
         () = async {
@@ -1193,7 +1230,7 @@ async fn serve_broker(
     if let Some(task) = membership_watch {
         task.abort();
     }
-    if membership.is_some() {
+    if membership.is_some() || config.shared_database.is_some() {
         return result.and(
             broker
                 .shutdown_cluster()

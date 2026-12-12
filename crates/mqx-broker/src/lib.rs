@@ -36,7 +36,9 @@ use tokio::sync::watch;
 pub use control::{ControlInventory, ControlListener};
 pub use persistence::{PersistenceCounts, PersistentState};
 use runtime::Live;
-pub use runtime::{BridgeAck, BridgeIdentity, BridgeSession, Broker, SocketObservation};
+pub use runtime::{
+    BridgeAck, BridgeIdentity, BridgeSession, Broker, SharedDatabaseConfig, SocketObservation,
+};
 pub use runtime::{FleetProviderFuture, IotAuthenticator, IotFleetProvider};
 pub use state::IotAuthorization;
 pub use sys::{BrokerMetrics, MOSQUITTO_VERSION, ProposalHistogram, SysTree};

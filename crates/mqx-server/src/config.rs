@@ -56,6 +56,7 @@ pub struct ServerConfig {
     pub storage_kms: Option<crate::storage_kms::Config>,
     pub aws_iot_config: Option<PathBuf>,
     pub cluster: Option<ClusterConfig>,
+    pub shared_database: Option<mqx_broker::SharedDatabaseConfig>,
     pub cluster_kubernetes_rollout: Option<BTreeMap<u64, String>>,
     pub auto_recover: bool,
     pub auto_recover_timeout: Option<Duration>,
@@ -557,6 +558,7 @@ impl Default for Parser {
                 storage_kms: None,
                 aws_iot_config: None,
                 cluster: None,
+                shared_database: None,
                 cluster_kubernetes_rollout: None,
                 auto_recover: true,
                 auto_recover_timeout: None,
@@ -592,6 +594,31 @@ impl Parser {
             }
         }
         drop(bridge_ids);
+        if let Some(db) = &self.config.shared_database {
+            if self.cluster.is_some()
+                || self.config.persistence.enabled
+                || self.config.storage_kms.is_some()
+                || self.config.aws_iot_config.is_some()
+                || self.auto_recover_seen
+                || self.config.auto_recover_timeout.is_some()
+            {
+                return Err(ServerError::Arguments(
+                    "shared_database cannot be combined with cluster, standalone persistence, storage_kms, aws_iot_config or auto_recover settings.".into(),
+                ));
+            }
+            if db.node_id <= 0
+                || db.connection_file.as_os_str().is_empty()
+                || db
+                    .cafile
+                    .as_ref()
+                    .is_some_and(|path| path.as_os_str().is_empty())
+            {
+                return Err(ServerError::Arguments(
+                    "shared_database requires a positive node_id and nonempty file paths.".into(),
+                ));
+            }
+            self.config.auto_recover = false;
+        }
         if let Some((path, mut section)) = self.cluster.take() {
             let rollout = section.kubernetes_rollout.take();
             let mut cluster = section
@@ -1160,6 +1187,13 @@ impl Parser {
             | "cluster"
             | "plugins"
             | "bridges" => (),
+            "shared_database" => {
+                if self.config.shared_database.is_some() {
+                    return Err("Duplicate 'shared_database'.".into());
+                }
+                self.config.shared_database = Some(serde::Deserialize::deserialize(v.json)
+                    .map_err(|_| ParseError("Invalid shared_database object. Expected node_id, connection_file and optional cafile.".into()))?);
+            }
             "storage_kms" => {
                 if self.config.storage_kms.is_some() {
                     return Err("Duplicate 'storage_kms'.".into());

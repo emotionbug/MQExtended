@@ -111,6 +111,7 @@ jobs:
         run: |
           source "$RUNNER_TEMP/go-auth.env" # Provides MONGOD for database_reference.
           source "$RUNNER_TEMP/auth-plug.env"
+          python3 scripts/test-shared-database.py
           cargo test --locked -p mqx-difftest --test auth_plug -- --ignored mosquitto_self
           cargo test --locked -p mqx-difftest --test auth_plug -- --ignored --skip mosquitto_self
           cargo test --locked -p mqx-extauth --test auth_plug_reference --test database_reference -- --ignored

@@ -258,7 +258,9 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
         }
         // Only independent sockets can have data-plane groups in flight.
         // An oversized mutation must still wait for all earlier submissions.
-        if eager && input <= limits.input {
+        // PostgreSQL uses one session per broker. While it commits, leave
+        // independent operations here so the next transaction can group them.
+        if eager && input <= limits.input && log.cluster.raft().is_some() {
             in_flight.spawn(submit(inner, group, true));
         } else {
             while let Some(result) = in_flight.join_next().await {

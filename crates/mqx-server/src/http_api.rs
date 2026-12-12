@@ -337,6 +337,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for HttpIo<'_, T> {
 }
 
 fn cluster_status(broker: &Broker) -> serde_json::Value {
+    if let Some((node_id, applied, connected)) = broker.database_status() {
+        return json!({
+            "mode": "shared_database", "mqx_version": env!("CARGO_PKG_VERSION"),
+            "node_id": node_id, "applied_index": applied, "connected": connected
+        });
+    }
     let Some(metrics) = broker.raft_metrics() else {
         return json!({ "mode": "standalone", "mqx_version": env!("CARGO_PKG_VERSION") });
     };
@@ -441,13 +447,36 @@ async fn prometheus(broker: &Broker) -> String {
     if let Some(metrics) = broker.wal_metrics().await {
         write_wal_metrics(&mut body, metrics);
     }
-    write_histogram(
-        &mut body,
-        "mqx_raft_proposal_duration_seconds",
-        stats.proposal_latency,
-    );
+    let database = broker.database_status();
+    if let Some((_, applied, connected)) = database {
+        for (name, value) in [
+            ("connected", u64::from(connected)),
+            ("apply_index", applied),
+        ] {
+            writeln!(body, "# TYPE mqx_db_{name} gauge\nmqx_db_{name} {value}").unwrap();
+        }
+        write_histogram(
+            &mut body,
+            "mqx_db_proposal_duration_seconds",
+            stats.proposal_latency,
+        );
+    } else {
+        write_histogram(
+            &mut body,
+            "mqx_raft_proposal_duration_seconds",
+            stats.proposal_latency,
+        );
+    }
     if let Some(queue) = broker.proposal_queue_latency() {
-        write_histogram(&mut body, "mqx_raft_proposal_queue_seconds", queue);
+        let name = if database.is_some() {
+            "mqx_db_proposal_queue_seconds"
+        } else {
+            "mqx_raft_proposal_queue_seconds"
+        };
+        write_histogram(&mut body, name, queue);
+    }
+    if let Some(apply) = broker.raft_apply_latency() {
+        write_histogram(&mut body, "mqx_raft_local_apply_wait_seconds", apply);
     }
     body
 }
@@ -466,6 +495,12 @@ fn write_histogram(body: &mut String, name: &str, histogram: mqx_broker::Proposa
 }
 
 fn write_wal_metrics(body: &mut String, metrics: mqx_cluster::WalMetrics) {
+    writeln!(
+        body,
+        "# TYPE mqx_raft_wal_pending_appends gauge\nmqx_raft_wal_pending_appends {}",
+        metrics.pending_appends
+    )
+    .unwrap();
     for (name, value) in [
         (
             "mqx_raft_wal_appended_entries_total",
@@ -480,6 +515,11 @@ fn write_wal_metrics(body: &mut String, metrics: mqx_cluster::WalMetrics) {
             "mqx_raft_wal_sync_seconds_total",
             "counter",
             metrics.sync_time,
+        ),
+        (
+            "mqx_raft_wal_oldest_pending_seconds",
+            "gauge",
+            metrics.oldest_pending,
         ),
         ("mqx_raft_wal_sync_max_seconds", "gauge", metrics.sync_max),
         ("mqx_raft_wal_write_max_seconds", "gauge", metrics.write_max),
@@ -668,6 +708,8 @@ mod metrics_tests {
             &mut body,
             mqx_cluster::WalMetrics {
                 appended_entries: 15,
+                pending_appends: 3,
+                oldest_pending: Duration::from_millis(750),
                 sync_batches: 5,
                 sync_time: Duration::from_millis(2_500),
                 sync_max: Duration::from_millis(1_500),
@@ -677,6 +719,8 @@ mod metrics_tests {
         );
         for line in [
             "mqx_raft_wal_appended_entries_total 15",
+            "mqx_raft_wal_pending_appends 3",
+            "mqx_raft_wal_oldest_pending_seconds 0.75",
             "mqx_raft_wal_sync_batches_total 5",
             "# TYPE mqx_raft_wal_sync_seconds_total counter",
             "mqx_raft_wal_sync_seconds_total 2.5",
