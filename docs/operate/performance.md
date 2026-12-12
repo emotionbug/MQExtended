@@ -25,7 +25,7 @@ Run the comparison as an unprivileged user. MQTT clients use loopback TCP; the t
 With `--baseline-bin`, the report includes Mosquitto once and both MQExtended builds in each mode. On Linux, `resources` sums the broker processes, not the load generator. Missing counters are `null`.
 
 - Memory per connection is the RSS increase from startup to the point where all clients are ready, divided by their count. It includes subscriptions. Use enough clients to outweigh startup noise.
-- CPU seconds per million publishes and disk bytes per publish cover the load and drain, not startup. A fan-out publish counts once regardless of the number of subscribers. Linux `write_bytes` counts storage writes attributed to the processes, not syncs or durable messages. A short autosave run can show zero.
+- CPU seconds per million publishes and disk bytes per publish cover the load and drain. Sampling starts after all clients connect and subscribe, and ends before any client disconnects. A fan-out publish counts once regardless of the number of subscribers. Linux `write_bytes` counts storage writes attributed to the processes, not syncs or durable messages. A short autosave run can show zero.
 - To check for leaks, keep the same broker running. Sample `/proc/<pid>/status` (`VmRSS`) and `/proc/<pid>/fd` after each identical burst. Compare latency and descriptor counts after the same drain period. For example:
 
 ```sh

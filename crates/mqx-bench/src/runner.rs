@@ -117,29 +117,27 @@ pub async fn compare(
             let processes = Processes::start(broker, binary, options, autosave).await?;
             let sample = || Sample::read(processes.nodes.iter().map(|node| node.child.id()));
             let idle = sample();
-            let mut connected = None;
-            let result = measured_load(&processes.addresses, workload, || {
-                connected = Some(sample());
-            })
-            .await
-            .map_err(|source| {
-                let mut logs = String::new();
-                for (idx, node) in processes.nodes.iter().enumerate() {
-                    writeln!(logs, "Node {}:\n{}", idx + 1, node.log_tail()).unwrap();
-                }
-                Error::Workload {
-                    broker,
-                    pattern: workload.pattern,
-                    qos: workload.qos,
-                    source: Box::new(source),
-                    logs,
-                }
-            })?;
+            let (result, connected, drained) =
+                measured_load(&processes.addresses, workload, sample)
+                    .await
+                    .map_err(|source| {
+                        let mut logs = String::new();
+                        for (idx, node) in processes.nodes.iter().enumerate() {
+                            writeln!(logs, "Node {}:\n{}", idx + 1, node.log_tail()).unwrap();
+                        }
+                        Error::Workload {
+                            broker,
+                            pattern: workload.pattern,
+                            qos: workload.qos,
+                            source: Box::new(source),
+                            logs,
+                        }
+                    })?;
             results.push(Comparison {
                 broker,
                 build,
                 executable: binary.clone(),
-                resources: Resources::measure(idle, connected.unwrap(), sample(), &result),
+                resources: Resources::measure(idle, connected, drained, &result),
                 workload: workload.clone(),
                 storage: match broker {
                     Broker::Cluster => "raft-quorum",

@@ -185,14 +185,15 @@ async fn establish(
 
 /// Run one workload. Endpoints are assigned round-robin for each client role.
 pub async fn load(addresses: &[SocketAddr], config: &Load) -> Result<LoadResult, Error> {
-    measured_load(addresses, config, || {}).await
+    let (result, (), ()) = measured_load(addresses, config, || ()).await?;
+    Ok(result)
 }
 
-pub(crate) async fn measured_load(
+pub(crate) async fn measured_load<T>(
     addresses: &[SocketAddr],
     config: &Load,
-    connected: impl FnOnce(),
-) -> Result<LoadResult, Error> {
+    mut sample: impl FnMut() -> T,
+) -> Result<(LoadResult, T, T), Error> {
     validate_load(addresses, config)?;
     let run = nonce();
     let connecting = Instant::now();
@@ -205,7 +206,7 @@ pub(crate) async fn measured_load(
         connect_latency.record(connection.latency);
     }
     let connections = (publishers.len() + subscribers.len()) as u64;
-    connected();
+    let connected = sample();
     let window = Window::new(config.duration)?;
     let drain_deadline = window
         .end
@@ -263,10 +264,14 @@ pub(crate) async fn measured_load(
         senders.spawn(sender.publish());
     }
 
+    // A disconnect can itself commit a session change. Keep both roles
+    // connected through drain, even when some publishers finish early.
+    let mut clients = Vec::with_capacity(config.publishers + config.subscribers);
     let mut sent = vec![0; config.publishers];
     let mut acknowledged = 0;
     while let Some(job) = senders.join_next().await {
-        let (index, published, acked) = job??;
+        let (index, published, acked, client) = job??;
+        clients.push(client);
         sent[index] = published;
         acknowledged += acked;
     }
@@ -276,12 +281,13 @@ pub(crate) async fn measured_load(
         drain_deadline
             .checked_add(HANDSHAKE_TIMEOUT)
             .ok_or(Error::Configuration(
-                "subscriber shutdown deadline overflows the clock",
+                "client shutdown deadline overflows the clock",
             ))?;
-    let delivered = timeout_at(shutdown_deadline, async {
+    let (delivered, drained) = timeout_at(shutdown_deadline, async {
         let mut delivered = Deliveries::default();
         while let Some(job) = receivers.join_next().await {
-            let (coverage, stats) = job??;
+            let (coverage, stats, client) = job??;
+            clients.push(client);
             if let Coverage::Local { first, streams } = coverage {
                 for (stream, &count) in streams.iter().zip(&sent[first..]) {
                     stream.verify(count)?;
@@ -289,10 +295,14 @@ pub(crate) async fn measured_load(
             }
             delivered.merge(&stats);
         }
-        Ok::<_, Error>(delivered)
+        let drained = sample();
+        for mut client in clients {
+            client.send(&Packet::Disconnect).await?;
+        }
+        Ok::<_, Error>((delivered, drained))
     })
     .await
-    .map_err(|_| Error::Timeout("shutting down subscribers"))??;
+    .map_err(|_| Error::Timeout("shutting down clients"))??;
     if let Some(shared) = shared {
         for (stream, &count) in shared.iter().zip(&sent) {
             stream.lock().unwrap().verify(count)?;
@@ -308,7 +318,7 @@ pub(crate) async fn measured_load(
         .checked_mul(copies)
         .ok_or(Error::Configuration("delivery count exceeds u64"))?;
     let seconds = config.duration.as_secs_f64();
-    Ok(LoadResult {
+    let result = LoadResult {
         published,
         acknowledged: (qos != QoS::AtMostOnce).then_some(acknowledged),
         expected_deliveries: expected,
@@ -323,7 +333,8 @@ pub(crate) async fn measured_load(
         connections_per_second: connections as f64
             / accepted.duration_since(connecting).as_secs_f64(),
         connect_latency: connect_latency.summary(),
-    })
+    };
+    Ok((result, connected, drained))
 }
 
 enum Coverage {
@@ -390,7 +401,7 @@ impl Receiver {
         Ok(())
     }
 
-    async fn receive(mut self, deadline: Instant) -> Result<(Coverage, Deliveries), Error> {
+    async fn receive(mut self, deadline: Instant) -> Result<(Coverage, Deliveries, Client), Error> {
         let mut incoming = HashMap::<PacketId, Bytes>::new();
         let end = sleep_until(deadline);
         tokio::pin!(end);
@@ -431,8 +442,7 @@ impl Receiver {
                 }
             }
         }
-        self.client.disconnect().await?;
-        Ok((self.coverage, self.stats))
+        Ok((self.coverage, self.stats, self.client))
     }
 }
 
@@ -461,7 +471,7 @@ fn packet_id(seq: u64) -> PacketId {
 }
 
 impl Sender {
-    async fn publish(mut self) -> Result<(usize, u64, u64), Error> {
+    async fn publish(mut self) -> Result<(usize, u64, u64, Client), Error> {
         let mut payload = BytesMut::zeroed(self.payload_bytes);
         payload[..8].copy_from_slice(&self.run.to_be_bytes());
         payload[8..12].copy_from_slice(&(self.index as u32).to_be_bytes());
@@ -570,8 +580,7 @@ impl Sender {
                 }
             }
         }
-        self.client.disconnect().await?;
-        Ok((self.index, published, acknowledged))
+        Ok((self.index, published, acknowledged, self.client))
     }
 }
 
