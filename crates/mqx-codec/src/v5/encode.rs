@@ -4,8 +4,8 @@ use thiserror::Error;
 use super::decode::DecodeErrorKind as Fault;
 use super::property::{self, PropertyScope, has_auth_method};
 use super::{
-    Connect, Packet, PacketType, Property, PublishAck, QoS, ReasonCode, ReasonProperties,
-    valid_publish_ack_reason, valid_shared_filter,
+    Connect, Packet, PacketId, PacketType, Property, Publish, PublishAck, QoS, ReasonCode,
+    ReasonProperties, valid_publish_ack_reason, valid_shared_filter,
 };
 use crate::{MAX_REMAINING_LENGTH, remaining_length_bytes, valid_topic, validate_code_points};
 
@@ -67,6 +67,12 @@ impl Layout {
         }
     }
 
+    fn header(&self, dst: &mut BytesMut) {
+        dst.reserve(1 + remaining_length_bytes(self.body) + self.body);
+        dst.put_u8(self.command);
+        put_varint(dst, self.body);
+    }
+
     fn add(&mut self, more: usize) -> Result<(), EncodeError> {
         if more > MAX_REMAINING_LENGTH - self.body {
             return Err(EncodeError::PacketTooLarge);
@@ -114,37 +120,7 @@ impl Layout {
                 layout.add(2)?;
                 layout.add_properties(&packet.properties, kind.into())?;
             }
-            Packet::Publish(packet) => {
-                if packet.qos == QoS::AtMostOnce {
-                    if packet.packet_id.is_some() {
-                        return Err(EncodeError::PublishPacketId);
-                    }
-                    if packet.dup {
-                        return Err(Fault::DupWithQosZero.into());
-                    }
-                } else {
-                    if packet.packet_id.is_none() {
-                        return Err(EncodeError::PublishPacketId);
-                    }
-                    layout.add(2)?;
-                }
-                layout.command |=
-                    ((packet.dup as u8) << 3) | ((packet.qos as u8) << 1) | packet.retain as u8;
-                layout.add(string_len(&packet.topic, "publish topic")?)?;
-                layout.add_properties(&packet.properties, kind.into())?;
-                if packet.topic.is_empty() {
-                    if !packet
-                        .properties
-                        .iter()
-                        .any(|p| matches!(p, Property::TopicAlias(_)))
-                    {
-                        return Err(Fault::InvalidTopic("missing publish topic and alias").into());
-                    }
-                } else if !valid_topic(&packet.topic, false) {
-                    return Err(Fault::InvalidTopic("publish topic").into());
-                }
-                layout.add(packet.payload.len())?;
-            }
+            Packet::Publish(packet) => return PublishRef::from(packet).layout(),
             Packet::PubAck(packet)
             | Packet::PubRec(packet)
             | Packet::PubRel(packet)
@@ -272,12 +248,83 @@ fn filter_len(filter: &str, field: &'static str) -> Result<usize, EncodeError> {
     Ok(size)
 }
 
+/// A delivery can borrow its topic and payload from a shared publication.
+pub struct PublishRef<'a> {
+    pub dup: bool,
+    pub qos: QoS,
+    pub retain: bool,
+    pub topic: &'a str,
+    pub packet_id: Option<PacketId>,
+    pub properties: &'a [Property],
+    pub payload: &'a [u8],
+}
+
+impl<'a> From<&'a Publish> for PublishRef<'a> {
+    fn from(packet: &'a Publish) -> Self {
+        Self {
+            dup: packet.dup,
+            qos: packet.qos,
+            retain: packet.retain,
+            topic: &packet.topic,
+            packet_id: packet.packet_id,
+            properties: &packet.properties,
+            payload: &packet.payload,
+        }
+    }
+}
+
+impl PublishRef<'_> {
+    fn layout(&self) -> Result<Layout, EncodeError> {
+        let mut layout = Layout::new(PacketType::Publish);
+        if self.packet_id.is_some() != (self.qos != QoS::AtMostOnce) {
+            return Err(EncodeError::PublishPacketId);
+        }
+        if self.dup && self.qos == QoS::AtMostOnce {
+            return Err(Fault::DupWithQosZero.into());
+        }
+        if self.packet_id.is_some() {
+            layout.add(2)?;
+        }
+        layout.command |= ((self.dup as u8) << 3) | ((self.qos as u8) << 1) | self.retain as u8;
+        layout.add(string_len(self.topic, "publish topic")?)?;
+        layout.add_properties(self.properties, PacketType::Publish.into())?;
+        if self.topic.is_empty() {
+            if !self
+                .properties
+                .iter()
+                .any(|p| matches!(p, Property::TopicAlias(_)))
+            {
+                return Err(Fault::InvalidTopic("missing publish topic and alias").into());
+            }
+        } else if !valid_topic(self.topic, false) {
+            return Err(Fault::InvalidTopic("publish topic").into());
+        }
+        layout.add(self.payload.len())?;
+        Ok(layout)
+    }
+
+    fn write_body(&self, layout: &Layout, dst: &mut BytesMut) {
+        put_binary(dst, self.topic.as_bytes());
+        if let Some(id) = self.packet_id {
+            dst.put_u16(id.get());
+        }
+        property::write(self.properties, layout.properties, dst);
+        dst.put_slice(self.payload);
+    }
+
+    /// Append the same bytes as [`encode`] without constructing an owned packet.
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), EncodeError> {
+        let layout = self.layout()?;
+        layout.header(dst);
+        self.write_body(&layout, dst);
+        Ok(())
+    }
+}
+
 /// Append one packet, with canonical length encodings. An error leaves `dst` unchanged.
 pub fn encode(packet: &Packet, dst: &mut BytesMut) -> Result<(), EncodeError> {
     let layout = Layout::measure(packet)?;
-    dst.reserve(1 + remaining_length_bytes(layout.body) + layout.body);
-    dst.put_u8(layout.command);
-    put_varint(dst, layout.body);
+    layout.header(dst);
     match packet {
         Packet::Connect(packet) => write_connect(packet, &layout, dst),
         Packet::ConnAck(packet) => {
@@ -285,14 +332,7 @@ pub fn encode(packet: &Packet, dst: &mut BytesMut) -> Result<(), EncodeError> {
             dst.put_u8(packet.reason.0);
             property::write(&packet.properties, layout.properties, dst);
         }
-        Packet::Publish(packet) => {
-            put_binary(dst, packet.topic.as_bytes());
-            if let Some(id) = packet.packet_id {
-                dst.put_u16(id.get());
-            }
-            property::write(&packet.properties, layout.properties, dst);
-            dst.put_slice(&packet.payload);
-        }
+        Packet::Publish(packet) => PublishRef::from(packet).write_body(&layout, dst),
         Packet::PubAck(packet)
         | Packet::PubRec(packet)
         | Packet::PubRel(packet)

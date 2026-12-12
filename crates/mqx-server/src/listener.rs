@@ -6,7 +6,10 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -153,6 +156,7 @@ pub struct Connection {
 
 pub struct Server {
     listeners: Vec<BoundListener>,
+    memory_high_watermark: u64,
     global_limit: Option<Arc<Semaphore>>,
     set_tcp_nodelay: bool,
     connection_messages: bool,
@@ -771,6 +775,7 @@ impl Server {
         }
         Ok(Self {
             listeners,
+            memory_high_watermark: config.limits.memory_high_watermark,
             global_limit: (config.limits.global_max_connections > 0)
                 .then(|| Arc::new(Semaphore::new(config.limits.global_max_connections))),
             set_tcp_nodelay: config.set_tcp_nodelay,
@@ -1037,6 +1042,17 @@ impl Server {
             listeners: Vec::new(),
         };
         let (mqtt_fds, http_fds) = descriptor_budgets(&self.listeners);
+        let pressure = (self.memory_high_watermark != 0).then(|| {
+            let pressure = Arc::new(AtomicBool::new(false));
+            update_pressure(
+                self.memory_high_watermark,
+                &pressure,
+                self.observed_broker.as_ref(),
+            );
+            pressure
+        });
+        let mut memory_tick = tokio::time::interval(Duration::from_millis(100));
+        memory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         for listener in self.listeners {
             let mqtt = listener.options.config.protocol != ListenerProtocol::HttpApi;
             certificates.listeners.push(CertificateWatch::new(
@@ -1046,6 +1062,7 @@ impl Server {
             for socket in listener.sockets {
                 let worker = SocketWorker {
                     socket,
+                    pressure: if mqtt { pressure.clone() } else { None },
                     options: listener.options.clone(),
                     global_limit: if mqtt {
                         self.global_limit.clone()
@@ -1091,6 +1108,9 @@ impl Server {
                     };
                     break Err(ServerError::ListenerTask(error));
                 }
+                _ = memory_tick.tick(), if pressure.is_some() => {
+                    update_pressure(self.memory_high_watermark, pressure.as_ref().unwrap(), self.observed_broker.as_ref());
+                }
                 event = signals() => {
                     if !matches!(event, BrokerSignal::Reload) {
                         auxiliary(event).await;
@@ -1128,8 +1148,41 @@ impl Server {
     }
 }
 
+fn resident_bytes() -> io::Result<u64> {
+    fs::read_to_string("/proc/self/status")?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rss| rss.split_ascii_whitespace().next())
+        .and_then(|kb| kb.parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing VmRSS"))
+}
+
+fn update_pressure(limit: u64, pressure: &AtomicBool, broker: Option<&mqx_broker::Broker>) {
+    let was_high = pressure.load(Ordering::Relaxed);
+    let threshold = if was_high { limit - limit / 10 } else { limit };
+    let rss = resident_bytes();
+    let high = match rss {
+        Ok(bytes) => bytes >= threshold,
+        Err(error) => {
+            if !was_high {
+                tracing::error!("Cannot measure memory usage: {error}");
+            }
+            true
+        }
+    };
+    if high != was_high {
+        pressure.store(high, Ordering::Relaxed);
+        if let Some(broker) = broker {
+            broker.set_memory_pressure(high);
+        }
+        tracing::warn!(high, limit, "MQTT memory pressure changed");
+    }
+}
+
 struct SocketWorker {
     socket: ListeningSocket,
+    pressure: Option<Arc<AtomicBool>>,
     options: Arc<ListenerOptions>,
     global_limit: Option<Arc<Semaphore>>,
     fd_budget: Option<Arc<Semaphore>>,
@@ -1150,6 +1203,7 @@ impl SocketWorker {
             socket,
             options,
             global_limit,
+            pressure,
             set_tcp_nodelay,
             fd_budget,
             connection_messages,
@@ -1179,6 +1233,9 @@ impl SocketWorker {
                     };
                     if let Some(broker) = &observed_broker {
                         broker.record_socket_accept();
+                    }
+                    if pressure.as_ref().is_some_and(|high| high.load(Ordering::Relaxed)) {
+                        continue;
                     }
                     let accepted_at = Instant::now();
                     // Mosquitto src/net.c: net__socket_accept checks both caps before starting TLS.
@@ -1342,7 +1399,8 @@ impl SocketWorker {
                             let negotiated = tokio::select! {
                                 biased;
                                 _ = cancel.changed() => return,
-                                result = timeout_at(accepted_at + budget, negotiation) => result,
+                                // Release the TLS/WS handshake state once negotiated.
+                                result = timeout_at(accepted_at + budget, Box::pin(negotiation)) => result,
                             };
                             match negotiated {
                                 Ok(Ok(Some(transport))) => transport,

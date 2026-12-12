@@ -67,6 +67,43 @@ async fn unix_listener_preserves_occupied_paths_and_a_replacement_on_shutdown() 
     assert!(!path.exists());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rss_pressure_refuses_mqtt_but_leaves_diagnostics_reachable() {
+    let mut config = local_config_with_root(json!({}), json!({"memory_high_watermark":1}));
+    let mut http = config.listeners[0].clone();
+    http.protocol = mqx_server::ListenerProtocol::HttpApi;
+    config.listeners.push(http);
+    let server = Server::bind(&config).await.unwrap();
+    let addrs: Vec<_> = server.local_addrs().map(Result::unwrap).collect();
+    let (stop, stopped) = oneshot::channel();
+    let serving = tokio::spawn(server.run_until(
+        |mut connection| async move {
+            connection.stream.write_u8(42).await.unwrap();
+        },
+        async {
+            stopped.await.unwrap();
+        },
+        || {},
+    ));
+    let mut mqtt = TcpStream::connect(addrs[0]).await.unwrap();
+    assert!(matches!(
+        timeout(DEADLINE, mqtt.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    ));
+    let mut http = TcpStream::connect(addrs[1]).await.unwrap();
+    assert_eq!(
+        timeout(DEADLINE, http.read_u8()).await.unwrap().unwrap(),
+        42
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn listener_limit_refuses_extra_tcp_connections_before_dispatch() {
     let config = local_config_with_root(

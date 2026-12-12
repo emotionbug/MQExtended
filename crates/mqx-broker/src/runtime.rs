@@ -60,6 +60,7 @@ pub(super) struct Inner {
     log: Log,
     dynamic_security_registration: tokio::sync::Mutex<()>,
     external_enabled: AtomicBool,
+    pub(super) memory_pressure: AtomicBool,
 }
 
 pub(super) struct ConfigCell {
@@ -366,6 +367,7 @@ impl Broker {
             sys_interval: watch::Sender::new(None),
             dynamic_security_registration: tokio::sync::Mutex::new(()),
             external_enabled: AtomicBool::new(false),
+            memory_pressure: AtomicBool::new(false),
             log: Log::Local {
                 started: Instant::now(),
                 wall_origin: wall_now(),
@@ -468,6 +470,7 @@ impl Broker {
             sys_interval: watch::Sender::new(None),
             dynamic_security_registration: tokio::sync::Mutex::new(()),
             external_enabled: AtomicBool::new(false),
+            memory_pressure: AtomicBool::new(false),
             log: Log::Replicated(ReplicatedLog {
                 iot_membership: config
                     .iot
@@ -604,6 +607,11 @@ impl Broker {
         close
             .map_err(std::io::Error::other)?
             .map_err(BrokerError::from)
+    }
+
+    /// Refuse new publishes and subscriptions locally, without changing replicated state.
+    pub fn set_memory_pressure(&self, high: bool) {
+        self.0.memory_pressure.store(high, Ordering::Relaxed);
     }
 
     /// Connection notices are reloadable independently of broker-wide protocol rules.
@@ -1249,8 +1257,10 @@ impl Broker {
                 Ok(ClaimResult::Accepted(live, present))
             }
             Log::Replicated(log) => {
-                log.ensure_boot().await?;
-                claim.publisher.security = log.security(security, false).await?;
+                // Registration can include a full quorum submission and peer
+                // fence. Its state is needed at CONNECT, not for the socket lifetime.
+                Box::pin(log.ensure_boot()).await?;
+                claim.publisher.security = Box::pin(log.security(security, false)).await?;
                 claim.verdicts = self.resolve_claim(&claim).await;
                 claim.now = self.now();
                 let token = new_token()?;
@@ -1909,7 +1919,8 @@ impl Broker {
                     )
                     .await
                 }
-                command => log.submit(command).await,
+                // Only control operations bypass the normal proposal queue.
+                command => Box::pin(log.submit(command)).await,
             },
         }
     }
@@ -2810,9 +2821,9 @@ impl Runtime {
             let mut effects = std::mem::take(&mut local.effects);
             let effective = local.state.config().clone();
             self.dispatch(effects.drain(..), &effective, Owner::LOCAL, || None);
-            // Keep the normal one-consumer buffer, not a broad fan-out's
-            // high-water mark.
-            if effects.capacity() <= 64 {
+            // A single shared scratch buffer amortizes even broad fan-out.
+            // Do not retain the high-water mark of an exceptional broadcast.
+            if effects.capacity() * size_of::<Effect>() <= 1024 * 1024 {
                 self.local.as_mut().unwrap().effects = effects;
             }
         }

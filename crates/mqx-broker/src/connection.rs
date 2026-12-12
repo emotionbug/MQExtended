@@ -470,7 +470,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             if delivering && (!prefer_input || deferred.is_some()) {
                 let next = session.broker.next_outbound(&session.live);
                 let next = if clustered {
-                    wire.prefetch(next).await
+                    wire.prefetch(pin!(next)).await
                 } else {
                     next.await
                 };
@@ -594,9 +594,10 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                 .then(|| session.live.clone());
                                 let step = session.process(packet, &info, connect.protocol);
                                 if let Some(live) = fleet {
-                                    wire.while_fleet_publish(step, &live, &mut shutdown).await
+                                    Box::pin(wire.while_fleet_publish(step, &live, &mut shutdown))
+                                        .await
                                 } else if clustered {
-                                    wire.prefetch(step).await
+                                    wire.prefetch(pin!(step)).await
                                 } else {
                                     step.await
                                 }
@@ -613,9 +614,10 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                                     options.as_ref().unwrap().session_expiry,
                                 );
                                 let step = if let Some(live) = fleet {
-                                    wire.while_fleet_publish(step, &live, &mut shutdown).await
+                                    Box::pin(wire.while_fleet_publish(step, &live, &mut shutdown))
+                                        .await
                                 } else if clustered {
-                                    wire.prefetch(step).await
+                                    wire.prefetch(pin!(step)).await
                                 } else {
                                     step.await
                                 };
@@ -786,7 +788,7 @@ fn lifecycle_end(result: &Result<End, BrokerError>) -> LifecycleEnd {
         Ok(End::Eof) => LifecycleEnd::Lost,
         Ok(End::Timeout) => LifecycleEnd::Keepalive,
         Ok(End::Security) => LifecycleEnd::Authorization,
-        Ok(End::Shutdown | End::Kicked) => LifecycleEnd::Server,
+        Ok(End::Shutdown | End::Kicked) | Err(BrokerError::MemoryPressure) => LifecycleEnd::Server,
         Ok(End::Unsupported)
         | Err(
             BrokerError::Protocol
@@ -818,6 +820,7 @@ fn disconnect_reason(result: &Result<End, BrokerError>) -> Option<R> {
     match result {
         Ok(End::Takeover) => Some(R::SESSION_TAKEN_OVER),
         Ok(End::Kicked) => Some(R::ADMINISTRATIVE_ACTION),
+        Err(BrokerError::MemoryPressure) => Some(R::SERVER_BUSY),
         Err(BrokerError::Protocol) => Some(R::PROTOCOL_ERROR),
         Err(BrokerError::ProtocolV5(reason)) => Some(*reason),
         Err(BrokerError::DecodeV5(error)) => match error.response {
@@ -1535,7 +1538,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         Self {
             stream,
             broker,
-            input: BytesMut::new(),
+            // Most CONNECTs fit here. A publisher filling the buffer gets
+            // the normal 4 KiB read window on its next read.
+            input: BytesMut::with_capacity(256),
             output: BytesMut::new(),
             small_write_batches: 0,
             output_idle_until: None,
@@ -1685,6 +1690,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             return Err(error);
         }
         let command = self.input.first().copied().unwrap_or_default();
+        // Check the fixed header before growing a partial PUBLISH or SUBSCRIBE.
+        // Keep ACKs, UNSUBSCRIBE and other traffic that drains queues flowing.
+        if matches!(command >> 4, 3 | 8) && self.broker.0.memory_pressure.load(Ordering::Relaxed) {
+            return Err(BrokerError::MemoryPressure);
+        }
         let large = self.input.capacity() > LARGE_BUFFER;
         let result = self.decode_packet(config, legacy_protocol);
         self.account_received(command, &result);
@@ -1906,7 +1916,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             // not reserve an alias whose registration may never reach the peer.
             let (topic, alias) = if delivery.message.source.id.as_ref() == crate::iot::DIRECT_SOURCE
             {
-                (topic.to_owned(), None)
+                (topic, None)
             } else {
                 v5.outgoing_topic(topic)
             };
@@ -1927,7 +1937,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                 .message
                 .expires
                 .and_then(|at| crate::remaining_wire_expiry(at, now));
-            let mut properties = Vec::with_capacity(
+            // The three per-recipient properties fit inline even during fan-out.
+            let mut properties = smallvec::SmallVec::<[Property; 3]>::with_capacity(
                 delivery.message.properties.len()
                     + usize::from(expiry.is_some())
                     + usize::from(alias.is_some())
@@ -1947,25 +1958,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                     delivery.subscription_identifier,
                 ));
             }
-            let packet = Packet5::Publish(codec5::Publish {
+            let packet = codec5::PublishRef {
                 dup,
                 qos: delivery.qos,
                 retain: delivery.retain,
                 topic,
                 packet_id: id,
-                properties,
-                payload: delivery.message.payload.clone(),
-            });
-            match codec5::encode(&packet, &mut self.output) {
+                properties: &properties,
+                payload: &delivery.message.payload,
+            };
+            let before = self.output.len();
+            match packet.encode(&mut self.output) {
                 Err(codec5::EncodeError::PacketTooLarge) => return Ok(oversized()),
                 Err(error) => return Err(error.into()),
                 Ok(()) => {}
             }
-            if !v5.fits(self.output.len()) {
-                self.clear_written_output();
+            let size = self.output.len() - before;
+            if !v5.fits(size) {
+                if before == 0 {
+                    self.clear_written_output();
+                } else {
+                    self.output.truncate(before);
+                }
                 return Ok(oversized());
             }
-            self.enqueue(self.output.len());
+            self.enqueue(size);
         } else {
             let before = self.output.len();
             mqx_codec::encode_publish(
@@ -1989,16 +2006,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     // or a deferred acknowledgement.
     fn coalesce_ready(&mut self, live: &Live, mount: Option<&str>) -> Result<(), BrokerError> {
         const MAX_BYTES: usize = 16 * 1024;
-        if self.v5.is_some() || !self.input.is_empty() || self.output.len() >= MAX_BYTES {
+        if !self.input.is_empty() || self.output.len() >= MAX_BYTES {
             return Ok(());
         }
         let now = self.broker.now();
         let iot_enabled = self.broker.0.config.startup().iot.is_some();
+        let v5_limit = self.v5.as_ref().map(|v5| v5.maximum_packet_size);
         let fits = |delivery: &Delivery, room| {
+            let message = &delivery.message;
+            if message.expired(now) || iot_write_required(message, iot_enabled) {
+                return false;
+            }
             // At most 5 fixed-header bytes, two topic-length bytes and a MID.
-            !delivery.message.expired(now)
-                && !iot_write_required(&delivery.message, iot_enabled)
-                && delivery.message.topic.len() + delivery.message.payload.len() + 9 <= room
+            let size = message.topic.len() + message.payload.len() + 9;
+            if let Some(max) = v5_limit {
+                // Prove the packet fits before consuming the reservation.
+                // One property-length byte, alias (3) and subscription ID (5).
+                // Leave variable properties and expiry to the single-send path.
+                message.properties.is_empty()
+                    && message.expires.is_none()
+                    && size + 9 <= room
+                    && (max == 0 || size + 9 <= max)
+            } else {
+                size <= room
+            }
         };
         let mut inbox = live.inbox.as_ref().map(|inbox| inbox.lock().unwrap());
         if inbox.is_none() && !self.broker.is_clustered() {
@@ -2007,7 +2038,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         for _ in 1..16 {
             let room = MAX_BYTES - self.output.len();
             let packet = if let Some(inbox) = &mut inbox {
-                inbox.reserve_ready_qos1(now, |delivery| fits(delivery, room))
+                inbox.take_ready(now, |delivery| fits(delivery, room))
             } else {
                 live.pop_reserved_if(|packet| {
                     matches!(packet, Outbound::Publish { delivery, .. }
@@ -2053,9 +2084,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     // batch, without executing any subsequent MQTT packet out of order.
     async fn prefetch<T>(
         &mut self,
-        request: impl Future<Output = Result<T, BrokerError>>,
+        mut request: impl Future<Output = Result<T, BrokerError>> + Unpin,
     ) -> Result<T, BrokerError> {
-        let mut request = pin!(request);
+        // Pin at the call site. Moving an owned request into pin! here
+        // reserves space twice in every idle connection's async state.
         while !self.eof
             && self.pending_error.is_none()
             && self.input.len() < pipeline::PREFETCH_BYTES
@@ -2079,9 +2111,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         mount: Option<&str>,
         keep_alive: u16,
         shutdown: &mut watch::Receiver<bool>,
-        request: impl Future<Output = Result<(usize, Step), BrokerError>>,
+        mut request: impl Future<Output = Result<(usize, Step), BrokerError>> + Unpin,
     ) -> Result<(usize, Step), BrokerError> {
-        let mut request = pin!(request);
         let live = &session.live;
         let mut expires = deadline(keep_alive);
         let mut ready = None;
@@ -2123,7 +2154,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
                         && matches!(step, Step::Continue)
                         && !live.taken.load(Ordering::Acquire)
                     {
-                        let step = session.ack(id, reason).await?;
+                        let step = Box::pin(session.ack(id, reason)).await?;
                         return Ok((count, step));
                     }
                     return Ok((count, step));
@@ -2502,6 +2533,7 @@ fn log_disconnected(addr: &Address, id: &str, result: &Result<End, BrokerError>)
         }
         Err(BrokerError::Decode(DecodeError::PacketTooLarge { .. })) => "oversize packet",
         Err(BrokerError::Decode(_)) => "malformed packet",
+        Err(BrokerError::MemoryPressure) => "broker memory pressure",
         Err(_) => "protocol error",
     };
     tracing::info!(target: "mqx::notice", "Client {id} [{addr}] disconnected: {reason}.");
@@ -2511,6 +2543,34 @@ fn log_disconnected(addr: &Address, id: &str, result: &Result<End, BrokerError>)
 mod tests {
     use super::*;
     use crate::inbox::PublishProperty;
+
+    #[test]
+    fn memory_pressure_drains_acks_but_rejects_growth_before_reading_a_body() {
+        let config = BrokerConfig::default();
+        let broker = Broker::new(config.clone());
+        let mut wire = Wire::new(tokio::io::duplex(8).0, broker.clone());
+        broker.set_memory_pressure(true);
+        wire.input.extend_from_slice(&[0x40, 2, 0, 1, 0xc0, 0]);
+        for expected in [Packet::PubAck(mqx_codec::PacketId::MIN), Packet::PingReq] {
+            let Some(Frame::Legacy(packet)) = wire.packet(&config, ProtocolVersion::V311).unwrap()
+            else {
+                panic!("expected a control packet")
+            };
+            assert_eq!(packet, expected);
+        }
+        for header in [0x82, 0x32] {
+            wire.input.clear();
+            wire.input.extend_from_slice(&[header]);
+            let result = wire.packet(&config, ProtocolVersion::V311);
+            assert!(matches!(result, Err(BrokerError::MemoryPressure)));
+        }
+        broker.set_memory_pressure(false);
+        wire.input.extend_from_slice(&[5, 0, 1, b'a', 0, 1]);
+        assert!(matches!(
+            wire.packet(&config, ProtocolVersion::V311),
+            Ok(Some(Frame::Legacy(Packet::Publish(_))))
+        ));
+    }
 
     #[test]
     fn a_small_publish_does_not_pin_the_preceding_jumbo_frame() {
@@ -2608,6 +2668,46 @@ mod tests {
     }
 
     #[test]
+    fn v5_packet_size_limits_apply_to_each_publish_not_the_buffer() {
+        let mut wire = Wire::new(tokio::io::duplex(8).0, Broker::new(BrokerConfig::default()));
+        wire.v5 = Some(v5::WireState::new(
+            &crate::ListenerPolicy::default(),
+            &v5::Negotiated {
+                maximum_packet_size: 32,
+                ..v5::Negotiated::default()
+            },
+        ));
+        for mid in [1, 2] {
+            let id = mqx_codec::PacketId::new(mid).unwrap();
+            let packet = qos1_delivery("data", Bytes::from_static(b"0123456789"), vec![], id);
+            assert_eq!(wire.delivery(packet, None, Duration::ZERO).unwrap(), None);
+        }
+        let id = mqx_codec::PacketId::new(3).unwrap();
+        let oversized = qos1_delivery(
+            "data",
+            Bytes::new(),
+            vec![PublishProperty::CorrelationData(Bytes::from_static(
+                &[1; 32],
+            ))],
+            id,
+        );
+        assert_eq!(
+            wire.delivery(oversized, None, Duration::ZERO).unwrap(),
+            Some((id, Ack::Dropped))
+        );
+        for mid in [1, 2] {
+            let Some(Packet5::Publish(packet)) =
+                codec5::decode(&mut wire.output, codec5::DecodeContext::for_client(32)).unwrap()
+            else {
+                panic!("missing buffered PUBLISH {mid}");
+            };
+            assert_eq!(packet.packet_id, mqx_codec::PacketId::new(mid));
+            assert_eq!(&packet.payload[..], b"0123456789");
+        }
+        assert!(wire.output.is_empty());
+    }
+
+    #[test]
     fn oversized_v5_delivery_arms_jumbo_output_reclamation() {
         let mut wire = Wire::new(tokio::io::duplex(8).0, Broker::new(BrokerConfig::default()));
         wire.v5 = Some(v5::WireState::new(
@@ -2650,10 +2750,7 @@ mod tests {
                 ..v5::Negotiated::default()
             },
         );
-        assert_eq!(
-            aliases.outgoing_topic("previous"),
-            ("previous".into(), Some(1))
-        );
+        assert_eq!(aliases.outgoing_topic("previous"), ("previous", Some(1)));
         wire.v5 = Some(aliases);
         let id = mqx_codec::PacketId::new(7).unwrap();
         let outbound = qos1_delivery("mount/data", Bytes::from_static(b"value"), Vec::new(), id);
@@ -2679,8 +2776,8 @@ mod tests {
         assert_eq!(wire.iot_dropped.take(), Some((id, Ack::Dropped)));
         assert!(futures_util::poll!(pin!(peer.read_u8())).is_pending());
         let aliases = wire.v5.as_mut().unwrap();
-        assert_eq!(aliases.outgoing_topic("previous"), (String::new(), Some(1)));
-        assert_eq!(aliases.outgoing_topic("data"), ("data".into(), Some(2)));
+        assert_eq!(aliases.outgoing_topic("previous"), ("", Some(1)));
+        assert_eq!(aliases.outgoing_topic("data"), ("data", Some(2)));
     }
 
     #[test]
@@ -2754,10 +2851,11 @@ mod tests {
         client.write_all(b"next").await.unwrap();
         let (finish, done) = tokio::sync::oneshot::channel();
         {
-            let mut pending = pin!(wire.prefetch(async {
+            let request = pin!(async {
                 done.await.unwrap();
                 Ok(())
-            }));
+            });
+            let mut pending = pin!(wire.prefetch(request));
             assert!(futures_util::poll!(&mut pending).is_pending());
             finish.send(()).unwrap();
             pending.await.unwrap();
@@ -2966,11 +3064,12 @@ mod tests {
 
         let (finish, done) = oneshot::channel();
         let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            let ack = pin!(async {
+                done.await.unwrap();
+                Ok((1, session.ack(mid(1), Ack::Acknowledged).await?))
+            });
             tokio::join!(
-                wire.while_acknowledging(&session, mid(1), mount, 0, &mut shutdown, async {
-                    done.await.unwrap();
-                    Ok((1, session.ack(mid(1), Ack::Acknowledged).await?))
-                }),
+                wire.while_acknowledging(&session, mid(1), mount, 0, &mut shutdown, ack),
                 async {
                     // The pending durable ACK cannot complete until this
                     // socket has seen both remaining PUBLISH packets.
@@ -2988,10 +3087,10 @@ mod tests {
         // wake the transport while the ACK is still outstanding.
         let (finish, done) = oneshot::channel();
         let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-            let ack = async {
+            let ack = pin!(async {
                 done.await.unwrap();
                 Ok((1, session.ack(mid(2), Ack::Acknowledged).await?))
-            };
+            });
             let mut waiting =
                 pin!(wire.while_acknowledging(&session, mid(2), mount, 0, &mut shutdown, ack));
             assert!(futures_util::poll!(&mut waiting).is_pending());

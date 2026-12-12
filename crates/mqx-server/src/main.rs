@@ -435,6 +435,10 @@ fn startup_only_changes(running: &ServerConfig, fresh: &ServerConfig) -> Vec<&'s
             "max_queued_bytes",
             old.max_queued_bytes != new.max_queued_bytes,
         ),
+        (
+            "memory_high_watermark",
+            old.memory_high_watermark != new.memory_high_watermark,
+        ),
         ("max_keepalive", old.max_keepalive != new.max_keepalive),
         (
             "max_packet_size",
@@ -950,9 +954,10 @@ async fn serve_broker(
                 async move {
                     if connection.listener.protocol == ListenerProtocol::HttpApi {
                         let policy = policy(&policies, connection.listener_index);
-                        if let Err(error) = http
-                            .serve(connection, &broker, &policy.security, &*ready)
-                            .await
+                        // MQTT connections must not carry the HTTP handler's future.
+                        if let Err(error) =
+                            Box::pin(http.serve(connection, &broker, &policy.security, &*ready))
+                                .await
                         {
                             tracing::debug!("HTTP connection ended: {error}");
                         }

@@ -84,7 +84,7 @@ impl Negotiated {
 }
 
 pub(super) struct WireState {
-    maximum_packet_size: usize,
+    pub(super) maximum_packet_size: usize,
     pub(super) incoming_maximum: u16,
     outgoing_maximum: u16,
     incoming: HashMap<u16, Arc<str>>,
@@ -153,9 +153,9 @@ impl WireState {
 
     // lib/send_publish.c: send__real_publish allocates even if size later
     // prevents delivery, and does not replace a previously assigned alias.
-    pub(super) fn outgoing_topic(&mut self, topic: &str) -> (String, Option<u16>) {
+    pub(super) fn outgoing_topic<'a>(&mut self, topic: &'a str) -> (&'a str, Option<u16>) {
         if let Some(alias) = self.outgoing.get(topic) {
-            return (String::new(), Some(*alias));
+            return ("", Some(*alias));
         }
         let alias = if self.outgoing.len() < usize::from(self.outgoing_maximum) {
             let alias = (self.outgoing.len() + 1) as u16;
@@ -164,7 +164,7 @@ impl WireState {
         } else {
             None
         };
-        (topic.to_owned(), alias)
+        (topic, alias)
     }
 
     pub(super) fn forget_outgoing_alias(&mut self, topic: &str) {

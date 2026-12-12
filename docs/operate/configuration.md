@@ -45,6 +45,7 @@ used, is a separate file selected by the `aws_iot_config` path string.
 | `per_listener_settings` | Boolean, default `false`. Selects whether built-in credentials and the zero-length client-ID policy belong to the root or to each listener. |
 | `allow_anonymous`, `allow_zero_length_clientid`, `auto_id_prefix`, `password_file`, `acl_file` | With `per_listener_settings` off, set the global policy. The first two are booleans; the others are strings. See listener security below. |
 | `global_max_clients`, `global_max_connections`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes` | Integer limits; zero (or a negative value) means unlimited. |
+| `memory_high_watermark` | Linux only. Process RSS in bytes at which the broker refuses new MQTT work. Default `0` (off). Requires a restart. |
 | `max_inflight_messages`, `max_keepalive` | Integers; `max_inflight_messages` accepts up to 65535, and 65535 or a nonpositive value means unlimited. `max_keepalive` is 0–65535 seconds. |
 | `max_packet_size`, `message_size_limit` | Integer bytes; `max_packet_size` is at least 20, `message_size_limit` is 0–268435455. Prefer `max_packet_size`. |
 | `persistent_client_expiration`, `retain_max_age` | Duration strings such as `"30d"`. Unit suffixes are `s`, `h`, `d`, `w`, `m` (30 days), or `y` (365 days). `"never"` disables the age limit; `retain_max_age` also accepts `0` or `"0"`. Defaults are `"30d"` and `"90d"`, respectively. |
@@ -70,6 +71,15 @@ corresponding default set with no entries. `memory_limit: 0` is accepted; a
 positive process-wide allocation limit is unsupported. `retry_interval`
 (integer), `dhparamfile` (path string, also accepted on a listener), and
 `websockets_log_level` (integer) have no effect.
+
+Set `memory_high_watermark` **below** the container or service memory limit.
+For example, `402653184` starts shedding work at 384 MiB. The broker samples
+RSS every 100 ms. At the threshold it refuses new MQTT connections and closes
+clients that send PUBLISH or SUBSCRIBE. Other clients can still acknowledge
+messages, unsubscribe or ping. HTTP diagnostics stay available. Admission
+resumes when RSS drops to 90% of the threshold. This is not a hard cap:
+in-flight work, queued data and cluster activity can still use memory.
+Keep packet, queue and connection limits in place.
 
 The main file is applied first, followed by the `.json` files under
 `include_dir`, sorted by filename using case-insensitive comparison with a

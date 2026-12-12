@@ -14,7 +14,7 @@ pub use decode::{
     DecodeContext, DecodeError, DecodeErrorKind, ErrorResponse, decode, decode_filter_prefix,
     peek_connect_protocol_level,
 };
-pub use encode::{EncodeError, encode};
+pub use encode::{EncodeError, PublishRef, encode};
 pub use property::Property;
 
 use bytes::Bytes;

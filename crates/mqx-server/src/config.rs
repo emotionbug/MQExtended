@@ -124,6 +124,8 @@ impl PersistenceConfig {
 pub struct BrokerLimits {
     pub global_max_clients: usize,
     pub global_max_connections: usize,
+    /// Linux process RSS threshold in bytes. Zero disables load shedding.
+    pub memory_high_watermark: u64,
     pub max_inflight_messages: u16,
     pub max_inflight_bytes: usize,
     pub max_queued_messages: usize,
@@ -338,6 +340,7 @@ impl Default for BrokerLimits {
             check_retain_source: true,
             clientid_prefixes: None,
             packet_buffer_size: 4096,
+            memory_high_watermark: 0,
         }
     }
 }
@@ -1359,6 +1362,13 @@ impl Parser {
                 self.config
                     .notices
                     .push("Warning: The 'retry_interval' option is no longer available.".into());
+            }
+            "memory_high_watermark" => {
+                let bytes = v.unsigned()?;
+                if bytes != 0 && !cfg!(target_os = "linux") {
+                    return Err(unsupported(name, "RSS monitoring requires Linux procfs"));
+                }
+                self.config.limits.memory_high_watermark = bytes;
             }
             "memory_limit" => {
                 let value = v.unsigned()?;

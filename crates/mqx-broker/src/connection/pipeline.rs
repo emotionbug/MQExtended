@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 use mqx_codec::{
     Packet, PacketId, ProtocolVersion, QoS,
@@ -104,13 +104,10 @@ pub(super) async fn publish<S: AsyncRead + AsyncWrite + Unpin>(
     if publications.is_empty() {
         return Err(wire.pending_error.take().expect("failed first publication"));
     }
-    let replies = wire
-        .prefetch(
-            session
-                .broker
-                .receive_many(&session.live, publications, session.sparkplug_aware),
-        )
-        .await?;
+    let request = session
+        .broker
+        .receive_many(&session.live, publications, session.sparkplug_aware);
+    let replies = wire.prefetch(pin!(request)).await?;
     for (id, reply) in ids.into_iter().zip(replies) {
         let reason = match reply {
             Reply::PublishReason(reason) => R(reason),
@@ -165,22 +162,23 @@ pub(super) async fn acknowledge<S: AsyncRead + AsyncWrite + Unpin>(
         ids[count] = id;
         count += 1;
     }
+    let request = pin!(async {
+        if count > 1
+            && let Some((applied, reply)) = session
+                .broker
+                .ack_prefix(
+                    &session.live,
+                    &ids[..count],
+                    mount_point.map_or(0, str::len),
+                )
+                .await?
+        {
+            return Ok((applied, super::action_result(reply)?));
+        }
+        Ok((1, session.ack(first, Ack::Acknowledged).await?))
+    });
     let (count, step) = wire
-        .while_acknowledging(session, first, mount_point, keep_alive, shutdown, async {
-            if count > 1
-                && let Some((applied, reply)) = session
-                    .broker
-                    .ack_prefix(
-                        &session.live,
-                        &ids[..count],
-                        mount_point.map_or(0, str::len),
-                    )
-                    .await?
-            {
-                return Ok((applied, super::action_result(reply)?));
-            }
-            Ok((1, session.ack(first, Ack::Acknowledged).await?))
-        })
+        .while_acknowledging(session, first, mount_point, keep_alive, shutdown, request)
         .await?;
     for _ in 1..count {
         // Reuse normal decoding and traffic accounting. Only complete compact

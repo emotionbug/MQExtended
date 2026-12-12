@@ -575,6 +575,8 @@ pub struct ConnectionInfo {
 
 #[derive(Debug, Error)]
 pub enum BrokerError {
+    #[error("broker is above its memory high watermark")]
+    MemoryPressure,
     #[error("connection I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]

@@ -993,6 +993,33 @@ impl Inbox {
         self.next_unsent != 0
     }
 
+    // Only a live, connection-local inbox can consume QoS 0 without a
+    // replicated reservation. Never skip the head or promote a queued packet.
+    pub(crate) fn take_ready(
+        &mut self,
+        now: Duration,
+        fits: impl FnOnce(&Delivery) -> bool,
+    ) -> Option<Outbound> {
+        let entry = self.in_flight.get(self.next_unsent)?;
+        let delivery = entry.delivery.as_ref()?;
+        if delivery.qos != QoS::AtMostOnce {
+            return self.reserve_ready_qos1(now, fits);
+        }
+        if entry.phase != Phase::Publish || self.expired_before_qos0(now) || !fits(delivery) {
+            return None;
+        }
+        Some(self.take_qos0())
+    }
+
+    fn take_qos0(&mut self) -> Outbound {
+        let entry = self.remove_flight(self.next_unsent);
+        Outbound::Publish {
+            delivery: entry.delivery.unwrap(),
+            id: None,
+            dup: false,
+        }
+    }
+
     pub(crate) fn reserve_ready_qos1(
         &mut self,
         now: Duration,
@@ -1123,14 +1150,7 @@ impl Inbox {
                 continue;
             }
             match entry.phase {
-                Phase::Publish if entry.qos() == QoS::AtMostOnce => {
-                    let entry = self.remove_flight(self.next_unsent);
-                    return Some(Outbound::Publish {
-                        delivery: entry.delivery.unwrap(),
-                        id: None,
-                        dup: false,
-                    });
-                }
+                Phase::Publish if entry.qos() == QoS::AtMostOnce => return Some(self.take_qos0()),
                 Phase::Publish => {
                     let packet = reserve_publish(entry);
                     self.next_unsent += 1;
