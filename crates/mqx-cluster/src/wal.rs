@@ -364,7 +364,7 @@ impl RaftLogStorage<Types> for Wal {
                 };
                 Ok((Packed(id), body))
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<smallvec::SmallVec<[_; 1]>>>()?;
         let mut log = self.write().await?;
         log.record_commit()?;
         let count = encoded.len() as u64;

@@ -377,13 +377,18 @@ impl Endpoint {
             if let Some(live) = session.as_ref().filter(|client| !client.is_closed()) {
                 return Ok(live.clone());
             }
-            let mut stream = self.connect(node_id, address, deadline).await?;
-            self.header(&mut stream, node_id, Op::Session).await?;
-            stream.flush().await?;
-            if stream.read_u8().await? != 0 {
-                return Err(invalid_data("cluster peer refused session"));
-            }
-            let live = Client::start(stream, self.limits, self.request_timeout);
+            // One TLS handshake per peer session, not a handshake-sized
+            // future nested in every MQTT client's fast publish path.
+            let live = Box::pin(async {
+                let mut stream = self.connect(node_id, address, deadline).await?;
+                self.header(&mut stream, node_id, Op::Session).await?;
+                stream.flush().await?;
+                if stream.read_u8().await? != 0 {
+                    return Err(invalid_data("cluster peer refused session"));
+                }
+                Ok::<_, io::Error>(Client::start(stream, self.limits, self.request_timeout))
+            })
+            .await?;
             *session = Some(live.clone());
             Ok(live)
         })

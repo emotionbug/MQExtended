@@ -29,7 +29,10 @@ pub(crate) fn encode(value: &impl Serialize, version: u16) -> io::Result<Bytes> 
 
 fn header(version: u16) -> Vec<u8> {
     let [high, low] = version.to_be_bytes();
-    vec![TAG, high, low]
+    // Leave room for a small command or WAL record after the three-byte tag.
+    let mut body = Vec::with_capacity(128);
+    body.extend_from_slice(&[TAG, high, low]);
+    body
 }
 
 pub(crate) fn encode_command<S: StateMachine>(

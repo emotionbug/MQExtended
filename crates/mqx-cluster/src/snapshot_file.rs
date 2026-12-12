@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -225,8 +225,17 @@ impl SnapshotData {
                     not(any(target_arch = "sparc", target_arch = "sparc64"))
                 )))]
                 let cloned = false;
-                for part in header {
-                    file.write_all(part)?;
+                // One writev in the common case. Keep the reflink/copy_file_range
+                // body path and sync only after the complete image was written.
+                let mut parts = header.map(IoSlice::new);
+                let mut remaining = &mut parts[..];
+                while !remaining.is_empty() {
+                    match file.write_vectored(remaining) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    }
                 }
                 if !cloned {
                     app.write_plain_to(file)?;

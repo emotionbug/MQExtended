@@ -203,6 +203,17 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
         };
         let limits = &log.batch_limits;
         let eager = first.can_pipeline();
+        if !eager {
+            // Drain before collecting a control batch, not after. Claims and
+            // subscriptions arriving during a WAL sync can then share the
+            // same replicated entry and visibility fence, in FIFO order.
+            while let Some(result) = in_flight.join_next().await {
+                result.expect("broker proposal task panicked");
+            }
+            if requests.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }
         let (mut input, mut output) = first.cost();
         let mut group = Vec::with_capacity(1 + requests.len().min(MAX_GROUPS - 1));
         group.push(first);
@@ -244,9 +255,8 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
             output += more_output;
             group.push(request);
         }
-        // A live connection awaits each mutation, so only independent sockets
-        // can have data-plane groups in flight together. Drain before a claim,
-        // subscription fence or disconnect (including cancellation cleanup).
+        // Only independent sockets can have data-plane groups in flight.
+        // An oversized mutation must still wait for all earlier submissions.
         if eager && input <= limits.input {
             in_flight.spawn(submit(inner, group, true));
         } else {
