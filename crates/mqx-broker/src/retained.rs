@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::inbox::{MAX_MESSAGE_AGE, Message};
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(from = "RetainedTree")]
 pub(crate) struct Retained {
     ordinary: Branch,
@@ -21,6 +21,61 @@ pub(crate) struct Retained {
     totals: Totals,
     #[serde(skip)]
     visible_names: BTreeSet<Box<str>>,
+    #[serde(skip)]
+    expiry: Expiry,
+}
+
+impl PartialEq for Retained {
+    fn eq(&self, other: &Self) -> bool {
+        self.ordinary == other.ordinary && self.dollar == other.dollar
+    }
+}
+
+impl Eq for Retained {}
+
+// Deleting or replacing the earliest message can leave a lower bound behind.
+// That costs one early sweep, never a late expiry. Keep the broker deadline
+// separate so a changed retain_max_age takes effect on the very next sweep.
+#[derive(Debug)]
+struct Expiry {
+    mqtt: Duration,
+    broker: Duration,
+}
+
+impl Default for Expiry {
+    fn default() -> Self {
+        Self {
+            mqtt: Duration::MAX,
+            broker: Duration::MAX,
+        }
+    }
+}
+
+impl Expiry {
+    fn of(message: &Message) -> Self {
+        Self {
+            mqtt: message.expires.unwrap_or(Duration::MAX),
+            broker: message
+                .broker_expires
+                .expect("retained message has a broker deadline"),
+        }
+    }
+
+    fn record(&mut self, message: &Message) {
+        let expiry = Self::of(message);
+        self.mqtt = self.mqtt.min(expiry.mqtt);
+        self.broker = self.broker.min(expiry.broker);
+    }
+
+    fn published_at(&self) -> Duration {
+        self.broker.saturating_sub(MAX_MESSAGE_AGE)
+    }
+
+    fn due(&self, now: Duration, max_age: Option<Duration>) -> bool {
+        now >= self.mqtt
+            || now >= self.broker
+            || max_age.is_some_and(|age| now >= self.published_at().saturating_add(age))
+    }
 }
 
 #[derive(Deserialize)]
@@ -39,6 +94,7 @@ impl From<RetainedTree> for Retained {
         };
         let mut summarize = |message: &Arc<Message>| {
             tree.totals.add(message);
+            tree.expiry.record(message);
             if crate::iot::retained_topic_visible(&message.topic) {
                 tree.visible_names.insert(message.topic.clone());
             }
@@ -174,6 +230,7 @@ impl Retained {
             self.clear_existing(message);
             return;
         }
+        self.expiry.record(message);
         let topic = &message.topic;
         let root = if topic.starts_with('$') {
             &mut self.dollar
@@ -217,6 +274,7 @@ impl Retained {
             if Self::expired(message, now, max_age) {
                 if Self::renewable(message, |id| visit(RetainedVisit::SourceExists(id))) {
                     Self::renew(message, now);
+                    self.expiry.record(message);
                 } else {
                     // retain.c: retain__delete_expired_msg keeps the branch.
                     // The traversal will unlink it if no descendants remain.
@@ -281,17 +339,11 @@ impl Retained {
 
     pub(crate) fn published_at(message: &Message) -> Duration {
         // QoS 2 release may store the retained value after the original PUBLISH.
-        message
-            .broker_expires
-            .expect("retained message has a broker deadline")
-            .saturating_sub(MAX_MESSAGE_AGE)
+        Expiry::of(message).published_at()
     }
 
     pub(crate) fn expired(message: &Message, now: Duration, max_age: Option<Duration>) -> bool {
-        let max_age = max_age.unwrap_or(MAX_MESSAGE_AGE).min(MAX_MESSAGE_AGE);
-        message.expires.is_some_and(|at| at <= now)
-            || message.broker_expired(now)
-            || now >= Self::published_at(message).saturating_add(max_age)
+        Expiry::of(message).due(now, max_age)
     }
 
     fn renewable(message: &Message, source_exists: impl FnOnce(&str) -> bool) -> bool {
@@ -318,19 +370,22 @@ impl Retained {
         persistence_changes: &mut u64,
         mut source_exists: impl FnMut(&str) -> bool,
     ) -> bool {
-        let visible_names = &mut self.visible_names;
+        if !self.expiry.due(now, max_age) {
+            return self.has_messages();
+        }
+        self.expiry = Expiry::default();
         let mut expired = |message: &mut Arc<Message>| {
-            if !Self::expired(message, now, max_age) {
-                return false;
-            }
-            if Self::renewable(message, &mut source_exists) {
+            if Self::expired(message, now, max_age) {
+                if !Self::renewable(message, &mut source_exists) {
+                    // Native persistence omits $SYS, but the expiry policy includes it.
+                    *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
+                    self.visible_names.remove(message.topic.as_ref());
+                    return true;
+                }
                 Self::renew(message, now);
-                return false;
             }
-            // Native persistence omits $SYS, but the expiry policy includes it.
-            *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
-            visible_names.remove(message.topic.as_ref());
-            true
+            self.expiry.record(message);
+            false
         };
         // retain.c: retain__expire leaves empty branches. Unlink them here,
         // without changing the order of the surviving sibling branches.
@@ -644,6 +699,42 @@ mod tests {
         assert_eq!((tree.count(), tree.bytes()), (0, 0));
         assert!(!tree.has_messages());
         assert_eq!(tree, Retained::default());
+    }
+
+    #[test]
+    fn sweeps_follow_overwrites_restores_and_a_shorter_retention_limit() {
+        let mut tree = Retained::default();
+        let mut changes = 0;
+        let seconds = Duration::from_secs;
+        tree.store(&message("sensor/a", b"old", Some(seconds(20))));
+        tree.store(&message("sensor/b", b"next", Some(seconds(10))));
+        tree.store(&message("sensor/c", b"last", None));
+        assert!(tree.expire(seconds(4), None, &mut changes, |_| false));
+        tree.store(&message("sensor/a", b"new", Some(seconds(5))));
+        assert!(tree.expire(seconds(5), None, &mut changes, |_| false));
+        assert!(tree.get("sensor/a").is_none());
+        assert_eq!((tree.count(), changes), (2, 1));
+
+        let bytes = rmp_serde::to_vec(&tree).unwrap();
+        let mut tree: Retained = rmp_serde::from_slice(&bytes).unwrap();
+        assert!(tree.expire(seconds(9), None, &mut changes, |_| false));
+        assert_eq!((tree.count(), changes), (2, 1));
+        assert!(tree.expire(seconds(10), None, &mut changes, |_| false));
+        assert!(tree.get("sensor/b").is_none());
+        assert_eq!((tree.count(), changes), (1, 2));
+        assert!(!tree.expire(seconds(11), Some(seconds(11)), &mut changes, |_| false));
+        assert_eq!((tree.count(), changes), (0, 3));
+    }
+
+    #[test]
+    fn renewed_system_value_expires_when_its_publisher_leaves() {
+        let mut tree = Retained::default();
+        let mut changes = 0;
+        tree.store(&message("$SYS/test", b"current", None));
+        assert!(tree.expire(MAX_MESSAGE_AGE, None, &mut changes, |_| true));
+        assert!(tree.expire(MAX_MESSAGE_AGE, None, &mut changes, |_| false));
+        assert!(!tree.expire(MAX_MESSAGE_AGE * 2, None, &mut changes, |_| false));
+        assert_eq!(changes, 0);
     }
 
     #[test]
