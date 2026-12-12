@@ -221,23 +221,37 @@ fn read_cells(
     stmt: &mut rusqlite::Statement<'_>,
     access: Option<i32>,
 ) -> Result<Cells, BackendError> {
+    // Do not execute a malformed write with RETURNING just to inspect its columns.
+    if !stmt.readonly() {
+        check_columns(stmt)?;
+    }
     let mut cells = Cells::new(access);
+    let mut rows = stmt.raw_query();
+    // SQLite can recompile a cached SELECT on the first step after a schema
+    // change. Validate that result, including when the new view has no rows.
+    let Some(first) = rows.next().map_err(database_error)? else {
+        drop(rows);
+        check_columns(stmt)?;
+        return Ok(cells);
+    };
+    check_columns(first.as_ref())?;
+    cells.push(|| cell(first.get_ref(0).map_err(database_error)?))?;
+    if access.is_some() {
+        while let Some(row) = rows.next().map_err(database_error)? {
+            cells.push(|| cell(row.get_ref(0).map_err(database_error)?))?;
+        }
+    }
+    Ok(cells)
+}
+
+fn check_columns(stmt: &rusqlite::Statement<'_>) -> Result<(), BackendError> {
     let columns = stmt.column_count();
     if columns > 1 {
         return Err(BackendError::new(format!(
             "scannable destination with >1 columns ({columns}) in result"
         )));
     }
-    let mut rows = stmt.raw_query();
-    while let Some(row) = rows.next().map_err(database_error)? {
-        if columns != 0 {
-            cells.push(|| cell(row.get_ref(0).map_err(database_error)?))?;
-        }
-        if access.is_none() {
-            break;
-        }
-    }
-    Ok(cells)
+    Ok(())
 }
 
 fn cell(value: ValueRef<'_>) -> Result<Option<String>, BackendError> {
@@ -269,6 +283,52 @@ mod tests {
         assert!(read("v", 1).is_empty());
         db.execute("DELETE FROM acl", []).unwrap();
         assert!(read("u", 1).is_empty());
+    }
+
+    #[test]
+    fn cached_select_rechecks_view_shape_and_recovers_on_the_same_connection() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = "SELECT * FROM auth WHERE ? = 'alice'";
+        db.execute_batch("CREATE VIEW auth AS SELECT 'old' AS hash")
+            .unwrap();
+        assert!(
+            matches!(query(&db, sql, "alice", None), Ok(Cells::Scalar(Some(Some(s)))) if s == "old")
+        );
+        db.execute_batch("DROP VIEW auth; CREATE VIEW auth AS SELECT 'old' AS hash, 1 AS admin")
+            .unwrap();
+        for name in ["alice", "missing"] {
+            assert!(
+                matches!(query(&db, sql, name, None), Err(e) if e.0.contains(">1 columns (2)"))
+            );
+        }
+        db.execute_batch("DROP VIEW auth; CREATE VIEW auth AS SELECT 'new' AS hash")
+            .unwrap();
+        assert!(matches!(
+            query(&db, sql, "missing", None),
+            Ok(Cells::Scalar(None))
+        ));
+        assert!(
+            matches!(query(&db, sql, "alice", None), Ok(Cells::Scalar(Some(Some(s)))) if s == "new")
+        );
+    }
+
+    #[test]
+    fn invalid_returning_shape_does_not_execute_the_write() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE attempts(name)").unwrap();
+        assert!(
+            query(
+                &db,
+                "INSERT INTO attempts VALUES (?) RETURNING name, rowid",
+                "u",
+                None
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            query(&db, "SELECT count(*) FROM attempts", "u", None),
+            Ok(Cells::Scalar(Some(Some(n)))) if n == "0"
+        ));
     }
 
     #[test]
