@@ -1,6 +1,6 @@
 # Storage encryption with AWS KMS
 
-`storage_kms` encrypts a standalone broker’s local snapshots. For shared databases, configure storage and backup encryption on the database service. Neither option protects logs or configuration files.
+Use `storage_kms` to encrypt a [standalone broker's local `.mqx` file](backup-and-restore.md#standalone-broker). For SQL, configure encryption of data and backups on the database service instead. Neither option protects logs or configuration files. For MQTT login using a signed token, see [KMS-signed CONNECT](../security/kms-signed-connect.md).
 
 ## Configure
 

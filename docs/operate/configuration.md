@@ -1,14 +1,27 @@
-# MQExtended broker configuration
+# Broker configuration
 
-Use this reference to write or update your broker's configuration.
-MQExtended reads one UTF-8 JSON object from `-c FILE`. The file can have any
-extension. `--test-config -c FILE` checks it without starting the broker;
-`SIGHUP` rereads the same JSON file and reloads the settings that support
-reload. Mosquitto's line-based configuration syntax is not accepted. Do not
-use comments, trailing commas, duplicate object members, or `null` as a
-substitute for omitting a setting. Keys are case-sensitive. Use JSON booleans
-and integers, not strings such as `"true"` or `"1883"`, except inside plugin
-`options`, where values must be strings.
+Pass a UTF-8 JSON object to `mqextended -c FILE`. The broker does not read `mosquitto.conf`. Start with [database setup](cluster.md) for SQL or the [standalone example](../../README.md#try-it-without-a-database) to run without a database.
+
+[Command line](#command-line) · [Root settings](#root-settings) · [Database](#database) · [Client access](#client-access) · [Listeners](#listeners) · [Plugins](#plugins) · [Bridges](#bridges) · [Reload or restart](#reload-or-restart)
+
+## Command line
+
+| Command or option | Effect |
+| --- | --- |
+| `mqextended -c FILE` | Start with one broker file. Use `include_dir` for additional files. |
+| `mqextended --test-config -c FILE` | Check the configuration, database connection file and configured IoT settings. Does not bind ports, log in to SQL or test the MQTT password and ACL files. |
+| `mqextended --print-schema ENGINE` | Print the [SQL scripts](../reference/database.md) without loading a broker file. |
+| `mqextended --check-schema -c FILE` | Connect with the broker login and validate the installed SQL schema without running DDL. |
+| `mqextended --version`, `mqextended --help` | Show the build version or CLI usage and exit. |
+| `-p PORT` | Select a local MQTT port. Can be repeated. Does not override explicit listeners. |
+| `-v`, `-q` | Verbose or quiet logging. Quiet takes precedence. |
+| `-d` | Run as a daemon on Unix. Omit this under systemd or in a container. |
+
+Run each schema command on its own. `--check-schema` requires SQL mode. A successful configuration check is not a running broker test.
+
+## File format
+
+Keys are case-sensitive. Use JSON booleans and integers, not strings such as `"true"` or `"1883"`. Plugin `options` are an exception: their values are strings. Omit unused settings; do not use comments, trailing commas, duplicate keys or `null`.
 
 For a local development listener:
 
@@ -23,48 +36,62 @@ For a local development listener:
 }
 ```
 
-An empty object (`{}`), or an empty `listeners` array with no included
-listeners, uses the broker's local-only defaults. An explicit listener with no
-`host` can bind on non-loopback interfaces. Relative filenames, including
-`include_dir`, resolve from the broker's working directory, not the containing
-JSON file. Strings do not require special treatment for spaces: for example,
-`"acl_file": "/etc/mqextended/site west.acl"`.
+An empty object (`{}`) selects **SQL storage**, not standalone mode. With no listeners in the main file or includes, the broker adds local MQTT on 1883 and HTTP on 9883. Explicit listeners replace both defaults. Omitting `host` on an explicit listener can expose it beyond loopback.
 
-SIGHUP cannot change which addresses a listener binds. Restart to switch
-between explicit listeners and the local-only defaults, or to change
-`socket_domain` or `bind_interface`.
+Relative paths in the broker JSON, including `include_dir`, resolve from the broker's **working directory**, not the JSON file's directory. The bundled service works in `/var/lib/mqextended`. Use absolute paths for service files.
 
 ## Root settings
 
-Use `listeners`, `plugins`, and `bridges` for arrays of declarations. The default is [shared SQL storage](cluster.md). The AWS IoT endpoint has a separate file selected by `aws_iot_config`.
+Use arrays for [listeners](#listeners), [plugins](#plugins) and [bridges](#bridges). Review [defaults that differ from Mosquitto](../reference/mosquitto-compatibility.md#defaults), especially for long-lived sessions and offline queues.
+
+### Process and access
 
 | Keys | JSON value and meaning |
 | --- | --- |
 | `user`, `pid_file` | User name or file path string. |
 | `per_listener_settings` | Boolean, default `false`. Selects whether built-in credentials and the zero-length client-ID policy belong to the root or to each listener. |
 | `allow_anonymous`, `allow_zero_length_clientid`, `auto_id_prefix`, `password_file`, `acl_file` | With `per_listener_settings` off, set the global policy. The first two are booleans; the others are strings. See listener security below. |
+| `include_dir` | Directory path string, allowed once in the main object only. See [included files](#included-files). |
+| `aws_iot_config` | Path to a separate [AWS IoT endpoint file](../aws-iot/endpoint.md). Omit to disable the extension. This is unrelated to RDS login. |
+| `enable_control_api` | Boolean. Enables the [MQTT broker control API](monitoring.md#mqtt-broker-control-api), not the HTTP listener. |
+| `sys_interval` | Integer `$SYS` update interval in seconds, 0–65535. `0` disables publication. |
+
+### Limits and delivery
+
+| Keys | JSON value and meaning |
+| --- | --- |
 | `global_max_clients`, `global_max_connections`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes` | Integer limits; zero (or a negative value) means unlimited. |
 | `memory_high_watermark` | Linux only. Process RSS in bytes at which the broker refuses new MQTT work. Default `0` (off). Requires a restart. |
 | `max_inflight_messages`, `max_keepalive` | Integers; `max_inflight_messages` accepts up to 65535, and 65535 or a nonpositive value means unlimited. `max_keepalive` is 0–65535 seconds. |
 | `max_packet_size`, `message_size_limit` | Integer bytes; `max_packet_size` is at least 20, `message_size_limit` is 0–268435455. Prefer `max_packet_size`. |
 | `persistent_client_expiration`, `retain_max_age` | Duration strings such as `"30d"`. Unit suffixes are `s`, `h`, `d`, `w`, `m` (30 days), or `y` (365 days). `"never"` disables the age limit; `retain_max_age` also accepts `0` or `"0"`. Defaults are `"30d"` and `"90d"`, respectively. |
 | `retain_expiry_interval` | Integer scan interval in minutes, at least 1; defaults to 60 and is capped at 10,000,000. |
-| `sys_interval` | Integer `$SYS` update interval in seconds, 0–65535. |
-| `queue_qos0_messages`, `retain_available`, `upgrade_outgoing_qos`, `allow_duplicate_messages`, `check_retain_source`, `set_tcp_nodelay`, `enable_control_api` | Booleans. `allow_duplicate_messages` is deprecated. |
+| `queue_qos0_messages`, `retain_available`, `upgrade_outgoing_qos`, `allow_duplicate_messages`, `check_retain_source`, `set_tcp_nodelay` | Booleans. `allow_duplicate_messages` is deprecated. |
 | `clientid_prefixes` | String; deprecated. |
 | `packet_buffer_size`, `websockets_headers_size` | Aliases; integer bytes in 0–65535. Set at most one. |
+
+The suffix `m` means **months**, not minutes. Setting `retain_max_age` to `"never"` removes only the additional retained limit, not the [90-day message lifetime](../reference/mosquitto-compatibility.md#defaults).
+
+### Storage
+
+| Keys | JSON value and meaning |
+| --- | --- |
 | `shared_database` | [Database settings](#database). Defaults to PostgreSQL, node 1 and `/etc/mqextended/database.conf`. |
 | `standalone` | Boolean, default `false`. Set to `true` to run without a database. Cannot be combined with `shared_database`. |
 | `persistence`, `retained_persistence` | Boolean aliases, default `false`. Enable local snapshots in standalone mode. |
-| `persistence_file`, `persistence_location` | Filename (default `mosquitto.db`) and directory path strings. |
-| `storage_kms` | Optional object for [storage encryption with AWS KMS](storage-encryption.md). |
-| `autosave_interval`, `autosave_on_changes` | Integer interval in seconds (default 1800) and boolean to count changes instead (default `false`). |
-| `auto_recover` | Standalone only. Allow recovery after local snapshot corruption. |
+| `persistence_file`, `persistence_location` | Base filename (default `mosquitto.db`) and directory. Standalone saves append `.mqx`. SQL uses these paths only for [Mosquitto import](../install/migrate-from-mosquitto.md#5-carry-state-over). |
+| `storage_kms` | [KMS encryption](storage-encryption.md) for standalone persistence only. |
+| `autosave_interval`, `autosave_on_changes` | Local save interval in seconds (default 1800) and boolean to count changes instead (default `false`). |
+| `auto_recover` | Standalone only, default `true`. See [corrupt file handling](backup-and-restore.md#save-failures-and-corruption). Omit the key entirely in SQL mode. |
+
+### Logging
+
+| Keys | JSON value and meaning |
+| --- | --- |
 | `log_dest` | Array of `"stderr"`, `"stdout"`, `"syslog"`, `"topic"`, `"dlt"`, `"none"`, or `{"file":"/path/to/broker.log"}`. At most one file can be configured. Defaults to `stderr` and `dlt`. |
 | `log_type` | Array with any of `"error"`, `"warning"`, `"notice"`, `"information"`, `"debug"`, `"subscribe"`, `"unsubscribe"`, `"internal"`, `"websockets"`, `"all"`, or `"none"`. Defaults to the first four. |
 | `log_facility`, `log_file_max_size` | Integers. `log_facility` is 0–7 for syslog `local0`–`local7` (omitting it uses `daemon`). `log_file_max_size` is the rotation threshold in bytes (default 64 MiB); 0 disables broker-managed rotation. |
 | `connection_messages`, `log_timestamp`, `log_timestamp_format` | The first two are booleans. The last is an optional format string. |
-| `include_dir` | Directory path string, allowed once in the main object only. |
 
 `"none"` in a logging array clears entries accumulated before it; `"all"` in
 `log_type` enables all categories. An initially empty array replaces the
@@ -72,6 +99,8 @@ corresponding default set with no entries. `memory_limit: 0` is accepted; a
 positive process-wide allocation limit is unsupported. `retry_interval`
 (integer), `dhparamfile` (path string, also accepted on a listener), and
 `websockets_log_level` (integer) have no effect.
+
+### Memory pressure
 
 Set `memory_high_watermark` **below** the container or service memory limit.
 For example, `402653184` starts shedding work at 384 MiB. The broker samples
@@ -82,6 +111,8 @@ diagnostics stay available. Admission resumes when RSS drops below 90% of
 the threshold. This is not a hard cap:
 in-flight work, queued data and cluster activity can still use memory.
 Keep packet, queue and connection limits in place.
+
+### Included files
 
 The main file is applied first, followed by the `.json` files under
 `include_dir`, sorted by filename using case-insensitive comparison with a
@@ -95,6 +126,35 @@ later file; `aws_iot_config`,
 can each be set only once. Setting `per_listener_settings` to `true` in any
 file enables it for the entire configuration. Log declarations accumulate in
 file order after the first occurrence replaces the defaults.
+
+## Client access
+
+For a server with a password file and ACL shared by all MQTT listeners, use a TLS listener like this. Merge it with your [storage settings](#storage). The example uses the default SQL connection unless you specify another store.
+
+```json
+{
+  "password_file": "/etc/mqextended/password_file",
+  "acl_file": "/etc/mqextended/acl_file",
+  "listeners": [
+    {
+      "port": 8883,
+      "certfile": "/etc/mqextended/server.crt",
+      "keyfile": "/etc/mqextended/server.key",
+      "listener_allow_anonymous": false
+    }
+  ]
+}
+```
+
+Use a Mosquitto password file, not a plaintext list. For example, run `mosquitto_passwd -c password_file sensor1` to **create a new file**. Omit `-c` when adding users to an existing file. An ACL for `sensor1` could contain:
+
+```text
+user sensor1
+topic write sensors/sensor1/data
+topic read sensors/sensor1/commands
+```
+
+Install the files at the configured paths with restricted read access for the broker. Test a permitted publish and a denied one. For different policies per listener, set `per_listener_settings` to `true` and move each credential path into the corresponding listener. For live account administration, see [Dynamic Security](../security/dynamic-security.md).
 
 ## Listeners
 
@@ -117,6 +177,7 @@ if there is only one listener. JSON object member order never determines scope.
 | `websockets_origin`, `http_dir` | Array of allowed WebSocket origin strings and an existing directory path string for static content. |
 | `enable_proxy_protocol`, `proxy_protocol_v2_require_tls` | Integer `1` or `2` and boolean. Enable only behind a trusted proxy. Version 2 cannot be combined with listener TLS cert/key or subject-to-username mapping. |
 | `aws_iot_certificate` | Boolean (default `false`) to opt an MQTT or WebSocket listener into AWS IoT client certificate authentication. Requires `aws_iot_config`, `certfile`, `keyfile`, `cafile` or `capath`, and `require_certificate: true`. Cannot be combined with PROXY protocol, username/client-ID mapping, or a mount point. |
+| `aws_iot_jitr` | Optional [just-in-time enrollment](../aws-iot/certificate-authorities.md#just-in-time-enrollment) object with `sni` (DNS name) and `ca_certificate_id` (64 lowercase SHA-256 hex digits). Requires direct TCP MQTT, `aws_iot_certificate`, `cafile` without `capath` and certificate date checks. |
 | `aws_iot_websocket` | Optional hostname or IP authority string for signed AWS IoT WebSocket requests, e.g. `"iot.example.net:9443"`. Include the port for a non-default public WSS port. Requires TCP `websockets` with `certfile`, `keyfile`, and `aws_iot_config`; incompatible with PROXY protocol, required client certificates, AWS IoT certificate authentication, username/client-ID mapping, or a mount point. |
 | `aws_iot_authorizer` | Optional public DNS authority string for a dedicated AWS IoT custom authorizer listener, e.g. `"iot.example.net:8883"`. This selects the listener mode, not an authorizer by name. TLS SNI requires a DNS hostname (`localhost` is valid; IP literals are not). Requires TCP `mqtt` or `websockets` with `certfile`, `keyfile`, and `aws_iot_config`. Cannot be combined with `aws_iot_websocket`, client certificate authentication, PROXY protocol, username/client-ID mapping, or a mount point. |
 | `aws_iot_domain` | Optional object with `configuration_name` (AWS IoT domain configuration name), `domain_name` (DNS hostname), `server_certificate_arn` (certificate ARN), and optionally `security_policy` (TLS security policy name). All are strings. Requires `aws_iot_config` and associates that domain configuration with a dedicated matching AWS IoT certificate-authenticated MQTT or SigV4 WebSocket listener. |
@@ -176,13 +237,22 @@ Set these fields under `shared_database`. An explicit object needs `node_id` (a 
 
 | Field | Value |
 | --- | --- |
+| `node_id` | Required positive integer. Use a different ID per running broker. |
+| `connection_file` | Required path to the connection string. Keep it separate from the JSON. |
 | `engine` | `postgresql` (default), `mysql`, `mariadb` or `oracle` |
-| `schema_mode` | `auto` (default) applies missing SQL at startup. `manual` requires [DBA installation](cluster.md#apply-the-sql-yourself) and never runs DDL. |
+| `schema_mode` | `auto` (default) applies missing SQL at startup. `manual` requires [DBA installation](../reference/database.md#apply-the-sql-yourself) and never runs DDL. |
 | `auth` | `password` (default), `iam` for supported RDS engines, or `secrets_manager` |
 | `cafile` | Optional CA bundle path. Oracle uses Oracle Net settings instead. |
-| `region` | AWS region for IAM or Secrets Manager; otherwise use the SDK region. |
+| `region` | Optional for IAM or Secrets Manager; defaults to the SDK region. Omit for password login. |
 | `secret_id` | Required only for Secrets Manager. [AWS setup](cluster.md#aws). |
 | `import_mosquitto` | Boolean, default `false`. Enable on the first broker only for a [one-time import](../install/migrate-from-mosquitto.md#5-carry-state-over). |
+
+### Shared settings
+
+The first SQL broker stores settings that must match on future starts: `max_inflight_messages`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes`, `max_packet_size`, `retain_expiry_interval`, `retain_available`, `check_retain_source`, `global_max_clients`, Sparkplug awareness and the IoT namespace. Changing these in all files and restarting is **not** a migration. The broker rejects mismatches. Keep a copy of the working configuration with your backup.
+
+The seven [reloadable limits](#reload-or-restart) are stored separately. A new broker uses their committed values even if its file differs. Keep each broker's file up to date so a later reload does not revert the change.
+
 ## Bridges
 
 Each object in `bridges` has a unique `name` and nonempty `addresses` and
@@ -225,3 +295,20 @@ wildcards. An empty `pattern` is a pure remapping and requires both prefixes.
 
 `address` is an alias for `addresses` and also takes an array. Only one
 spelling may be used in a bridge object.
+
+## Reload or restart
+
+Check the edited JSON first. With the bundled service, `sudo systemctl reload mqextended.service` sends `SIGHUP`. Check the service log for rejected changes. A reload is not a restart.
+
+| Change | How to apply it |
+| --- | --- |
+| Contents of MQTT password and ACL files or listener certificates and keys | Replace the files at the same paths. The broker [checks for changes automatically](../reference/mosquitto-compatibility.md#deliberate-deviations). A failed automatic reload keeps the previous working files. |
+| Password or ACL paths, anonymous access, logging, `sys_interval` | Send `SIGHUP` to each affected broker. Reauthentication can disconnect existing clients. Security initialization failure on an explicit reload can stop the broker. |
+| `message_size_limit`, `persistent_client_expiration`, `retain_max_age`, `queue_qos0_messages`, `upgrade_outgoing_qos`, `allow_duplicate_messages`, `clientid_prefixes` | `SIGHUP` on one SQL broker commits the new limits for all brokers. A restart alone does not apply a changed file. |
+| Listener address, port, protocol, `socket_domain`, `bind_interface`, listener count or `per_listener_settings` | Restart. |
+| `max_connections`, `websockets_origin`, `proxy_protocol_v2_require_tls`, `global_max_connections`, `memory_high_watermark`, `max_keepalive`, `set_tcp_nodelay` | Restart the affected broker. For limits stored in SQL, see [shared settings](#shared-settings) first. |
+| Storage mode, database connection settings, `auto_recover`, `storage_kms`, encrypted paths, `aws_iot_config`, IoT listener bindings, plugin declarations or `enable_control_api` | Restart. Check [plugin coordination](../security/auth-plugins.md#in-a-cluster) before changing plugins. |
+
+A reload applies the new message size limit to the next publish or new will, the session expiry limit to subsequent disconnects and `clientid_prefixes` to new connections. Existing listeners reread `mount_point`, `max_qos`, `accept_protocol_versions`, client ID and topic alias policies and client certificate identity settings for new connections. Omitted options can revert to their defaults.
+
+On Unix, `SIGUSR1` requests a local save only when standalone persistence is enabled. It does not back up SQL. `SIGRTMIN` reopens log files.

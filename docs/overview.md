@@ -1,25 +1,35 @@
-# Overview
+# Choose how to run MQExtended
 
-MQExtended is an MQTT broker for people who run Mosquitto and want it to survive the loss of a server, without touching their clients.
+The first decision is where to keep MQTT state. The number of brokers can change later if you start with SQL.
 
-## Who it is for
+| You need | Broker JSON | What survives a restart |
+| --- | --- | --- |
+| One or more brokers using SQL | `shared_database` (the default mode) | Committed MQTT state in the database, including persistent sessions and queued messages |
+| One broker with local storage | `"standalone": true, "persistence": true` | State in the last successful local save |
+| A temporary broker for testing | `"standalone": true` | No MQTT session or message data |
 
-You have devices or services that connect to Mosquitto. You cannot change them: their protocol version, keepalive, reconnect behaviour and topics are fixed, or nobody knows what they are. Your network already spreads one public address over several machines. You want every machine to accept any client, and the service to keep working when one machine dies.
+## One database, one or more brokers
 
-## What you get
+Point every broker at the same writable database. Give each one a different positive `node_id`. Each broker keeps a working copy of MQTT state in memory. Adding a broker adds connection capacity; it does not divide the stored messages or memory requirements between machines.
 
-- **The same behaviour as Mosquitto.** MQExtended follows what Mosquitto 2.1.4 does on the wire and when it checks passwords and permissions, so clients need no update. [Mosquitto compatibility](reference/mosquitto-compatibility.md) lists what is covered and the few deliberate differences.
-- **A move without client changes.** Rewrite the broker settings as [JSON](operate/configuration.md) and start `mqextended` where you started `mosquitto`. Your password, ACL and dynamic-security files work as they are, and MQExtended imports `mosquitto.db`. See [Migrating from Mosquitto](install/migrate-from-mosquitto.md).
-- **Shared sessions.** Clients can reconnect to another broker that uses the same database.
-- **Limits that keep it running.** Mosquitto's defaults let sessions, queues and logs grow until someone cleans up. MQExtended sets limits by default: unused sessions expire, offline queues have a cap, damaged data is set aside, and a broker protects its own disk and rotates its log file. A client notices only after a long absence or a large backlog. [Defaults](reference/mosquitto-compatibility.md#defaults) lists the settings you can change.
-- **AWS IoT interfaces if you want them.** Separate TLS endpoints can accept AWS SDK requests and AWS IoT devices. They are off by default, and ordinary MQTT listeners do not get AWS IoT permissions. See [AWS IoT compatibility](aws-iot/README.md).
+```text
+                            ┌─ broker 1 ─┐
+clients ── service address ─┤            ├─ writable SQL database
+                            └─ broker 2 ─┘
+```
 
-## What it does not do
+Any broker can accept a connection. Use your load balancer or Kubernetes Service to route new connections to [ready brokers](operate/monitoring.md). If one fails, an existing TCP connection breaks. A client that reconnects with the same client ID and resumes its session can continue on another broker. A clean start discards the old session. The broker cannot reconnect a client that does not retry.
 
-- It does not ask clients to change so that clustering is easier: no redirects, no features that need MQTT 5, no forced reconnect settings.
-- It does not balance load. The network in front of the cluster decides which broker a connection reaches.
-- It does not load Mosquitto C plugins. A [fixed set of plugins](reference/mosquitto-compatibility.md#plugins) is built in.
+One broker can serve alone while the database is available. If the database fails, brokers stop serving rather than save conflicting changes locally. Plan availability and backups for the database as well as the brokers.
 
-## How it works
+Choose [Linux](install/linux.md) or [Kubernetes](install/kubernetes.md). Both use the same [database settings](operate/cluster.md).
 
-Brokers commit changes to [one SQL database](operate/cluster.md) and read them in the same order. A new broker reads the MQTT tables and catches up from the journal before accepting clients. An explicit standalone mode is available for local use.
+## One broker without SQL
+
+Use the [local example](../README.md#try-it-without-a-database) for a temporary broker. To keep state between starts, enable [standalone persistence](operate/backup-and-restore.md#standalone-broker). A crash can lose changes since the last save. Never point two brokers at the same file.
+
+Changing `standalone` selects a different store. It does not move data between a native `.mqx` file and SQL. The [Mosquitto importer](install/migrate-from-mosquitto.md#5-carry-state-over) reads a Mosquitto database, not a native MQExtended file.
+
+## If you already run Mosquitto
+
+Keep the client protocol and addresses. Translate `mosquitto.conf` to [JSON](operate/configuration.md) and check the [default limits](reference/mosquitto-compatibility.md#defaults) against your offline clients. MQExtended reads Mosquitto password, ACL and Dynamic Security files but does not load arbitrary C plugins. Follow the [migration guide](install/migrate-from-mosquitto.md) before switching traffic.

@@ -1,65 +1,65 @@
-# Upgrades
+# Upgrade or roll back a broker
 
-For a compatible upgrade replace one broker at a time. Clients on that broker must reconnect.
+A rolling upgrade works only if both builds can use the same database and interpret the same state. Clients connected to a broker that stops must reconnect. A single broker has a service interruption during replacement.
 
 ## Before you upgrade
 
-- Check the release notes for state compatibility. Do not mix incompatible formats.
-- Back up the [database or local snapshot](backup-and-restore.md) and configuration before changing the deployment.
-- Keep database settings, node IDs and policies stable during the rollout.
+1. Record `mqextended --version`, the exact build or image tag, configuration and current release path. Keep the previous artifacts. `$SYS/broker/version` is the Mosquitto compatibility version, not the MQExtended build.
+2. Check [state and schema compatibility](#state-versions). If compatibility is unknown, test the new build on an isolated restored copy. Do not run it against the live database to find out.
+3. Take a [consistent backup](backup-and-restore.md). For standalone storage, stop the broker before copying its final save.
+4. Run the target binary's `--test-config -c FILE`. Keep node IDs, shared limits, authentication and listener policies stable during the rollout.
 
-For a [DBA-managed database](cluster.md#apply-the-sql-yourself), check the target release before rolling out any broker. Read `version` from `mqextended.schema_migrations` on PostgreSQL or `mqextended_schema_migrations` on the other engines. Apply only missing numbered files from the new bundle, in order, then run the new `mqextended --check-schema -c /etc/mqextended/mqextended.json`. Do not edit the version rows yourself.
+### If you use SQL
 
-SQL schema versions are separate from the broker state format. If the new schema is incompatible with the old brokers, stop all brokers before applying it. To roll back an incompatible change, restore the whole database backup.
+Read the [installed schema history](../reference/database.md#inspect-mqtt-data). Use the SQL packaged with the **target** build.
 
-[State versions](#state-versions) explains the rules behind these points.
+- **Manual mode:** the DBA runs only missing numbered files, in order, and grants access to new tables. Run the target binary's `--check-schema -c FILE` with the broker login before starting it.
+- **Auto mode:** startup can apply missing SQL. A preflight `--check-schema` does not install it. If a schema change is not compatible with the running brokers, stop them all **before** starting the first new binary.
 
-## Standalone broker
-
-Stop the broker, replace the binary and start it. The new release reads the saved `.mqx` file and from then on saves it in its own format.
-
-Before a minor upgrade, copy the `.mqx` file while the broker is stopped. Once the new release has saved, the previous release can no longer read the file, and going back means restoring that copy.
-
-## Upgrade or roll back the standalone service
-
-These steps are for a broker installed as in [Install on Linux](../install/linux.md#install-a-linux-service).
-
-1. Check the new bundle and set `release` to a new release name. Put the new binary next to the running one:
-
-   ```sh
-   sudo mkdir -m 0755 "/opt/mqextended/releases/$release" &&
-   sudo install -D -m 0755 "$bundle/bin/mqextended" "/opt/mqextended/releases/$release/bin/mqextended" &&
-   sudo install -m 0644 "$bundle/LICENSE" "$bundle/THIRD-PARTY-NOTICES" "$bundle/RUST-COPYRIGHT.html" "/opt/mqextended/releases/$release/"
-   ```
-
-   Keep the installed configuration and unit unless you want other changes.
-
-2. Stop the service with `sudo systemctl stop mqextended.service` and check its journal for save errors. Then back up `/etc/mqextended`, the unit and the contents of `/var/lib/mqextended`. Write down where `/opt/mqextended/current` points and keep that release.
-
-3. Point `current` to the new release:
-
-   ```sh
-   sudo ln -s "releases/$release" /opt/mqextended/.current-next &&
-   sudo mv -T /opt/mqextended/.current-next /opt/mqextended/current
-   ```
-
-   If the configuration or unit changes, install the new files and run `sudo systemctl daemon-reload`.
-
-4. Start the service. Check readiness and client traffic as you did on first install.
-
-To roll back, stop the service, keep a separate backup of the state as it is now, and point `current` back to the previous release. Restore the old configuration and unit if they changed, and run `sudo systemctl daemon-reload` after restoring the unit.
-
-- After a patch upgrade, the previous release starts on the current state.
-- After a minor upgrade, the previous release refuses the newer state and leaves the file untouched. Restore the state backup from step 2 before starting it. Changes made since that backup are lost.
+Do not edit version rows. A schema that passes this check can still contain incompatible broker state or shared settings.
 
 ## Rolling upgrade of a cluster
 
-1. Check that the other brokers are ready. Drain one broker from the load balancer and stop it cleanly.
-2. Replace its executable, keeping the node ID and connection file. Start it and check `/api/v1/mqx/ready` and a test publish.
-3. Put it back in service before repeating on the next broker. On [Kubernetes](../install/kubernetes.md#restart-and-upgrade), the StatefulSet controls this sequence.
+For compatible builds, keep at least one other ready broker in service. On Linux, drain one broker, [replace its binary](#replace-a-linux-binary), then put it back in service before touching the next one. On [Kubernetes](../install/kubernetes.md#restart-and-upgrade), update the image tag and watch the StatefulSet rollout.
+
+At each step check the logs, [readiness](monitoring.md) if configured, and a publish through the new broker to a subscriber on another broker. Stop the rollout on a failure. If the old process crashed, allow its [database lease](cluster.md#failure-and-recovery) to expire before reusing the ID.
+
+For an incompatible upgrade, schedule downtime. Stop all writers and use the target build's documented migration procedure. A rolling restart cannot convert an incompatible store.
+
+## Replace a Linux binary
+
+For the [bundled service](../install/linux.md#install-a-linux-service), [verify the new bundle](../install/linux.md#check-a-staged-bundle) and set `bundle` to its absolute path and `release` to a new directory name. Stage it alongside the running version:
+
+```sh
+(
+    set -eu
+    cd "${bundle:?set bundle}"
+    sha256sum --check --strict SHA256SUMS
+    dest="/opt/mqextended/releases/${release:?set release}"
+    sudo mkdir -m 0755 "$dest"
+    sudo install -D -m 0755 bin/mqextended "$dest/bin/mqextended"
+    sudo install -m 0644 LICENSE THIRD-PARTY-NOTICES RUST-COPYRIGHT.html "$dest/"
+    sudo "$dest/bin/mqextended" --test-config -c /etc/mqextended/mqextended.json
+)
+readlink /opt/mqextended/current
+```
+
+Record the `readlink` result. Drain the broker, run `sudo systemctl stop mqextended.service` and check its journal for shutdown errors. For a standalone broker, take the [local backup](backup-and-restore.md#standalone-broker) now. Keep the current unit and configuration unless the new build requires changes.
+
+```sh
+sudo ln -s "releases/${release:?set release}" /opt/mqextended/.current-next &&
+sudo mv -T /opt/mqextended/.current-next /opt/mqextended/current
+```
+
+If the link switch succeeded, run `sudo systemctl start mqextended.service` and check `systemctl status mqextended.service`. Run `sudo systemctl daemon-reload` before starting if you changed the unit or drop-ins.
+
+## Roll back
+
+- **Compatible store:** drain and stop the affected broker. Point `current` back to the recorded release using the same link switch, or restore the previous Helm values and image. Restore any changed configuration and verify service before continuing.
+- **Incompatible store:** keep all writers stopped. Preserve a separate copy of the current state for investigation, then [restore the full pre-upgrade backup](backup-and-restore.md) and matching build. Writes after the backup are lost. Neither a binary downgrade nor a Helm rollback restores data.
 
 ## State versions
 
-The database stores the state format version and the shared broker settings. Startup rejects incompatible data rather than resetting it. If a release changes the format, use its migration procedure with all writers stopped. For rollback to an incompatible build, restore the backup first. Writes after that backup will be lost.
+The current build reads and writes **broker state version 1**. SQL migration history describes the table layout. The state version describes what the stored data and journal entries mean. The broker also checks [shared settings](configuration.md#shared-settings) on startup.
 
-A legacy broker data directory cannot be used as a SQL connection file. Keep the previous deployment and its backup until you have validated the new one. There is no automatic conversion from a previous cluster log.
+This project is pre-release. Development builds can change the initial SQL or stored formats without a new version number. Matching version numbers alone do not guarantee that two development builds can share a store. Keep the exact build with each backup. For a disposable test database with an obsolete layout, start with a new empty database rather than patching its history.

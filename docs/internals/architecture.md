@@ -1,40 +1,29 @@
-# Architecture
+# Broker architecture
 
-Brokers handle MQTT connections locally and agree on state through transactions on one shared database.
-
-```text
-clients ── L4 address (owned by the network) ──┬── node A ─┐
-                                               ├── node B ─┼── SQL database: MQTT rows, journal, leases
-                                               └── node C ─┘
-each node:
-  mqx-server   JSON broker config, listeners: TCP / TLS / WebSocket (mqx-ws), PROXY protocol (mqx-proxy)
-    └ mqx-broker   sessions, QoS flows, retained, will, keepalive
-        ├ mqx-auth    password_file / acl_file decisions; third-party plugin contract
-        ├ mqx-extauth mosquitto-auth-plug and mosquitto-go-auth ports, back-end clients (wired in by mqx-server)
-        ├ mqx-codec   MQTT 3.1 / 3.1.1 / 5 wire format
-        ├ mqx-topic   validation, matching, subscription index
-        └ runtime/database    ordered writes, replay and leases
-```
-
-## Ownership
-
-| Crate | Responsibility |
-| --- | --- |
-| `mqx-topic` | Topic validation and matching identical to Mosquitto; the subscription index used for routing |
-| `mqx-codec` | Encode/decode MQTT 3.1 / 3.1.1 packets (and MQTT 5 in `v5`); Mosquitto's per-protocol wire validation; no I/O |
-| `mqx-auth` | Load `password_file` / `acl_file`; answer allow / deny / ignore exactly as Mosquitto's built-in plugins |
-| `mqx-extauth` | Rust ports of third-party auth plugins behind the `mqx-auth` plugin contract, with their back-end clients (HTTP, SQL, LDAP, Redis, memcached, MongoDB, gRPC). The only crate that performs back-end I/O for authorization |
-| `mqx-proxy` | Read PROXY protocol v1/v2 headers and their TLS TLVs as Mosquitto's `enable_proxy_protocol` does; no I/O in the parser |
-| `mqx-ws` | Upgrade HTTP to WebSocket with Mosquitto's built-in handshake rules; expose the MQTT byte stream as `AsyncRead`/`AsyncWrite` |
-| `mqx-broker` | Protocol engine, session lifecycle, delivery, shared database and standalone storage |
-| `mqx-server` | The `mqextended` binary: [JSON broker configuration](../operate/configuration.md), listeners, TLS, signals, wiring of the crates above |
-| `mqx-difftest` | Test-only: runs one scenario against Mosquitto and `mqextended` and compares client transcripts |
-
-Lower crates never depend on higher ones. `mqx-codec`, `mqx-topic`, `mqx-auth` and the `mqx-proxy` parser stay sans-IO so their parity tests run without sockets.
+Each MQExtended process owns its client sockets. In database mode, all brokers apply the same ordered changes to their own in-memory MQTT state. In standalone mode, one process applies the changes locally. See [deployment options](../overview.md) for the operational trade-offs.
 
 ## Request flows
 
-- **CONNECT:** authenticate locally, then commit the client ID claim. The previous connection can no longer act for the new session epoch.
-- **PUBLISH:** order the command in the shared journal. Every broker applies the same change. Only the broker with the current session sends a message to that client's socket.
-- **Node loss:** the database clock determines lease expiry. A live broker records the loss, which releases ownership and triggers the appropriate wills. Other brokers do not wait for a majority.
-- **Restart:** load MQTT sessions, subscriptions and messages, then replay newer journal entries. See [data model](data-model.md) for what is saved.
+1. **Accept a connection.** The server accepts TCP or Unix sockets. Depending on the listener it decodes a trusted proxy header, negotiates TLS or upgrades HTTP to WebSocket. The MQTT codec then sees a byte stream.
+2. **CONNECT.** The receiving broker checks the listener's authentication policy and claims the client ID. A new claim invalidates the previous connection's session generation, including on another broker.
+3. **PUBLISH.** The broker checks permissions. In database mode it commits the change and establishes the order of concurrent writes. Every broker applies that order, but only the broker serving a recipient writes to its socket. Protocol acknowledgements do not wait for the background MQTT table update.
+4. **Disconnect or node loss.** A normal disconnect updates the session. If a broker disappears, the database lease expires and a surviving broker records the loss. Session expiry and will rules then apply. Clients must reconnect themselves.
+
+For the journal, table updates and restart sequence, see [how MQTT state is stored](data-model.md). For authentication callbacks and queued deliveries, see [external plugins in a cluster](../security/auth-plugins.md#in-a-cluster).
+
+## Where to look in the workspace
+
+| Code | Responsibility |
+| --- | --- |
+| [mqx-server](../../crates/mqx-server/src/) | `mqextended` CLI, JSON, process lifecycle, listeners, TLS, HTTP, plugin setup, local files and outbound AWS integrations |
+| [mqx-proxy](../../crates/mqx-proxy/) and [mqx-ws](../../crates/mqx-ws/) | PROXY protocol v1/v2 and MQTT over WebSocket |
+| [mqx-codec](../../crates/mqx-codec/) and [mqx-topic](../../crates/mqx-topic/) | MQTT 3.1, 3.1.1 and 5 packets, topic validation, matching and the subscription index |
+| [mqx-auth](../../crates/mqx-auth/) and [mqx-extauth](../../crates/mqx-extauth/) | File and Dynamic Security policies, plugin contract and optional external backends |
+| [mqx-broker](../../crates/mqx-broker/src/) | MQTT sessions, subscriptions, QoS, wills, routing, limits and state changes |
+| [Database runtime](../../crates/mqx-broker/src/runtime/database.rs) and [drivers](../../crates/mqx-broker/src/runtime/database/) | Schema checks, database authentication, leases, ordered journal, recovery and MQTT rows |
+| [mqx-atrest](../../crates/mqx-atrest/) | Encryption of standalone storage |
+| [mqx-bridge](../../crates/mqx-bridge/) | Outgoing broker connections and topic forwarding |
+| [mqx-iot](../../crates/mqx-iot/) | Optional AWS IoT request handling, authorization and state |
+| [mqx-difftest](../../crates/mqx-difftest/) and [mqx-bench](../../crates/mqx-bench/) | [Mosquitto comparisons](../contributing/testing.md#differential-tests) and [load generation](../operate/performance.md) |
+
+The transport and backend code handles network I/O. Packet validation and topic matching can be tested without sockets. A shared state change must produce the same result on every broker; it cannot depend on another network lookup during replay.

@@ -1,8 +1,6 @@
 # Coding standards
 
-Commit to a shape. Every rule below removes a form of hedging.
-
-For testing rules, see [testing](testing.md).
+Use these rules when changing the broker. See the [workspace map](../internals/architecture.md#where-to-look-in-the-workspace) for ownership and [testing](testing.md) for checks.
 
 ## Crates
 
@@ -14,12 +12,13 @@ For testing rules, see [testing](testing.md).
 
 - A port of Mosquitto behaviour carries a comment naming the Mosquitto file and function. That comment is the review checklist: the reader compares the two side by side.
 - Keep the structure of the C code when porting non-trivial routines (same branch order, same early returns) so the comparison stays line-by-line. Rewrite for idiom only where behaviour is obviously identical.
-- Quirks stay. If a quirk is wrong for every client, it goes in [Mosquitto compatibility](../reference/mosquitto-compatibility.md#deliberate-deviations) with the reason it is invisible.
+- Compare with Mosquitto 2.1.4 itself, including quirks. Use reference test cases, tool output or a [differential test](testing.md#differential-tests). Document deliberate differences and their client-visible effects in [Mosquitto compatibility](../reference/mosquitto-compatibility.md#deliberate-deviations).
 
 ## State versions
 
-- Use the stored [state version](../operate/upgrades.md#state-versions). A version mismatch is an explicit error, never a reason to discard data.
-- After the first release, bump `mqx_broker::STATE_VERSION` when the persisted format or application of a committed command changes. Test upgrades from the preceding release.
+- Keep [SQL migrations](../reference/database.md) separate from the [broker state version](../operate/upgrades.md#state-versions). Reject incompatible versions without discarding data.
+- Before the first release, keep both versions at 1. Edit `001_initial.sql` for PostgreSQL, MySQL/MariaDB and Oracle together. Keep automatic setup, `--print-schema` and DBA installation in sync. Test recovery of data written by the same build and retain the Mosquitto import path.
+- After release, leave published SQL files unchanged. Register new numbered migrations in order in `Engine::schema_migrations`. If the persisted format or interpretation of a committed command changes, bump `mqx_broker::STATE_VERSION`, support the preceding release's state and preserve the old behaviour while its version is active. Test upgrades from that release.
 
 ## Errors
 

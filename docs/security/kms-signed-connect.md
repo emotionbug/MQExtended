@@ -4,7 +4,7 @@ Use `mqext_kms.so` to let a client with AWS IAM permission to sign with an asymm
 
 ## Configure the listener
 
-Configure a TLS listener with the plugin, for example:
+Use the full build; the lite build omits `mqext_kms.so`. This signs a **client login**, not a [database connection](../operate/cluster.md#aws) or [local storage key](../operate/storage-encryption.md). Merge this TLS listener configuration with your storage settings:
 
 ```json
 {

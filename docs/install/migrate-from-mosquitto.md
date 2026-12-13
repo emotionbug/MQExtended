@@ -1,12 +1,37 @@
-# Migrating from Mosquitto
+# Migrate from Mosquitto
 
-How to move a running Mosquitto deployment to MQExtended without touching clients. Behaviour differences between MQExtended and Mosquitto 2.1.4 are listed in [Mosquitto compatibility](../reference/mosquitto-compatibility.md); this doc covers the procedure.
+Keep your client addresses, protocols, credentials and topics. Replace the broker configuration and, if needed, import a copy of `mosquitto.db`. Rehearse on an isolated address and a disposable store before you switch production traffic.
 
-## 1. Check the configuration
+## 1. Check compatibility
 
-Translate the existing `mosquitto.conf` into a new [MQExtended JSON file](../operate/configuration.md). The two brokers take different formats: MQExtended does not read `mosquitto.conf`, and renaming the file does not convert it. Keep the original file for rollback. Review each listener, TLS and authentication scope, plugin, bridge and included file. For `include_dir`, translate the included files as well; MQExtended only reads `.json` members, in sorted order. Review [unsupported Mosquitto directives](../reference/mosquitto-compatibility.md#unsupported-directives) before deciding whether you can migrate.
+The reference is Mosquitto **2.1.4**. Review [unsupported directives](../reference/mosquitto-compatibility.md#unsupported-directives), [plugins](../reference/mosquitto-compatibility.md#plugins) and [default limits](../reference/mosquitto-compatibility.md#defaults). In particular:
 
-For example, if Mosquitto serves MQTT over TLS on port 8883 with global password and ACL settings, the corresponding MQExtended file can be:
+- Check the 2,000,000-byte default packet limit, 16 MiB per-client queue limit and 30-day offline session expiry. Keeping a session longer does not extend the 90-day message lifetime.
+- Existing `$7$` password hashes with 12- or 64-byte salts and legacy `$6$` hashes are supported. Do not assume every password plugin or hash format is supported.
+- Keep `mosquitto.conf`, the original service definition, TLS files, password and ACL files, Dynamic Security policy and the original database for rollback.
+
+## 2. Check how clients reconnect
+
+With `connection_messages true`, Mosquitto logs the protocol, clean flag and keepalive:
+
+```text
+New client connected from 10.1.2.3:51234 as sensor-01 (p2, c0, k60, u'dev').
+```
+
+```sh
+grep 'New client connected' mosquitto.log \
+  | sed -E 's/.* as (.+) \(p([0-9]), c([0-9]), k([0-9]+).*/p\2 c\3 k\4/' | sort | uniq -c | sort -rn
+```
+
+`k60` means a 60-second keepalive. Through Mosquitto 2.0, `p1` and `p2` mean MQTT 3.1 and 3.1.1. In 2.1 and MQExtended the codes are `p3` and `p4`. `p5` means MQTT 5.
+
+For MQTT 3.x, `c0` requests a persistent session. For MQTT 5, check Clean Start and Session Expiry together. Find clients that rely on previous subscriptions instead of subscribing again. Check previous outage logs or rehearse a disconnect: clients that do not reconnect automatically need a restart at cutover.
+
+## 3. Translate the configuration
+
+MQExtended does not read `mosquitto.conf`. Translate each listener, security scope, plugin, bridge and included file into [broker JSON](../operate/configuration.md). `include_dir` reads `.json` files only. Password files, ACLs and the [Dynamic Security policy](../security/dynamic-security.md) keep their Mosquitto formats.
+
+For example, this test broker uses the existing TLS and password files. It has no persistence yet. Choose the destination store in step 5.
 
 ```json
 {
@@ -16,7 +41,6 @@ For example, if Mosquitto serves MQTT over TLS on port 8883 with global password
   "listeners": [
     {
       "port": 8883,
-      "protocol": "mqtt",
       "certfile": "/etc/mosquitto/tls/server.pem",
       "keyfile": "/etc/mosquitto/tls/server.key",
       "listener_allow_anonymous": false
@@ -25,89 +49,56 @@ For example, if Mosquitto serves MQTT over TLS on port 8883 with global password
 }
 ```
 
-Use the original bind addresses, ports and credential paths where appropriate. For per-listener credentials, set `per_listener_settings` to `true`, and put the paths on the corresponding listener objects instead. For plugins, see [authentication plugins](../security/auth-plugins.md) and [Dynamic Security](../security/dynamic-security.md).
+Preserve the original bind addresses. For per-listener credentials, set `per_listener_settings` to `true` and move the password and ACL paths into each listener. Keep listener ports and order stable: imported records use the first matching client listener for a port.
 
-Check the new file without starting the broker:
+## 4. Rehearse the switch
 
-```sh
-mqextended --test-config -c /etc/mqextended/mqextended.json
-```
+Run `mqextended --test-config -c /etc/mqextended/mqextended.json`. This does not open the password and ACL files, bind sockets or test database writes. Start an isolated broker under its intended service account. Check both allowed and denied operations, TLS, a retained publish and a persistent client reconnect.
 
-An unknown or invalid JSON setting is a configuration error, not an ignored option. This check does not open `password_file` or `acl_file` or bind sockets. Start the broker in a test environment to check file access, TLS and authentication. The password and ACL files keep their original formats, as does the plugin's separate Dynamic Security policy JSON.
-
-A file that leaves a setting out gets MQExtended's [defaults](../reference/mosquitto-compatibility.md#defaults). Check the 30-day offline session expiry and the 16 MiB per-client queue limit if devices stay away for months. Keeping a session longer preserves its subscriptions, not messages past their 90-day lifetime.
-
-## 2. Find out what your Mosquitto version is
-
-MQExtended reproduces 2.1.4. If you run an older Mosquitto, compare the defaults that changed for anything your clients rely on. The ones that bite most often:
-
-- `max_packet_size` defaults to 2 000 000 bytes in 2.1.4. If any client sends larger packets, set it explicitly.
-- `password_file` hashes from every 2.x version load (`$7$` with 12- or 64-byte salts); 1.x `$6$` hashes load too.
-- The connection log line encodes the protocol differently. Up to 2.0 it is `p1` = MQTT 3.1, `p2` = 3.1.1; from 2.1 (and in MQExtended) `p3` = 3.1, `p4` = 3.1.1; `p5` = MQTT 5 in all versions. Adjust log parsers.
-
-## 3. Learn what the clients do from the broker side
-
-You cannot inspect the clients, but Mosquitto's log shows their settings. With `connection_messages true`:
-
-```text
-New client connected from 10.1.2.3:51234 as sensor-01 (p2, c0, k60, u'dev').
-```
-
-`c0` means a persistent session (clean session off), `k` is the keepalive, `u` the username. Summarise:
-
-```sh
-grep "New client connected" mosquitto.log \
-  | sed -E 's/.* as (.+) \(p([0-9]), c([0-9]), k([0-9]+).*/p\2 c\3 k\4/' | sort | uniq -c | sort -rn
-```
-
-Then restart Mosquitto once in a quiet period and watch two things:
-
-- Do all clients come back? Clients without automatic reconnect need a restart at cutover.
-- Do `c0` clients send SUBSCRIBE again after reconnecting? If not, they rely on the broker keeping their sessions; carry the sessions over with step 5.
-
-## 4. Run MQExtended in place of `mosquitto`
-
-`mqextended` retains the command-line flags (`-c`, `-d`, `-p`, `-v`, `--test-config`). Update your service unit or container entrypoint to use the `mqextended` binary **and** pass the validated JSON path. For example, the [bundled systemd installation](linux.md#install-a-linux-service) uses:
+Use the [Linux unit](linux.md#install-a-linux-service) or configure your supervisor to run:
 
 ```ini
 ExecStart=/opt/mqextended/current/bin/mqextended -c /etc/mqextended/mqextended.json
 ```
 
-After changing a systemd unit, run `systemctl daemon-reload` before starting the service. Check the supervisor settings:
-
-- For `Type=notify` units, the broker sends `READY=1` when its listeners are open. With a watchdog timeout of at least two seconds, it checks [local broker liveness](../operate/monitoring.md#http-api) every quarter of the timeout, rounded down to whole seconds with a one-second minimum. It sends `WATCHDOG=1` only when the broker runtime responds. The shipped unit sets `WatchdogSec=5min` (a 75-second check period) and `TimeoutStartSec=30min`.
-- A panic is fatal. Use a supervisor that restarts the service.
-- On Unix the broker raises its soft `RLIMIT_NOFILE` to the inherited hard limit at startup. The shipped unit sets `LimitNOFILE=1048576`. For a finite descriptor limit, the broker reserves space for storage, peers and logs and budgets HTTP API connections separately. When the descriptor budget is full, new connections wait in the listen backlog instead of consuming those reserved descriptors. A listener logs `Listener accept failed: …` once per streak of consecutive accept errors and retries with backoff from 100 milliseconds to five seconds.
-- Started as root, it drops to `user` (default `mosquitto`) right after reading the config, before opening certificates, credential files or listeners, honouring `PUID`/`PGID` as Mosquitto does. Ports below 1024 then need the same capability setup as for Mosquitto.
-- If you use the shipped systemd unit instead of running the broker as root, its sandbox makes paths outside the managed state directory read-only, and prevents access to home directories. Give the service access to its TLS keys and credentials without making them world-readable.
-- `-d` daemonises, `pid_file` is written and removed as Mosquitto does, `UMASK_SET` applies.
-- `--version` prints the MQExtended release without opening listeners; use this to identify the binary rather than the Mosquitto compatibility version in `$SYS`.
-- Replace MQTT and HTTPS listener TLS files in place to [reload them automatically](../reference/mosquitto-compatibility.md#deliberate-deviations). SIGHUP still attempts the reload immediately; it picks up new `certfile`, `keyfile` and `crlfile` paths from the configuration, keeping the old path for each one you omit.
-- Replace the configured `password_file` and `acl_file` in place to [reload policies automatically](../reference/mosquitto-compatibility.md#deliberate-deviations). Both automatic reload and SIGHUP reauthenticate existing MQTT clients and refresh HTTP access. To change the paths or other reloadable settings, finish writing the JSON and referenced files before sending SIGHUP. SIGHUP also rereads the anonymous-access settings for bound listeners. Each listener's options are reset to their defaults and reread, as Mosquitto's `listener__set_defaults` does, and apply to new connections: `mount_point`, `max_qos`, `accept_protocol_versions`, `use_username_as_clientid`, client id and topic alias limits, `require_certificate`, `use_identity_as_username` and `use_subject_as_username`. Adding or removing a listener, changing `per_listener_settings`, `max_connections`, `websockets_origin` or `proxy_protocol_v2_require_tls` requires a restart. SIGUSR1 saves the persistence file; SIGRTMIN reopens log files.
-- SIGHUP applies the broker-wide options Mosquitto 2.1.4 applies (`conf.c: config__copy`), at the same moments: `message_size_limit` to the next PUBLISH (a Will at the next CONNECT), `persistent_client_expiration` to sessions that disconnect afterwards, `queue_qos0_messages`, `upgrade_outgoing_qos` and `allow_duplicate_messages` to the next queued or delivered message, `clientid_prefixes` to the next CONNECT. MQExtended also reloads `retain_max_age` for the retained sweep. The other limits keep their startup values: `global_max_clients`, `global_max_connections`, `max_inflight_messages`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes`, `max_keepalive`, `max_packet_size`, `check_retain_source`, `retain_expiry_interval`, `retain_available` and `set_tcp_nodelay`. A SIGHUP that changes one of these logs that it needs a restart.
-- Any MQTT listener that cannot start (port in use, unloadable certificate, unresolvable host) exits with status 1. A failed `http_api` listener does not stop the broker, but a configuration whose only listeners are `http_api` does not start.
+Do not use `-d` with the bundled unit. See [service settings](linux.md#service-behaviour) and [reload rules](../operate/configuration.md#reload-or-restart). For a database deployment, prepare a separate, empty production database. Do not use one that already holds rehearsal sessions.
 
 ## 5. Carry state over
 
-Stop Mosquitto and copy `mosquitto.db`. The broker imports retained messages, persistent sessions, subscriptions, and queued and in-flight messages. It never writes to the source file.
+Stop incoming traffic and stop Mosquitto cleanly before copying its final `mosquitto.db`. Keep the original untouched. Give the new broker a readable copy. The import covers retained messages, persistent sessions, subscriptions, queued and in-flight messages. Since Mosquitto does not store publication time, MQExtended starts the 90-day lifetime at import; an earlier MQTT expiry still wins.
 
-Mosquitto does not store publication time. On import, MQExtended starts each message's 90-day lifetime at the import time. An existing earlier MQTT expiry still wins. The native snapshot records the deadline so restarting does not grant another 90 days.
+### Into SQL
 
-- **Standalone:** set both `standalone` and `persistence` to `true`. Put a copy of the saved database in the MQExtended service's writable state directory. Set `persistence_location` and `persistence_file` to locate that copy and start MQExtended with the new JSON file. With the shipped systemd unit, use `/var/lib/mqextended` for the location; an existing custom unit may also set `MOSQUITTO_PERSISTENCE_LOCATION`, which overrides the JSON location.
-- **Shared database:** remove `standalone` and `persistence`. Configure an empty [database](../operate/cluster.md), set `shared_database.import_mosquitto` to `true` and point `persistence_file` and `persistence_location` to the copy. Start node 1 alone, check the import log, then disable import and start the other nodes.
+Remove `standalone` and `persistence` from the test configuration. Merge in these settings, adapting the [database connection](../operate/cluster.md) and file paths:
 
-For standalone brokers, a failed autosave retries without waiting for new traffic. The delay starts at one second and doubles up to 60 seconds; pending changes remain pending. A reload resets the delay. Manual and shutdown saves do not wait for it, and a failed final save exits nonzero. Restart to load an existing snapshot when changing the persistence destination; reload will not overwrite a file the broker never loaded. With `auto_recover` enabled a damaged, recognizable plaintext native image can be moved aside. An unknown format or failed encrypted-store authentication stops startup instead of discarding data. With `auto_recover` disabled even a recognized corrupt plaintext image stops startup.
+```json
+{
+  "shared_database": {
+    "node_id": 1,
+    "connection_file": "/etc/mqextended/database.conf",
+    "import_mosquitto": true
+  },
+  "persistence_location": "/var/lib/mqextended",
+  "persistence_file": "mosquitto.db"
+}
+```
 
-For a standalone cold backup, stop the broker successfully, then back up its native `.mqx` file, config and referenced credentials together. Restore them with their original permissions on an isolated broker using the same release before reconnecting clients. Leaving out the `.mqx` file may reimport an older `mosquitto.db`. One exception: after automatic recovery, a `.mqx.discarded` file tells the broker not to repeat that import, even if it crashed before its first fresh save. For replicated state, follow the [cluster restore procedure](../operate/backup-and-restore.md#cold-backup-and-restore) instead.
+Start **one broker** against the empty store. For DBA-managed tables, set `schema_mode` to `manual` inside `shared_database` first. The path here is an import source, not a second store. The Helm chart does not mount a Mosquitto file for you; run the import with a broker that has the file and the intended [shared settings](../operate/configuration.md#shared-settings) before starting the StatefulSet.
 
-For an encrypted standalone store, also back up the wrapped data key. Importing an unencrypted Mosquitto database directly into that store is not supported.
+### Into a standalone file
 
-Without a persistence file, copy retained messages instead, right before switching: subscribe to `#` on Mosquitto with a user that may read everything, collect every message delivered with the retain flag, and publish each one with retain to MQExtended. Copying after the switch would overwrite values that clients already updated. Persistent sessions then start empty.
+Keep `"standalone": true`. Add `"persistence": true`, `persistence_location` and `persistence_file` pointing to the copy. Use a writable directory without a previous `.mqx` file. A custom unit's `MOSQUITTO_PERSISTENCE_LOCATION` overrides the JSON location. The bundled unit unsets it. Direct import into an [encrypted local store](../operate/storage-encryption.md) is not supported.
+
+### Verify the import
+
+Check the log for `Imported Mosquitto persistence database from …` and the restored counts. A running process alone does not prove an import: a missing source or an existing store can result in no import. Test a known retained topic and resume a known session. For SQL, disable `import_mosquitto` in the configuration before future starts. Stop a temporary import broker before reusing its node ID.
+
+If you have **no Mosquitto database**, persistent sessions start empty. To preserve retained messages, collect retained deliveries from the old broker while publishers are paused, **before** stopping it. Subscribe with read access to the required topics (`#` does not match topics beginning with `$`). Republish the saved values with the retain flag to the new broker before admitting clients.
 
 ## 6. Cut over
 
-Mosquitto and MQExtended must never serve clients behind the same address at the same time: messages do not flow between them.
+Never serve Mosquitto and MQExtended behind the same address at the same time. They do not exchange state.
 
-1. Test the MQExtended nodes with a real client whose destination you redirect (`/etc/hosts` or a DNAT rule on one test machine).
-2. Stop Mosquitto, carry state over (step 5), and switch the load balancer's backends to the MQExtended nodes.
-3. Keep Mosquitto installed and retain its original `mosquitto.conf` and service settings until you are confident. To roll back, stop MQExtended and start Mosquitto with its original config and untouched `mosquitto.db`; anything that happened on MQExtended since the switch is not carried back.
+1. Check [readiness](../operate/monitoring.md) and verify the import before adding other brokers. Test a publish across two brokers if using more than one.
+2. Switch the service address to MQExtended. Watch reconnects, authentication failures and queue delivery.
+3. To roll back, stop MQExtended and start Mosquitto using its original configuration and database. Changes made after the switch are not copied back.

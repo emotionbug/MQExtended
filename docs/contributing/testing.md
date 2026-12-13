@@ -1,6 +1,47 @@
 # Testing
 
-Test the behaviour a client or operator observes. For MQExtended that almost always means "what Mosquitto 2.1.4 does", so the strongest evidence comes from Mosquitto itself.
+Run the smallest check that covers the client or operator behaviour you changed. Start with the [toolchain](development.md#toolchain). Database tests need PostgreSQL tools. Only comparisons with Mosquitto need the separate reference builds.
+
+## Commands
+
+From the repository root, replace `mqx-broker` with the crate you changed:
+
+```sh
+cargo test --locked -p mqx-broker
+cargo clippy --locked -p mqx-broker --all-targets -- -D warnings
+cargo fmt --all --check
+```
+
+For a milestone, run `cargo test --locked --workspace` and `cargo clippy --locked --workspace --all-targets -- -D warnings`. The ignored comparisons have additional prerequisites below.
+
+| Change | Additional check |
+| --- | --- |
+| SQL, failover, leases or broker startup | [Shared database tests](#shared-database-tests) |
+| MQTT compatibility | [Differential tests](#differential-tests) and [client SDKs](#client-sdk-interoperability) |
+| IoT or encrypted storage | [Local AWS fixtures](#aws-iot-and-storage-encryption) |
+| Linux identity or daemon handling | [Root process smoke](#root-process-smoke) on an isolated VM |
+| Helm values or rollout | [Kubernetes workflow](../../.github/workflows/kubernetes.yml) and [chart smoke scenario](../../scripts/test-kubernetes.sh) for a disposable kind cluster |
+| Throughput or latency | [Performance tests](../operate/performance.md) with release builds |
+
+## Shared database tests
+
+Run as a non-root user. The default fixture uses fresh PostgreSQL instances on private Unix sockets. Install the server binaries in `pg_config --bindir` or set `MOSQUITTO_AUTH_PLUG_POSTGRES` to their directory.
+
+```sh
+cargo build --locked -p mqx-server
+python3 scripts/test-shared-database.py
+```
+
+The script uses `target/debug/mqextended` unless `MQEXTENDED_BIN` points to another build. It checks concurrent ordering, duplicate node IDs, takeover, wills, offline replay, QoS 2, SQL rows and restart. The PostgreSQL fixture also tests manual installation, restricted grants, rollback of a concurrent writer, a broker joining during a table lock, rejection of a missing journal entry before node registration, and database loss.
+
+For MySQL, MariaDB or Oracle use a **fresh, disposable** database or schema. The script writes broker data. Point `MQX_TEST_CONNECTION_FILE` to a [connection file](../operate/cluster.md#configuration) and set `MQX_TEST_ENGINE` to `mysql`, `mariadb` or `oracle`. Example:
+
+```sh
+MQX_TEST_ENGINE=mysql MQX_TEST_CONNECTION_FILE=/path/to/test-database.conf \
+    python3 scripts/test-shared-database.py
+```
+
+The default is `MQX_TEST_SCHEMA_MODE=auto`. To exercise a DML-only login, have a DBA [install the matching schema](../reference/database.md#apply-the-sql-yourself) in a separate fresh database and set `MQX_TEST_SCHEMA_MODE=manual`.
 
 ## Layers
 
@@ -33,7 +74,8 @@ Differential tests need the Mosquitto reference binaries and are `#[ignore]` by 
 | `MQEXTENDED_BIN` | The `mqextended` binary under test; defaults to `target/debug/mqextended` |
 
 ```sh
-MOSQUITTO_BUILD_DIR=$HOME/mqx-reference/mosquitto/build cargo test -p <crate> -- --ignored
+MOSQUITTO_BUILD_DIR=$HOME/mqx-reference/mosquitto/build \
+    cargo test --locked -p mqx-codec --test mosquitto_wire -- --ignored
 ```
 
 A differential test fails when a binary it needs is missing; it must never silently pass. Build the references as described in [development](development.md#mosquitto-reference-build).
@@ -50,9 +92,7 @@ Only generated client ids and clock-dependent expiry values are normalized, afte
 
 For a deliberate difference, assert what each broker sends rather than ignoring the differing packets. The retained-expiry scenario waits for the full one-minute sweep, then checks replay order, `$root/#`, and an exact subscription to `$root` against real Mosquitto and both MQExtended modes.
 
-Database tests run disposable PostgreSQL instances on private Unix sockets. Run as a non-root user with PostgreSQL server tools in `pg_config --bindir` or set `MOSQUITTO_AUTH_PLUG_POSTGRES` to their directory.
-
-`python3 scripts/test-shared-database.py` runs two real broker processes. It checks concurrent ordering, duplicate node IDs, takeover, will delivery, QoS 2, offline replay, SQL rows, database loss and restart. For MySQL, MariaDB or Oracle, set `MQX_TEST_ENGINE` and `MQX_TEST_CONNECTION_FILE` to the engine name and a [connection file](../operate/cluster.md#configuration) for a **fresh disposable schema**. The script writes data there. The PostgreSQL fixture also checks DBA installs, table permissions, live row contents, queue cleanup and database loss.
+### External authentication
 
 The `auth_plug` and `go_auth` scenarios run Mosquitto with the real `auth-plug.so` or `go-auth.so` against MQExtended's [ports](../security/auth-plugins.md), backed by real back-end servers. Besides the transcripts, they compare every HTTP and JWT request the back-ends receive, duplicates included, and the PostgreSQL, MariaDB and Redis operation counts: with caching off the plugin asks once per check, so the number of requests is part of the contract. The comparison reads the requests as soon as the script ends. End a scenario on an observable result of every check it starts, such as a delivery, not on silence. The `mqx-extauth` reference tests compare individual back-ends, gRPC included, below the broker. Build the references first ([development](development.md#legacy-mosquitto-auth-plug)).
 
@@ -77,9 +117,11 @@ MOSQUITTO_BUILD_DIR=$HOME/mqx-reference/mosquitto/build MOSQUITTO_WS_BUILD_DIR=$
   cargo test --locked -p mqx-difftest --test client_sdks -- --ignored
 ```
 
-These tests cover the listed client paths, not full protocol conformance. The [standards and release scope](../reference/mosquitto-compatibility.md#standards-and-release-scope) distinguishes published MQTT specifications from drafts and application profiles.
+These tests cover the listed client paths, not full protocol conformance. See [supported protocols and transports](../reference/mosquitto-compatibility.md#standards-and-release-scope).
 
-For the [AWS IoT endpoint](../aws-iot/endpoint.md), run the following in a Python virtual environment after building `mqextended`:
+## AWS IoT and storage encryption
+
+For the [AWS IoT endpoint](../aws-iot/endpoint.md) and [storage encryption](../operate/storage-encryption.md), run the following in a Python virtual environment after building `mqextended`:
 
 ```sh
 python3 -m pip install --require-hashes --only-binary=:all: -r scripts/test-iot-sdk-requirements.txt
@@ -89,7 +131,7 @@ python3 scripts/test-iot-jitr-sdk.py
 python3 scripts/test-storage-kms.py
 ```
 
-The scripts start real brokers with temporary JSON, a local TLS CA and made-up credentials. Boto3 signs `iot`, `iot-data` and `iot-jobs-data` requests. Paho uses issued certificates and acknowledges actual MQTT deliveries. The SDK test reads back writes after a standalone restart and through two surviving members of a three-node cluster. The provisioning test exercises trusted-user and static claims, JSON and CBOR, CSR issuance, token replay rejection and restart. Neither script needs an AWS account.
+The scripts start real brokers with a local TLS CA and test credentials. No AWS account is required. Boto3 signs `iot`, `iot-data` and `iot-jobs-data` requests. Paho uses issued certificates and acknowledges MQTT deliveries. The SDK test reads back writes after a standalone restart and through two surviving brokers in a three-node deployment. The provisioning test exercises trusted-user and static claims, JSON and CBOR, CSR issuance, token replay rejection and restart.
 
 To also read back state with the AWS CLI, set `AWS_CLI` to its absolute executable path before running `test-iot-sdk.py`. CI exercises this path. The child CLI receives temporary credentials and an explicit loopback endpoint, not your shell's AWS profile.
 
@@ -119,14 +161,3 @@ env -i MQX_ROOT_PROCESS_SMOKE=1 \
 ```
 
 Confirm the harness runs one test. Without `MQX_ROOT_PROCESS_SMOKE`, the root checks do not run. The smoke requires a non-root `nobody` account, UID/GID changes and supplementary groups, and access to the dropped process's `/proc` descriptors. A rootless namespace that maps only UID/GID 0 cannot exercise this. Do not change host policies or accounts to enable it; use the disposable runner instead.
-
-## Commands
-
-```sh
-cargo test -p <crate>                     # while working
-cargo test --workspace                    # before a milestone commit
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all --check
-```
-
-CI checks formatting, lint and tests against `Cargo.lock`. The differential job builds the Mosquitto references (cached); `linux-bundle` stages and validates a release without installing it. On trusted pushes to `main`, `root-process` runs the privilege/daemon smoke separately. `mqx-bench`'s ignored test needs release builds and runs locally.

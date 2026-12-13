@@ -1,6 +1,6 @@
 # Dynamic security
 
-MQExtended has Mosquitto's dynamic security plugin built in, so a deployment that manages users, groups and roles with `mosquitto_ctrl dynsec` keeps working unchanged. It is a Rust port of `plugins/dynamic-security`, not the C plugin; no plugin is loaded.
+Use `mosquitto_ctrl dynsec` to change clients, groups and roles while the broker runs. MQExtended includes a Rust implementation of the Mosquitto plugin in both the full and lite builds. For static policies, use [password and ACL files](../operate/configuration.md#client-access) instead.
 
 ## Enabling it
 
@@ -27,18 +27,20 @@ Authentication and ACL checks run in the plugin's order, after or alongside `pas
 When the configured policy file does not exist, MQExtended creates it as the plugin does, with an `admin` client whose password comes from, in order:
 
 1. the first line of the file set by the plugin's `password_init_file` option,
-2. the `MOSQUITTO_DYNSEC_PASSWORD` environment variable,
+2. the `MOSQUITTO_DYNSEC_PASSWORD` environment variable (at least 12 bytes),
 3. a generated password, written to `<policy file>.pw`.
 
 An unreadable or invalid policy file stops the broker. Mosquitto would continue with an empty policy; MQExtended refuses to start without its access rules.
 
 ## In a cluster
 
-The policy is replicated state. Every `mosquitto_ctrl` change goes through the log, so all nodes enforce it at the same point, and each node writes its own copy of the JSON file. The response comes back once, from the node that received the request. Passwords are replicated as hashes, never in plaintext.
+The first policy committed to SQL becomes the cluster policy. A lower node ID does not give a local file priority.
 
-- Put the existing `dynamic-security.json` on the node with the lowest id for the first start of the cluster. That node imports it once; the other nodes receive it through the log.
-- Configure the plugin on every node and set `options.config_file` to a writable path.
-- After bootstrap the replicated state is authoritative. Change the policy with `mosquitto_ctrl`; editing a node's policy file has no effect.
+1. Configure the same plugin on every broker. Give each one a writable local `options.config_file` path.
+2. Start **one** broker with your existing `dynamic-security.json` or the intended initial credentials. Verify administrator access before starting the others. This avoids two brokers trying to initialize different policies.
+3. Use `mosquitto_ctrl` for subsequent changes. Each broker applies changes from the journal and writes its own JSON copy. Editing one of those files cannot replace the committed policy.
+
+Only the broker receiving a control request sends the reply. Passwords enter the shared state as hashes.
 
 ## Differences from the C plugin
 

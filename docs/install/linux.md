@@ -1,69 +1,49 @@
 # Install on Linux
 
-You don't need Rust on the server. Use a static bundle for a device with an old glibc, or a native build that matches the installed libraries.
+Use a bundle built for your server. You do not need Rust on the server. The supplied systemd unit runs one broker; repeat the installation with a different `node_id` on each additional server. For an existing installation, follow [Upgrades](../operate/upgrades.md).
 
-For other cases, see [Cluster](../operate/cluster.md) to join several servers, [Migrating from Mosquitto](migrate-from-mosquitto.md) to replace a Mosquitto you already run, and [Upgrades](../operate/upgrades.md) to install a newer version.
+## Choose a bundle
 
-## Linux broker build
-
-### Static bundle
-
-Choose a `.tar.gz` archive on [GitHub Releases](https://github.com/emotionbug/MQExtended/releases) to match `uname -m` on the device. Verify the download against the release's `SHA256SUMS`. Each archive includes musl and OpenSSL; it doesn't use the device's glibc.
-
-| Device | Archive |
+| Server | Use |
 | --- | --- |
-| `x86_64` | `mqextended-x86_64-linux-static.tar.gz` |
-| `aarch64` (ARM64) | `mqextended-aarch64-linux-static.tar.gz` |
-| `armv7l` (ARMv7, hard float) | `mqextended-armv7-linux-static.tar.gz` |
+| x86-64, including older glibc systems | `mqextended-x86_64-linux-static.tar.gz` |
+| ARM64 (`aarch64`) | `mqextended-aarch64-linux-static.tar.gz` |
+| ARMv7 hard float (`armv7l`) | `mqextended-armv7-linux-static.tar.gz` |
+| Oracle database client | Native build matching the server's architecture, libc and OpenSSL 3, plus Oracle Instant Client Basic |
 
-Use the `-lite.tar.gz` variant if you don't need external authentication plugins or the KMS plugin. It keeps file passwords, ACLs, TLS and clustering. Configurations that require an omitted plugin are rejected, not run without authentication. Check your own configuration before replacing a broker.
+Check the architecture with `uname -m`. Static bundles include musl and OpenSSL and do not link to the device's glibc. A publish, subscribe and shutdown smoke test passed on CentOS 6.10 x86-64 with glibc 2.12 and kernel `2.6.32-754.el6`. Check the binary on your target kernel. The supplied unit requires systemd 245 or later; the binary does not. On an older system use your supervisor to run `bin/mqextended -c /etc/mqextended/mqextended.json` as an unprivileged user.
 
-For an unreleased x86_64 build, unzip the `mqextended-x86_64-linux-static-<commit>` artifact from a successful `main` CI run and copy the `.tar.gz` inside to the device.
-
-The broker passed an MQTT publish/subscribe and shutdown test on the CentOS 6.10 x86_64 kernel (`2.6.32-754.el6`) with glibc 2.12. A different device kernel can behave differently. For TLS, supply the CA certificates your connections trust. To pick up a fix in a bundled library, replace the broker binary.
-
-If you want to make the same archive yourself, run these commands **on an x86_64 Debian or Ubuntu build machine** with Rust installed:
-
-```sh
-sudo apt-get install build-essential musl-tools perl python3
-rustup target add x86_64-unknown-linux-musl
-./scripts/stage-linux.sh --static mqextended-x86_64-linux-static
-tar -czf mqextended-x86_64-linux-static.tar.gz mqextended-x86_64-linux-static
-```
-
-Add `--lite` to either staging command for a smaller binary (`cargo build --release -p mqx-server --no-default-features` for a local build).
-
-To cross-compile, install the matching Rust target, put the musl 1.2 cross-compiler on `PATH` and set `MQX_STATIC_TARGET`. Use `aarch64-unknown-linux-musl` with `aarch64-linux-musl-gcc`, or `armv7-unknown-linux-musleabihf` with `arm-linux-musleabihf-gcc`. The [release workflow](../../.github/workflows/release.yml) lists the toolchains and runs the binaries under QEMU.
-
-### Native bundle
-
-For a server with the same architecture, a compatible libc and OpenSSL 3 (`libssl.so.3` and `libcrypto.so.3`), run `./scripts/stage-linux.sh /path/to/new-bundle` on the build machine. On Debian or Ubuntu, install `build-essential`, `pkg-config`, `libssl-dev` and `python3` there first. Both bundle types contain the binary, a loopback configuration, a systemd unit, checksums and license notices. Keep the notices with the binary when you copy it to other devices.
+The `-lite.tar.gz` variant keeps SQL storage, TLS, file authentication and Dynamic Security. It omits `auth-plug`, `go-auth` and `mqext_kms.so`. The broker rejects configurations requesting omitted plugins. Supply trusted CA certificates separately and replace the binary for updates to bundled libraries.
 
 ## Check a staged bundle
 
-On the device, unpack the static archive and check it as a regular user. For a native bundle, skip `tar` and point `bundle` at the directory you copied.
+Use a [release archive](https://github.com/emotionbug/MQExtended/releases) and its published `SHA256SUMS` when available. For an unreleased x86-64 build, extract the `mqextended-x86_64-linux-static-<commit>` artifact from a trusted `main` CI run, or [build your own bundle](#linux-broker-build).
+
+Compare the archive digest with the trusted release digest before unpacking. The checksums inside a bundle detect damage but cannot authenticate the download. Example for x86-64:
 
 ```sh
+sha256sum mqextended-x86_64-linux-static.tar.gz
 tar -xzf mqextended-x86_64-linux-static.tar.gz
 bundle=$(cd mqextended-x86_64-linux-static && pwd)
-(cd "$bundle" && sha256sum -c SHA256SUMS)
+(cd "$bundle" && sha256sum --check --strict SHA256SUMS)
 "$bundle/bin/mqextended" --version
 ```
 
-The bundled configuration uses the [shared database](../operate/cluster.md) and listens on `127.0.0.1:1883`. Prepare `database.conf` before starting. Use the native build with Oracle Client for Oracle; musl builds cannot load it.
+For a native bundle, set `bundle` to its absolute path and run the last two checks. Keep the license notices with your copy.
 
 ## Install a Linux service
 
-These steps make a **new** installation. Stop if any of these already exist, even as symlinks: `mqextended.service`, the `mqextended` user or group, `/opt/mqextended`, `/etc/mqextended`, `/var/lib/mqextended` or `/var/lib/private/mqextended`. Make sure the port in the sample configuration is free.
+For a **new installation** only. Stop if the `mqextended` user, group or unit already exists, or if `/opt/mqextended`, `/etc/mqextended`, `/var/lib/mqextended` or `/var/lib/private/mqextended` already exists, even as a symlink. Check that `127.0.0.1:1883` is free.
 
-The supplied unit needs systemd 245 or newer; the broker itself does not. Check the hashes before installing. If someone else gave you the bundle, compare the digest of `SHA256SUMS` with a copy you trust. The file inside the bundle shows damage, but it does not prove where the bundle came from.
+### 1. Install the files
 
-Set `bundle` to the path of the bundle and `release` to a name for this release with no slashes, such as the source commit hash. Run this as an administrator on the server:
+Set `release` to a unique directory name such as the source commit, without slashes. Keep `bundle` from the previous step. Run in the same shell:
 
 ```sh
 (
     set -eu
-    cd "$bundle"
+    : "${release:?set release}"
+    cd "${bundle:?set bundle}"
     sha256sum --check --strict SHA256SUMS
     sudo mkdir -m 0755 /opt/mqextended /etc/mqextended
     sudo mkdir -m 0755 /opt/mqextended/releases "/opt/mqextended/releases/$release"
@@ -75,16 +55,65 @@ Set `bundle` to the path of the bundle and `release` to a name for this release 
 )
 ```
 
-Install `database.conf` as a secret. With `DynamicUser=yes`, create a dedicated system group, give it read access to the file (`root:mqx-db`, mode `0640`), and add `SupplementaryGroups=mqx-db` in a `[Service]` drop-in. On AWS, use an [IAM role](../operate/cluster.md#aws) and a password-free file. Set a different `shared_database.node_id` on each server.
+The [unit](../../packaging/linux/mqextended.service) creates a dynamic user and a private working directory at `/var/lib/mqextended`. Do not create that account or change the state directory's owner yourself. The service cannot read home directories or write to `/etc`.
 
-If a DBA manages the tables, set `"schema_mode": "manual"` in `shared_database` and [apply the release SQL](../operate/cluster.md#apply-the-sql-yourself) before starting the service.
-Run `sudo /opt/mqextended/current/bin/mqextended --test-config -c /etc/mqextended/mqextended.json`. This checks the files, not the login. Then start the service:
+### 2. Choose storage before starting
 
-1. Run `sudo systemctl daemon-reload`.
-2. Run `sudo systemctl start mqextended.service`.
-3. Check `systemctl status mqextended.service` and connect an MQTT client from the server itself.
-4. When it works, turn on start at boot with `sudo systemctl enable mqextended.service`.
+**SQL (default).** The [bundled JSON](../../packaging/linux/mqextended.json) uses PostgreSQL, `schema_mode: auto`, node ID 1 and `/etc/mqextended/database.conf`. Prepare the [connection file](../operate/cluster.md#configuration) and adjust the JSON for your engine, CA and node ID. For [RDS IAM](../operate/cluster.md#aws) omit the password. If a DBA owns the schema, [install it first](../reference/database.md#apply-the-sql-yourself) and set `schema_mode` to `manual`.
 
-systemd creates the unprivileged account and the private state directory for the service. Do not create the account or change the directory's owner yourself. The service reads `/etc/mqextended/mqextended.json`, which root owns, and keeps its data in `mqextended.db.mqx` under `/var/lib/mqextended`.
+Give the dynamic user access through a dedicated group. For a new group and a connection file prepared in the current directory:
 
-The sample configuration accepts anonymous clients, so keep that listener on loopback. When you add credentials and TLS keys, give the service access to them without making the files readable by everyone.
+```sh
+sudo groupadd --system mqx-db
+sudo install -o root -g mqx-db -m 0640 database.conf /etc/mqextended/database.conf
+sudo install -d -m 0755 /etc/systemd/system/mqextended.service.d
+printf '[Service]\nSupplementaryGroups=mqx-db\n' | sudo tee /etc/systemd/system/mqextended.service.d/database.conf >/dev/null
+```
+
+**Without SQL.** Instead of installing a connection file, remove the entire `shared_database` object and set `"standalone": true` at the root. Set `"persistence": true` to keep [local state](../operate/backup-and-restore.md#standalone-broker). The default file in this unit is `/var/lib/mqextended/mosquitto.db.mqx`. SQL mode does not use that file.
+
+### 3. Start and verify
+
+```sh
+sudo /opt/mqextended/current/bin/mqextended --test-config -c /etc/mqextended/mqextended.json
+sudo systemctl daemon-reload
+sudo systemctl start mqextended.service
+systemctl status mqextended.service
+sudo journalctl -u mqextended.service -n 50 --no-pager
+```
+
+`--test-config` running as root does not verify the service account's access or log in. Check the [database schema](../operate/cluster.md#check-the-connection) with the broker's credentials. Test the anonymous loopback listener from the server with Mosquitto clients:
+
+```sh
+mosquitto_pub -h 127.0.0.1 -t install/check -q 1 -r -m ok
+mosquitto_sub -h 127.0.0.1 -t install/check -C 1 -W 5
+mosquitto_pub -h 127.0.0.1 -t install/check -q 1 -r -n
+```
+
+Expect `ok`. The last command clears the retained test message. Enable boot startup with `sudo systemctl enable mqextended.service`.
+
+The sample does **not** open a diagnostics port. Add a [local HTTP listener](../operate/monitoring.md#http-api) if you need probes. Configure [TLS and access controls](../operate/configuration.md#client-access) before accepting remote clients. For more servers, [add one broker at a time](../operate/cluster.md#add-or-remove-a-broker).
+
+## Service behaviour
+
+- The unit uses `Type=notify`, `Restart=on-failure`, `TimeoutStartSec=30min` and `WatchdogSec=5min`. The broker sends `READY=1` when startup completes. With this unit it checks [local liveness](../operate/monitoring.md#http-api) every 75 seconds before sending a watchdog notification. A panic terminates the process.
+- On Unix the broker raises the soft file descriptor limit to the inherited hard limit. The unit sets `LimitNOFILE=1048576`. The broker reserves descriptors for internal work and budgets HTTP connections separately. At the limit, new connections wait in the listen backlog.
+- With a custom unit that starts as root, the broker normally drops to `user` (default `mosquitto`) after reading the JSON but before opening keys, credential files and listeners. Numeric `PUID` and `PGID` can override the account. Check permissions after the drop. The bundled service already runs unprivileged.
+- Use [reload or restart](../operate/configuration.md#reload-or-restart) to apply changes. `systemctl daemon-reload` rereads unit definitions, not broker JSON.
+
+## Linux broker build
+
+Run these commands on a **build machine**, not a memory-constrained target. From the repository root with the [Rust toolchain](../contributing/development.md#toolchain) installed, use a new output directory.
+
+For static x86-64 on Debian or Ubuntu:
+
+```sh
+sudo apt-get install build-essential musl-tools perl python3
+rustup target add x86_64-unknown-linux-musl
+./scripts/stage-linux.sh --static mqextended-x86_64-linux-static
+tar -czf mqextended-x86_64-linux-static.tar.gz mqextended-x86_64-linux-static
+```
+
+For ARM, install the matching Rust target, put a musl 1.2 cross-compiler on `PATH` and set `MQX_STATIC_TARGET`. Use `aarch64-unknown-linux-musl` with `aarch64-linux-musl-gcc`, or `armv7-unknown-linux-musleabihf` with `arm-linux-musleabihf-gcc`. See the [release workflow](../../.github/workflows/release.yml) for toolchains and QEMU checks.
+
+For a native bundle, install `build-essential`, `pkg-config`, `libssl-dev` and `python3`, then run `./scripts/stage-linux.sh mqextended-native`. The target needs `libssl.so.3` and `libcrypto.so.3`. Add `--lite` before the output directory for a smaller bundle of either type.

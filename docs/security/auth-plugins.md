@@ -1,11 +1,11 @@
 # Authentication plugins
 
-MQExtended has two widely deployed third-party Mosquitto auth plugins built in. Translate their broker settings to JSON without changing the clients or back-end formats:
+Use the **full build** for the two external authentication plugins below. They check MQTT clients, not the broker's [SQL login](../operate/cluster.md). For local users, the lite build also supports [password and ACL files](../operate/configuration.md#client-access) and [Dynamic Security](dynamic-security.md).
 
 - [mosquitto-auth-plug](https://github.com/jpmens/mosquitto-auth-plug) (`auth-plug.so`). The [emotionbug fork](https://github.com/emotionbug/mosquitto-auth-plug) is the same code as the upstream's last commit.
 - [mosquitto-go-auth](https://github.com/iegomez/mosquitto-go-auth) (`go-auth.so`), at its final commit `20ee931`.
 
-Both are Rust ports of the plugin as Mosquitto 2.1.4 runs it through its legacy-plugin wrapper (`plugin_v4.c`), not the libraries themselves: nothing is loaded from the configured path. Other servers' authentication systems, such as EMQX's authentication chains, VerneMQ's `vmq_diversity` or HiveMQ extensions, are out of scope.
+Both are Rust implementations. `path` selects a built-in plugin by filename. MQExtended does not load a C library.
 
 MQExtended also provides [`mqext_kms.so`](kms-signed-connect.md), an opt-in plugin for self-hosted brokers. It is not a Mosquitto compatibility plugin.
 

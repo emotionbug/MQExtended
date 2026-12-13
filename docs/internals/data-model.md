@@ -1,40 +1,42 @@
-# Data model
+# How MQTT state is stored
 
-Each broker keeps a working copy of the shared MQTT state. The database records its changes. Standalone mode uses memory and optionally saves local snapshots.
+The shared database has two views of the same state: a journal of recent changes and tables for sessions, subscriptions and messages. A broker can acknowledge a committed change before it appears in a table. The journal covers the difference. For table names, grants and queries, see the [SQL reference](../reference/database.md).
 
-## Tiers
+## A publish from one broker to another
 
-| Tier | Contents | Written on | Read by |
-| --- | --- | --- | --- |
-| 1. Metadata | client-id ownership and connection epoch; persistent-session subscriptions and settings; will messages; retained messages; node membership and leases | connect, disconnect, (un)subscribe, retained publish, node events | every node: subscription index, takeover, CONNACK `session_present`, retained delivery |
-| 2. Inbox | queued messages and in-flight state of persistent sessions | every message to a persistent subscriber, every acknowledgement | the node currently serving that session |
+Suppose a publisher connects to broker A and a persistent subscriber connects to broker B.
 
-Transient (clean-session) sessions keep their outgoing queue in the memory of the node serving them. Their claim and subscriptions are replicated so every node can route to them, and are removed when the connection ends or the node is declared down.
+1. A records the publish in the shared journal. A journal entry can contain a batch of operations. Brokers can write ordinary message traffic concurrently.
+2. The brokers establish a common order for concurrent writes before delivering or acknowledging them. This matters if the same wildcard subscription matches messages entering on different brokers.
+3. Each broker applies the ordered changes to its local working state. B owns the subscriber's connection, so B writes the outgoing packet. The subscriber's acknowledgement changes the shared delivery state.
+4. The coordinator updates the changed MQTT rows in the background. A broker that needs to restart before that update can recover from the previous rows and the journal.
 
-A message to a persistent session is reserved for sending in the same commit that queues it (or that acknowledges the previous message, when the in-flight window was full). The serving node then sends it without another round. Because the reservation is committed before the packet can be written, a session that resumes on another node resends exactly the reserved messages with DUP set, as Mosquitto's `database.c` marks a message sent before writing it. A crash between commit and socket write can set DUP on a packet the client never received; the spec allows that, and clients treat DUP as a hint only.
+A publisher's PUBACK is not proof the subscriber has processed the message. Test both paths when [measuring delivery](../operate/performance.md#read-the-result).
+
+## Journal order and cleanup
+
+Normal message batches use one of 64 writer lanes, selected by node ID modulo 64. IDs sharing a lane serialize their writes; 64 is **not** a broker limit. Each lane uses a different range of positions in a round. Client claims, subscriptions and membership changes wait for active writers and use the shared `head` row.
+
+Concurrent transactions can commit in a different order from their assigned positions. Reading the largest visible position alone could skip an earlier write that is still in progress. A broker waits for those writers before replaying through a position. Database notifications speed up discovery; they are not the source of truth.
+
+The coordinator normally updates changed rows once per second. It saves the covered journal position (`mqtt_state.applied`) and entry count (`applied_count`) in the same transaction. A journal entry stays until the MQTT rows and every registered broker that still needs it have caught up. A slow broker can therefore keep older entries in the journal.
+
+## Recovery
+
+A starting broker holds the MQTT state row steady while it reads the tables. This prevents cleanup from removing entries needed for recovery without holding up normal journal writes throughout the load.
+
+Positions can jump by design. The broker checks the last position and the number of committed entries beyond the stored rows, not whether every integer is present. If a committed entry is missing, startup fails before the new broker registers a lease or removes an expired peer. Never fill gaps by hand.
+
+The broker verifies the stored state version and [shared settings](../operate/configuration.md#shared-settings), registers its node ID and catches up on newer entries before serving clients. Lease renewal runs independently of journal writes and table updates. See [failure and recovery](../operate/cluster.md#failure-and-recovery) for operator actions.
 
 ## Rules
 
-- **Ownership is an epoch, not a node name.** Every claim increments the epoch. A node acts on a session only while its connection carries the current epoch; anything older is closed.
-- **Retained messages are global.** A retained publish is a tier-1 write so every node serves the same retained set to new subscriptions.
-- **Wills are replicated at CONNECT.** A node that dies cannot publish its clients' wills; the node that removes it does.
-- **Bridge ownership is a claim.** A bridge runs on the node holding the claim on its local client id. A node stops its bridges as soon as it can no longer prove a fresh lease renewal, so it always steps down before a peer can take the bridge over.
-- **Security and `$SYS` state are replicated.** Dynamic-security changes and each `$SYS` sample are log commands, so every node enforces the same rules and serves the same retained `$SYS` tree.
-- **Third-party plugin verdicts are replicated, never computed in apply.** Reusable ACL verdicts from [auth plugins](../security/auth-plugins.md), and the deliveries and wills waiting for a verdict, survive a database restart ([architecture](architecture.md#request-flows)). A standalone `.mqx` file leaves both out: a restart drops the waiting deliveries and asks the plugin again.
-- **Limits bound state by default.** Queue length 1000 (`max_queued_messages`) and 16 MiB (`max_queued_bytes`), in-flight window 20 (`max_inflight_messages`), 30-day offline session expiry, and QoS 0 not queued for offline sessions (`queue_qos0_messages` off). The [message lifetime](../reference/mosquitto-compatibility.md#defaults) bounds individual deliveries independently of the session. Reloadable limits are replicated state in a cluster: SIGHUP commits them as one log command, so no node routes, queues or expires with a different value ([cluster](../operate/cluster.md#configuration)).
-
-Deliveries held for an external ACL verdict use a separate waiting queue per session. The broker stops adding to it when its message count reaches `max_queued_messages` or its payload bytes reach `max_queued_bytes`. Later deliveries waiting behind the verdict count towards those limits too.
-
-## Database layout
-
-`sessions` records the client ID, epoch, owner, expiry and reconnect settings. `subscriptions` holds filters and their options. Each publication has one `messages` row. `retained_messages` and `deliveries` can both point to it. Deliveries include queued, in-flight, incoming QoS 2 and pending ACL work. [Example queries](../operate/cluster.md#inspect-mqtt-data).
-
-Brokers can write MQTT traffic at the same time. Each writer locks one row in `journal_lanes`. A broker waits for an ordered set of committed writes before it delivers a message or acknowledges it. This matters when a wildcard subscription matches messages from different brokers. Client claims, subscription changes and node removal use the `head` row and wait for active writers.
-
-Journal positions are ordered, not consecutive. The number of commands recorded separately from the position lets a broker detect missing journal entries after a restart. `nodes` tracks leases and how far each broker has read. Lease renewal runs separately from journal writes and table updates. The coordinator writes changed sessions, subscriptions, deliveries and retained topics in the same transaction as `mqtt_state.applied`, the last journal position those rows include. `mqtt_state` also keeps routing order, counters, security and IoT state. The broker removes a journal entry only after the MQTT tables and all live brokers have applied it.
-
-A restarting broker rebuilds its routing and queue indexes from those rows, then reads the remaining journal entries in order. Always take a [consistent database backup](../operate/backup-and-restore.md) of all tables together.
+- **Session ownership:** a new claim increments the session generation, or epoch. An older connection cannot act for that generation. A clean session ends on disconnect; a persistent session can resume on a different broker until expiry.
+- **Delivery:** a persistent session reserves outgoing messages before the socket write. If its broker fails in between, the next broker may resend a packet marked DUP that the client never saw. DUP alone does not prove that the client received an earlier copy.
+- **Retained messages:** a retained topic and deliveries can refer to the same payload. A delivery can keep a packet ID even after its payload expires. [Message and session expiry](../reference/mosquitto-compatibility.md#defaults) are separate.
+- **Wills and bridges:** other brokers know the will recorded at CONNECT. Removing a failed broker releases its claims and triggers eligible wills. A bridge runs only on the broker holding its local client ID claim.
+- **Security:** Dynamic Security changes and reusable external access decisions enter the ordered journal. A pending verdict can delay later deliveries. The waiting queue has separate `max_queued_messages` and `max_queued_bytes` limits per session. See [authentication plugins](../security/auth-plugins.md#in-a-cluster).
 
 ## Standalone storage
 
-With `standalone` and `persistence` enabled, the broker saves to `<persistence_file>.mqx`. A Mosquitto source database is read only during [import](../install/migrate-from-mosquitto.md#5-carry-state-over).
+Standalone mode has no shared journal or lease. With persistence enabled the broker saves a [local `.mqx` file](../operate/backup-and-restore.md#standalone-broker). Cached external verdicts and deliveries waiting for those verdicts do not survive a standalone restart. The [Mosquitto import file](../install/migrate-from-mosquitto.md#5-carry-state-over) is separate from the native file.

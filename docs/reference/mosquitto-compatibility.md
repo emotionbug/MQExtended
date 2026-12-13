@@ -1,31 +1,22 @@
 # Mosquitto compatibility
 
-The reference is **Mosquitto 2.1.4** (tag `v2.1.4`). When Mosquitto and the MQTT specification disagree, MQExtended matches Mosquitto, because the clients it serves were tested against Mosquitto.
+The reference is **Mosquitto 2.1.4** (tag `v2.1.4`). For a migration, check [defaults](#defaults), [deliberate differences](#deliberate-deviations), [supported plugins](#plugins) and [unsupported directives](#unsupported-directives) first. The rule catalogue describes client-visible behaviour.
 
 This is a behavioural comparison, not a shared configuration syntax. The real Mosquitto binary takes its own `mosquitto.conf`; MQExtended reads [JSON broker configuration](../operate/configuration.md). The password, ACL and Dynamic Security policy files retain their Mosquitto formats, and MQExtended can [import Mosquitto's persistence file](../install/migrate-from-mosquitto.md#5-carry-state-over).
 
 ## Standards and release scope
 
-The [Mosquitto download page](https://mosquitto.org/download/) lists 2.1.4. The [2.0.23 maintenance release](https://mosquitto.org/blog/2026/11/version-2-1-3-released/) is for the older line, not a newer broker baseline.
-
-| Specification | Published status | What that means for MQExtended |
-| --- | --- | --- |
-| MQTT | The [OASIS publication index](https://docs.oasis-open.org/mqtt/mqtt/) lists [5.0](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html) as the newest standard, not 5.1 or 6.0. | The broker accepts wire levels 3, 4 and 5. For 3.1.1 use [the text including Errata 01](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/errata01/os/mqtt-v3.1.1-errata01-os-complete.html); [ISO/IEC 20922:2016](https://www.iso.org/standard/69466.html) covers 3.1.1, not 5.0. [3.1](https://mqtt.org/mqtt-specification/) is the historical protocol. |
-| MQTT-SN | [1.2](https://www.oasis-open.org/committees/tc_home.php?wg_abbrev=mqtt-sn) is the input specification. The [2.0 document dated 2026-11-17](https://groups.oasis-open.org/higherlogic/ws/public/document?document_id=73644) is a working draft, not an approved standard. | This is a separate wire protocol. Use an MQTT-SN gateway; there is no native MQTT-SN listener. |
-| MQTT over WebSocket | MQTT §6 uses [RFC 6455](https://www.rfc-editor.org/info/rfc6455/). [RFC 8441](https://www.rfc-editor.org/info/rfc8441/) and [RFC 9220](https://www.rfc-editor.org/info/rfc9220/) specify bootstrapping over HTTP/2 and HTTP/3 respectively. | WS/WSS clients use HTTP/1.1 Upgrade. The broker does not implement HTTP/2 or HTTP/3 Extended CONNECT or a native QUIC listener. |
-| TLS | [RFC 9846](https://www.rfc-editor.org/info/rfc9846/) supersedes RFC 8446; the negotiated version is still TLS 1.3. | MQTT and WSS listeners support TLS 1.2 and 1.3. This is not an audit of every RFC requirement. |
-| Sparkplug | [Eclipse Sparkplug 3.0](https://sparkplug.eclipse.org/specification/version/3.0/) is [ISO/IEC 20237:2023](https://www.iso.org/standard/86204.html). | The optional [Sparkplug-aware plugin](#plugins) publishes birth certificates. This is not Sparkplug certification. |
+| Interface | What clients can use |
+| --- | --- |
+| MQTT | [3.1](https://mqtt.org/mqtt-specification/), [3.1.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/errata01/os/mqtt-v3.1.1-errata01-os-complete.html) and [5.0](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html), wire levels 3, 4 and 5. |
+| MQTT-SN | Use a gateway. There is no native MQTT-SN listener. |
+| WebSocket | WS/WSS via HTTP/1.1 Upgrade ([RFC 6455](https://www.rfc-editor.org/info/rfc6455/)). No HTTP/2 or HTTP/3 Extended CONNECT or native QUIC listener. |
+| TLS | MQTT and WSS listeners support TLS 1.2 and 1.3. |
+| [Sparkplug](https://sparkplug.eclipse.org/specification/version/3.0/) | The optional [Sparkplug-aware plugin](#plugins) publishes birth certificates. This is not Sparkplug certification. |
 
 MQTT 5 support does not imply support for every authentication mechanism. A CONNECT with a nonempty Authentication Method receives CONNACK `0x8C` (Bad Authentication Method); there is no enhanced-authentication plugin. This does not prevent username/password or certificate authentication.
 
 See [client interoperability](../contributing/testing.md#client-sdk-interoperability) for the SDK scenarios covered by the differential suite.
-
-## How to add or change a rule
-
-1. Find the Mosquitto code that decides the behaviour and read it, not the man page.
-2. Port it. Keep quirks; a "fix" is a behaviour change a client may notice.
-3. Put a comment next to the port naming the Mosquitto file and function.
-4. Prove it with Mosquitto's own artefacts: cases extracted from Mosquitto's test suite, output of Mosquitto tools, or a differential run against the real binaries (see [testing](../contributing/testing.md#differential-tests)).
 
 ## Rule catalogue
 
@@ -68,7 +59,8 @@ The `path` in a `plugins` entry selects a built-in implementation by filename; M
 | `mosquitto_password_file` | Set the `password_file` key in the plugin's `options` to the Mosquitto hash file path. |
 | `mosquitto_acl_file` | Set the `acl_file` key in the plugin's `options` to the Mosquitto ACL file path. |
 | `mosquitto_sparkplug_aware` | For an authorized `spBv1.0/+/NBIRTH/+` or `spBv1.0/+/DBIRTH/+/+` PUBLISH, publish a broker-origin copy at `$sparkplug/certificates/<original topic>` with the original QoS. Copies are retained if retention is enabled; an empty payload clears a stored certificate. A global plugin also sees inbound publications from outgoing bridges. |
-| `auth-plug` ([mosquitto-auth-plug](https://github.com/jpmens/mosquitto-auth-plug)), `go-auth` ([mosquitto-go-auth](https://github.com/iegomez/mosquitto-go-auth)) | See [third-party auth plugins](../security/auth-plugins.md), including the back-ends that fail to load and the combinations refused at startup. |
+| `auth-plug`, `go-auth` | Full build only. See [authentication plugins](../security/auth-plugins.md) for backends and combinations refused at startup. |
+| `mqext_kms` | Full build only. [KMS-signed CONNECT](../security/kms-signed-connect.md) is an MQExtended extension, not a Mosquitto plugin. |
 
 Password and ACL plugins can be used together. Both [automatic reload and SIGHUP](#deliberate-deviations) reread these plugins' **startup file paths**. MQExtended refuses different password files or different ACL files serving the same listener, and refuses an explicit file plugin and Dynamic Security on the same listener, rather than dropping a callback.
 
@@ -95,7 +87,7 @@ Use at most one Sparkplug-aware instance per listener. A certificate is not emit
 - When `enable_proxy_protocol` is `2`, the forwarded certificate CN becomes the username only when both `require_certificate` and `use_identity_as_username` are set; a missing CN is refused at CONNECT with bad credentials. A forwarded CN replaces the CONNECT credentials but still goes through password authentication; only a certificate the listener verified itself bypasses it (`proxy_v2.c`, `handle_connect.c`).
 - The built-in WebSocket upgrade accepts any request path, does not require `Host`, and accepts a subprotocol that is a case-sensitive prefix of `mqtt` or `mqttv3.1`. A present `Origin` must be a prefix of an entry in `websockets_origin`. Rejections close silently. `http_dir` is accepted but never served on a WebSocket listener.
 - Incoming WebSocket close frames are ignored; the broker sends close 1000 when it ends the connection. Teardown waits at most one second if the peer stops reading.
-- On an mTLS listener, enabling `disable_client_cert_date_checks` tolerates expired and not-yet-valid certificates in the client chain. Trust, signatures, client usage and CRL checks still apply. Leave the option off unless your client deployment requires it; it does not affect bridge or cluster TLS.
+- On an mTLS listener, enabling `disable_client_cert_date_checks` tolerates expired and not-yet-valid certificates in the client chain. Trust, signatures, client usage and CRL checks still apply. Leave the option off unless your client deployment requires it; it does not affect bridge or database TLS.
 - A listener with `"port": 0` and `unix_socket_path` opens a Unix socket (`net__socket_listen_unix`). Mosquitto's equivalent directive is `listener 0 <path>`.
 
 ### Bridges (`mqx-bridge` ← `src/bridge.c`, `src/bridge_topic.c`, `src/handle_connack.c`, `lib/send_publish.c`)
@@ -129,7 +121,8 @@ MQExtended limits how much state an unattended broker keeps. The last column lis
 | `retain_expiry_interval` | off | 60 minutes: retained messages whose MQTT 5 expiry has passed are removed from memory and storage | Turning off the periodic sweep does not disable expiry on replay; see the retained topic differences below |
 | Message lifetime | no broker-wide ceiling | 90 days from publication; some retained `$SYS/` values are refreshed as described below | no opt-out |
 | `retain_max_age` | kept until replaced, cleared or expired | 90 days; a shorter value limits retained replay further | `"retain_max_age": "never"` or `"retain_max_age": 0` disables only this additional limit |
-| `auto_recover` | (no such option) | Only for a standalone broker with local persistence |
+| State storage | Local persistence off | [Shared SQL database](../operate/cluster.md) | Use `"standalone": true` for a memory-only broker, or also enable `persistence` for local saves. |
+| `auto_recover` | No such option | `true` in standalone mode only | `"auto_recover": false` stops startup on a corrupt local file. Omit this key for SQL. |
 
 For a session saved to `.mqx` while its client is still connected, MQExtended calculates the expiry deadline from the save time and applies `persistent_client_expiration`. Mosquitto's autosave writer does not apply the server cap to these sessions. This does not expire live connections: after a crash the last save may predate the actual disconnect, and downtime counts toward the saved deadline. A session already offline keeps its existing deadline, or stays unlimited if it had none. Restarting does not start a new clock for a native snapshot. This does not change [Mosquitto imports](../install/migrate-from-mosquitto.md#5-carry-state-over) or cap outgoing bridges' local sessions.
 
@@ -158,7 +151,6 @@ With `queue_qos0_messages` enabled, queued QoS 0 messages count against `max_que
 | A damaged, identifiable plaintext database can start the broker empty instead of exiting | `auto_recover` is on by default. MQExtended can move a corrupt plaintext database to `<file>.discarded` and start empty, where Mosquitto exits 1. An unknown native format, empty native image or encrypted-store authentication failure is not eligible for automatic discard. With `"auto_recover": false` an unreadable, symbolic-link, nonregular or corrupt file, or an empty `.mqx`, stops the broker with exit status 1. An empty legacy `mosquitto.db` starts empty in both brokers. Automatic recovery leaves nonregular paths alone and retries a blocked native snapshot on subsequent saves; a valid replacement is not overwritten. Filesystem access errors are not evidence of corruption. |
 | MQTT and HTTPS listener TLS files reload automatically, with checks every 10 seconds | Both reload changed `certfile` and `keyfile`. MQTT also reloads `cafile`, `capath` (including replaced hashed CA link targets) and `crlfile`; HTTPS uses only the certificate and key. A failed reload keeps the working TLS context and is retried. New TLS connections use the replaced context; existing connections stay open. SIGHUP still attempts the reload immediately. |
 | Password and ACL files reload automatically after they stay unchanged across two checks 10 seconds apart | A permission or ownership fix on Unix triggers a reload even if the contents are unchanged. If a file cannot be read or parsed, the broker logs the error and keeps the previous policy. In a cluster, a policy loaded without a serving lease is registered once the lease returns. SIGHUP still reloads immediately and stops the broker if security initialization fails, as Mosquitto does. |
-| [Rolling updates](../install/kubernetes.md#restart-and-upgrade) | The chart replaces one Pod at a time against the same database. |
 | A Unix listener refuses a non-socket path or a socket still accepting connections | A typo cannot replace an existing file or disconnect clients from a running listener. A stale socket is still reclaimed. Use a service-owned directory and serialize starts; pathname checks are not a lock against concurrent directory changes. |
 | `log_timestamp_format` is rendered by Chrono, not libc `strftime` | Identical for the standard conversions; only libc-specific extensions differ |
 | A `log_dest` file entry (`{"file": "path"}`) rotates at 64 MiB and keeps four `<file>.<UTC time>` archives in rotation order, even if the wall clock steps back | If rotation or pruning fails, the active file stops growing once it reaches the threshold. The broker retries on subsequent log output after a delay, while other destinations keep receiving lines. `"log_file_max_size": 0` restores Mosquitto's single growing file; external log rotation still works and its files are not pruned by the broker. |
