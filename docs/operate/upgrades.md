@@ -62,4 +62,4 @@ If the link switch succeeded, run `sudo systemctl start mqextended.service` and 
 
 The current build reads and writes **broker state version 1**. SQL migration history describes the table layout. The state version describes what the stored data and journal entries mean. The broker also checks [shared settings](configuration.md#shared-settings) on startup.
 
-This project is pre-release. Development builds can change the initial SQL or stored formats without a new version number. Matching version numbers alone do not guarantee that two development builds can share a store. Keep the exact build with each backup. For a disposable test database with an obsolete layout, start with a new empty database rather than patching its history.
+Development builds before the first release changed the initial SQL and stored formats without changing the version number. Matching version numbers alone do not make those builds compatible with the release. Keep the exact build with each backup. For a disposable test database with an obsolete layout, start with a new empty database rather than patching its history.

@@ -10,7 +10,7 @@ The first decision is where to keep MQTT state. The number of brokers can change
 
 ## One database, one or more brokers
 
-Point every broker at the same writable database. Give each one a different positive `node_id`. Each broker keeps a working copy of MQTT state in memory. Adding a broker adds connection capacity; it does not divide the stored messages or memory requirements between machines.
+Point every broker at the same writable database. Give each one a different positive `node_id`. Each broker keeps routing information and active state in memory and [reads offline queues and retained payloads on demand](internals/data-model.md#recovery). Adding a broker adds connection capacity; it does not split stored messages between machines.
 
 ```text
                             ┌─ broker 1 ─┐

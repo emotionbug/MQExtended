@@ -60,7 +60,12 @@ Use arrays for [listeners](#listeners), [plugins](#plugins) and [bridges](#bridg
 
 | Keys | JSON value and meaning |
 | --- | --- |
-| `global_max_clients`, `global_max_connections`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes` | Integer limits; zero (or a negative value) means unlimited. |
+| `global_max_clients` | Up to 100,000 sessions by default, including disconnected clients. An existing client ID can reconnect at the limit. |
+| `global_max_connections`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes` | Integer limits. The queue defaults to 1,000 messages and 16 MiB per client. |
+| `max_subscriptions_per_client`, `global_max_subscriptions` | 1,024 filters per session and 1,000,000 in total. Replacing an existing filter does not use a new slot. Shared filters count for each member. |
+| `global_max_retained_messages`, `global_max_retained_bytes` | 100,000 topics and 256 MiB of retained payloads. To clear a topic even at the limit, publish an empty retained payload to it. |
+| `global_max_queued_messages`, `global_max_queued_bytes` | 1,000,000 deliveries and 1 GiB of payloads across session inboxes, including in-flight, incoming QoS 2 and pending ACL deliveries. A copy for each subscriber counts separately. |
+| `max_journal_bytes` | SQL only. Pause admission at 256 MiB of committed journal data and resume below 75% of the threshold. Checked every second, not a hard disk quota. |
 | `memory_high_watermark` | Linux only. Process RSS in bytes at which the broker refuses new MQTT work. Default `0` (off). Requires a restart. |
 | `max_inflight_messages`, `max_keepalive` | Integers; `max_inflight_messages` accepts up to 65535, and 65535 or a nonpositive value means unlimited. `max_keepalive` is 0–65535 seconds. |
 | `max_packet_size`, `message_size_limit` | Integer bytes; `max_packet_size` is at least 20, `message_size_limit` is 0–268435455. Prefer `max_packet_size`. |
@@ -71,6 +76,12 @@ Use arrays for [listeners](#listeners), [plugins](#plugins) and [bridges](#bridg
 | `packet_buffer_size`, `websockets_headers_size` | Aliases; integer bytes in 0–65535. Set at most one. |
 
 The suffix `m` means **months**, not minutes. Setting `retain_max_age` to `"never"` removes only the additional retained limit, not the [90-day message lifetime](../reference/mosquitto-compatibility.md#defaults).
+
+Set a count or byte limit above to `0` to disable that limit. At capacity the broker refuses new sessions or filters and drops new deliveries that would exceed the queue budget. It does not evict another client's messages to make space. An oversized retained replacement leaves the old value in place.
+
+For example, `"retain_max_age": "7d", "retain_expiry_interval": 15` stops replay after seven days and sweeps idle topics every 15 minutes. An earlier MQTT 5 expiry still wins. The broker removes a stored payload once no retained topic or delivery needs it. A SQL delete does not necessarily shrink a database file.
+
+If the journal fills up, [readiness](monitoring.md#http-api) fails. New connections, publishes and subscriptions pause while acknowledgements, disconnects and housekeeping continue. Check for a slow broker or blocked database transaction. Do not delete journal rows manually.
 
 ### Storage
 
@@ -249,7 +260,7 @@ Set these fields under `shared_database`. An explicit object needs `node_id` (a 
 
 ### Shared settings
 
-The first SQL broker stores settings that must match on future starts: `max_inflight_messages`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes`, `max_packet_size`, `retain_expiry_interval`, `retain_available`, `check_retain_source`, `global_max_clients`, Sparkplug awareness and the IoT namespace. Changing these in all files and restarting is **not** a migration. The broker rejects mismatches. Keep a copy of the working configuration with your backup.
+The first SQL broker stores settings that must match on future starts: `max_inflight_messages`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes`, `max_packet_size`, `retain_expiry_interval`, `retain_available`, `check_retain_source`, `global_max_clients`, the [subscription, retained, total queue and journal limits](#limits-and-delivery), Sparkplug awareness and the IoT namespace. Changing these in all files and restarting is **not** a migration. The broker rejects mismatches. Keep a copy of the working configuration with your backup.
 
 The seven [reloadable limits](#reload-or-restart) are stored separately. A new broker uses their committed values even if its file differs. Keep each broker's file up to date so a later reload does not revert the change.
 

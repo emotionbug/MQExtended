@@ -118,7 +118,8 @@ MQExtended limits how much state an unattended broker keeps. The last column lis
 | Anonymous access | false when any listener is configured | same (`allow_anonymous` at the root or `listener_allow_anonymous` per listener) | |
 | `persistent_client_expiration` | never | 30 days: a persistent session offline for longer is removed with its subscriptions and queued messages | `"persistent_client_expiration": "never"` |
 | `max_queued_bytes` | 0 (no limit) | 16 MiB per client; further messages are dropped as for a full queue | `"max_queued_bytes": 0` |
-| `retain_expiry_interval` | off | 60 minutes: retained messages whose MQTT 5 expiry has passed are removed from memory and storage | Turning off the periodic sweep does not disable expiry on replay; see the retained topic differences below |
+| Session, filter and storage budgets | No equivalent combined policy | [Broker-wide limits](../operate/configuration.md#limits-and-delivery) apply in addition to each client's queue limit | Set each unwanted count or byte limit to `0` |
+| `retain_expiry_interval` | off | Every 60 minutes, remove expired retained topics even without subscribers | Set the interval in minutes (minimum 1). Replay checks the deadline immediately. |
 | Message lifetime | no broker-wide ceiling | 90 days from publication; some retained `$SYS/` values are refreshed as described below | no opt-out |
 | `retain_max_age` | kept until replaced, cleared or expired | 90 days; a shorter value limits retained replay further | `"retain_max_age": "never"` or `"retain_max_age": 0` disables only this additional limit |
 | State storage | Local persistence off | [Shared SQL database](../operate/cluster.md) | Use `"standalone": true` for a memory-only broker, or also enable `persistence` for local saves. |

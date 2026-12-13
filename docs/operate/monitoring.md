@@ -30,7 +30,7 @@ curl -fsS http://127.0.0.1:9883/metrics
 | GET path | What to look for |
 | --- | --- |
 | `/api/v1/mqx/live` | `200 live` if the local serving loop and broker respond; `503` otherwise. |
-| `/api/v1/mqx/ready` | `200 ready` when the broker can admit traffic. `503` on [memory pressure](configuration.md#memory-pressure) or without a current database lease. |
+| `/api/v1/mqx/ready` | `200 ready` when the broker can admit traffic. `503` on [memory pressure](configuration.md#memory-pressure), a [full journal](configuration.md#limits-and-delivery) or without a current database lease. |
 | `/api/v1/mqx/cluster` | [Mode, release and local database status](#cluster-status) |
 | `/metrics` | [Prometheus text](#prometheus-metrics) for this broker |
 | `/api/v1/version` | Mosquitto compatibility version |
@@ -63,6 +63,10 @@ Scrape each broker separately. An unreachable process is also a failure: it may 
 | Where does a write wait? | Compare `mqx_db_proposal_queue_seconds` (waiting for a batch) with `mqx_db_proposal_duration_seconds` (processing it). Check database lock waits and commit latency separately. |
 | How much traffic is moving? | `mqx_connections`, rates of `mqx_messages_received_total`, `mqx_messages_sent_total`, `mqx_bytes_received_total` and `mqx_bytes_sent_total` |
 | How much state is held? | `mqx_sessions`, `mqx_subscriptions`, `mqx_shared_subscriptions`, `mqx_retained_messages`. Do not sum shared state across brokers. |
+| What counts against the limits? | `mqx_retained_bytes`, `mqx_queued_messages`, `mqx_queued_bytes`. These count payloads, not process RSS or database files. |
+| Is cleanup keeping up? | `mqx_sessions_expired_total`, `mqx_retained_expired_total` (periodic sweep), `mqx_db_journal_pruned_total` (rows deleted by this broker). |
+| Is a peer behind? | `mqx_db_journal_entries`, `mqx_db_journal_bytes`, `mqx_db_journal_lag_entries` (entries beyond the slowest registered position), `mqx_db_journal_pressure` (1 pauses admission). |
+| How much data stays in SQL? | `mqx_db_parked_deliveries` counts offline deliveries without resident bodies. `mqx_db_demand_rows_total` counts deliveries and retained values read on demand, including repeat reads. |
 
 Database metrics are absent in standalone mode. Monitor database storage, backups and commit latency independently. Use [performance tests](performance.md) for end-to-end delivery latency.
 

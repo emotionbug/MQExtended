@@ -60,7 +60,7 @@ To use the [CI](../../.github/workflows/ci.yml) artifacts, download `mqextended-
 - Compare several runs at the same offered rate, then at saturation. Keep the generator, payload, client count, worker count, database, storage and drain interval fixed. Report both throughput and tail latency. A faster CPU-only test does not imply faster durable writes.
 - Compare [broker queue and processing time](monitoring.md#prometheus-metrics) with database commit time, lock waits and storage pressure. On PostgreSQL the journal connection reuses query plans and uses LZ4 for large records when supported. Explicit `plan_cache_mode` and `default_toast_compression` settings take precedence. Other sessions keep their settings.
 - On Linux, `compare` sums broker process counters only. Measure database CPU, disk and memory separately. Memory per connection includes subscriptions. CPU and `write_bytes` cover load and drain; bytes written do not count syncs. Unavailable counters are `null`.
-- Budget memory for the full working state on each broker. Include retained payloads and offline backlogs. To check for leaks, sample `/proc/<pid>/status` (`VmRSS`) and `/proc/<pid>/fd` after identical bursts and drain periods on the same broker.
+- In SQL mode, budget for routing indexes, active clients, uncommitted work and bursts of [on-demand reads](../internals/data-model.md#recovery). Test reconnects and a wildcard subscription that matches many retained topics. Standalone keeps the entire working state in memory. Compare `/proc/<pid>/status` (`VmRSS`) and `/proc/<pid>/fd` after identical bursts and drain periods.
 
 ## Check reconnects and queued messages
 

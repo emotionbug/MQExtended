@@ -26,4 +26,4 @@ For the journal, table updates and restart sequence, see [how MQTT state is stor
 | [mqx-iot](../../crates/mqx-iot/) | Optional AWS IoT request handling, authorization and state |
 | [mqx-difftest](../../crates/mqx-difftest/) and [mqx-bench](../../crates/mqx-bench/) | [Mosquitto comparisons](../contributing/testing.md#differential-tests) and [load generation](../operate/performance.md) |
 
-The transport and backend code handles network I/O. Packet validation and topic matching can be tested without sockets. A shared state change must produce the same result on every broker; it cannot depend on another network lookup during replay.
+The transport and backend code handles network I/O. Packet validation and topic matching can be tested without sockets. Every broker must apply the same change to the same data. [On-demand reads](data-model.md#recovery) use MQTT rows protected by the broker's recorded position, not a new decision from an external service.
