@@ -77,6 +77,7 @@ Set `bundle` to the path of the bundle and `release` to a name for this release 
 
 Install `database.conf` as a secret. With `DynamicUser=yes`, create a dedicated system group, give it read access to the file (`root:mqx-db`, mode `0640`), and add `SupplementaryGroups=mqx-db` in a `[Service]` drop-in. On AWS, use an [IAM role](../operate/cluster.md#aws) and a password-free file. Set a different `shared_database.node_id` on each server.
 
+If a DBA manages the tables, set `"schema_mode": "manual"` in `shared_database` and [apply the release SQL](../operate/cluster.md#apply-the-sql-yourself) before starting the service.
 Run `sudo /opt/mqextended/current/bin/mqextended --test-config -c /etc/mqextended/mqextended.json`. This checks the files, not the login. Then start the service:
 
 1. Run `sudo systemctl daemon-reload`.

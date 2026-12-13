@@ -177,6 +177,7 @@ Set these fields under `shared_database`. An explicit object needs `node_id` (a 
 | Field | Value |
 | --- | --- |
 | `engine` | `postgresql` (default), `mysql`, `mariadb` or `oracle` |
+| `schema_mode` | `auto` (default) applies missing SQL at startup. `manual` requires [DBA installation](cluster.md#apply-the-sql-yourself) and never runs DDL. |
 | `auth` | `password` (default), `iam` for supported RDS engines, or `secrets_manager` |
 | `cafile` | Optional CA bundle path. Oracle uses Oracle Net settings instead. |
 | `region` | AWS region for IAM or Secrets Manager; otherwise use the SDK region. |

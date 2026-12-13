@@ -25,7 +25,7 @@
 {{- if and (eq $db.auth "password") $db.region -}}
 {{- fail "database.region requires AWS authentication" -}}
 {{- end -}}
-{{- $settings := dict "engine" $db.engine "connection_file" "/etc/mqextended/database/database.conf" "auth" $db.auth -}}
+{{- $settings := dict "engine" $db.engine "schema_mode" ($db.schemaMode | default "auto") "connection_file" "/etc/mqextended/database/database.conf" "auth" $db.auth -}}
 {{- if $db.useCA }}{{ $_ := set $settings "cafile" "/etc/mqextended/database/ca.crt" }}{{ end -}}
 {{- if $db.region }}{{ $_ := set $settings "region" $db.region }}{{ end -}}
 {{- if $db.secretId }}{{ $_ := set $settings "secret_id" $db.secretId }}{{ end -}}

@@ -4,6 +4,8 @@ replicaCount: 2
 serviceAccountName: ""
 database:
   engine: postgresql
+  # Set to manual if a DBA applies the SQL before starting the Pods.
+  schemaMode: auto
   # Keys: database.conf and, if useCA is true, ca.crt.
   existingSecret: ""
   useCA: false

@@ -13,6 +13,7 @@ from pathlib import Path
 from test_postgres import postgres, binaries
 BINARY = Path(os.environ.get('MQEXTENDED_BIN', 'target/debug/mqextended')).resolve()
 ENGINE = os.environ.get('MQX_TEST_ENGINE', 'postgresql')
+SCHEMA_MODE = os.environ.get('MQX_TEST_SCHEMA_MODE', 'auto')
 
 
 def port():
@@ -106,7 +107,7 @@ def request(addr, path):
 
 
 @contextlib.contextmanager
-def server(root, node, duplicate=False):
+def server(root, node, *, mode=SCHEMA_MODE, error=None):
     mqtt, api = port(), port()
     while api == mqtt:
         api = port()
@@ -115,17 +116,20 @@ def server(root, node, duplicate=False):
         'allow_anonymous': True,
         'listeners': [{'host': '127.0.0.1', 'port': mqtt},
                       {'host': '127.0.0.1', 'port': api, 'protocol': 'http_api'}],
-        'shared_database': {'node_id': node, 'engine': ENGINE, 'connection_file': str(root / 'database.conf')},
+        'shared_database': {'node_id': node, 'engine': ENGINE, 'schema_mode': mode,
+                            'connection_file': str(root / 'database.conf')},
     }))
     cmd = [BINARY, '-c', config]
     subprocess.run([*cmd, '--test-config'], check=True, stdout=subprocess.DEVNULL)
+    if mode == 'manual' and not error:
+        subprocess.run([*cmd, '--check-schema'], check=True, stdout=subprocess.DEVNULL, timeout=10)
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(cmd, cwd=root, stdout=log, stderr=log)
         try:
-            if duplicate:
+            if error:
                 assert proc.wait(timeout=8) != 0
                 log.seek(0)
-                assert b'node_id already in use' in log.read()
+                assert error in log.read(), error
             else:
                 end = time.monotonic() + 12
                 while True:
@@ -161,12 +165,75 @@ def checkpoint(root):
     ]))
 
 
+def schema_lifecycle(root):
+    def sql(statement):
+        return subprocess.check_output([
+            binaries() / 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-h', root, '-U', 'mqx', '-d', 'postgres',
+        ], input=statement, text=True).strip()
+
+    def check(expected=None):
+        # Even with auto configured, the preflight command must never apply DDL.
+        config = root / 'check.json'
+        config.write_text(json.dumps({'shared_database': {
+            'node_id': 1, 'connection_file': str(root / 'database.conf'),
+        }}))
+        result = subprocess.run([BINARY, '-c', config, '--check-schema'], capture_output=True, timeout=10)
+        if expected:
+            assert result.returncode and expected in result.stderr, result
+        else:
+            assert result.returncode == 0 and b'version 1' in result.stdout, result
+
+    with postgres(root):
+        check(b'required version 1')
+        with server(root, 1, mode='manual', error=b'required version 1'):
+            pass
+        assert sql("SELECT count(*) FROM pg_namespace WHERE nspname='mqextended'") == '0'
+        ddl = subprocess.check_output([BINARY, '--print-schema', 'postgresql'], text=True)
+        sql(ddl)
+        sql(ddl)
+        assert sql('SELECT version FROM mqextended.schema_migrations') == '1'
+        sql('''CREATE ROLE broker LOGIN;
+               GRANT USAGE ON SCHEMA mqextended TO broker;
+               GRANT SELECT, INSERT, UPDATE, DELETE ON mqextended.head, mqextended.journal, mqextended.nodes TO broker;''')
+        connection = root / 'database.conf'
+        owner = connection.read_text()
+        connection.write_text(owner.replace('user=mqx ', 'user=broker '))
+        check(b'check SELECT privileges')
+        sql('GRANT SELECT ON mqextended.schema_migrations TO broker')
+        check()
+        sql('DELETE FROM mqextended.schema_migrations')
+        with server(root, 1, mode='manual', error=b'required version 1'):
+            pass
+        sql('INSERT INTO mqextended.schema_migrations (version) VALUES (1), (2)')
+        for mode in ['auto', 'manual']:
+            with server(root, 1, mode=mode, error=b'newer than supported'):
+                pass
+        sql('DELETE FROM mqextended.schema_migrations WHERE version=2')
+        sql('ALTER TABLE mqextended.journal RENAME COLUMN data TO unexpected')
+        with server(root, 1, mode='manual', error=b'missing or inaccessible'):
+            pass
+        sql('ALTER TABLE mqextended.journal RENAME COLUMN unexpected TO data')
+        assert sql('SELECT (SELECT count(*) FROM mqextended.head) + (SELECT count(*) FROM mqextended.nodes)') == '0'
+        with server(root, 1, mode='manual') as (mqtt, _), connect(mqtt, b'writer') as pub:
+            publish(pub, b'schema', b'persisted', retain=True)
+        # A current schema does not require CREATE privileges even in auto mode.
+        with server(root, 1, mode='auto') as (mqtt, _), connect(mqtt, b'read', clean=True) as sub:
+            subscribe(sub, b'schema')
+            receive(sub, b'schema', b'persisted', retained=True)
+        # Simulate an installation made before migration tracking was introduced.
+        connection.write_text(owner)
+        sql('DROP TABLE mqextended.schema_migrations')
+        with server(root, 1, mode='auto') as (mqtt, _), connect(mqtt, b'upgrade', clean=True) as sub:
+            subscribe(sub, b'schema')
+            receive(sub, b'schema', b'persisted', retained=True)
+        check()
+        print('postgresql: DBA install, read-only preflight, version and column checks, unversioned upgrade passed')
 def exercise(root):
     if ENGINE != 'postgresql':
         (root / 'database.conf').write_bytes(Path(os.environ['MQX_TEST_CONNECTION_FILE']).read_bytes())
     with postgres(root) if ENGINE == 'postgresql' else contextlib.nullcontext() as pg:
         with server(root, 1) as (a, first), server(root, 2) as (b, _):
-            with server(root, 1, duplicate=True):
+            with server(root, 1, error=b'node_id already in use'):
                 pass
             concurrent_writers(a, b)
             with connect(a, b'device') as sub, connect(b, b'writer') as pub:
@@ -222,6 +289,9 @@ def exercise(root):
 
 
 if __name__ == '__main__':
+    if ENGINE == 'postgresql':
+        with tempfile.TemporaryDirectory(prefix='mqxschema-', dir='/tmp') as directory:
+            schema_lifecycle(Path(directory))
     with tempfile.TemporaryDirectory(prefix='mqxdb-', dir='/tmp') as directory:
         exercise(Path(directory))
     print(f'{ENGINE}: write order, takeover, offline replay, QoS 2, will, checkpoint and restart passed')

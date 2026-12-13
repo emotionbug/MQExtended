@@ -16,11 +16,22 @@ pub enum Engine {
     Oracle,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SchemaMode {
+    /// Install missing migrations before starting the broker.
+    #[default]
+    Auto,
+    /// Require an administrator to install the schema outside the broker.
+    Manual,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedDatabaseConfig {
     #[serde(default)]
     pub engine: Engine,
+    #[serde(default)]
+    pub schema_mode: SchemaMode,
     pub node_id: i64,
     pub connection_file: PathBuf,
     pub cafile: Option<PathBuf>,
@@ -35,6 +46,7 @@ impl Default for SharedDatabaseConfig {
     fn default() -> Self {
         Self {
             engine: Engine::Postgresql,
+            schema_mode: SchemaMode::Auto,
             node_id: 1,
             connection_file: "/etc/mqextended/database.conf".into(),
             cafile: None,

@@ -2,6 +2,7 @@
 //! same journal. Notifications only reduce latency, never determine correctness.
 mod auth;
 mod driver;
+mod schema;
 mod settings;
 use super::*;
 use crate::sys::NodeSample;
@@ -10,7 +11,7 @@ use driver::{
     Driver,
     Param::{Data, Int, Token},
 };
-pub use settings::{Engine, SharedDatabaseConfig};
+pub use settings::{Engine, SchemaMode, SharedDatabaseConfig};
 use std::io;
 use tokio::time::{interval, timeout, timeout_at};
 const HEARTBEAT: Duration = Duration::from_secs(1);
@@ -28,6 +29,8 @@ enum Error {
     Mysql(#[from] mysql_async::Error),
     #[error("Oracle: {0}")]
     Oracle(#[from] oracle::Error),
+    #[error("SQL schema: {0}")]
+    Schema(String),
     #[error("database task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
     #[error("missing or invalid database row")]
@@ -77,16 +80,24 @@ pub(super) struct Database {
     lease: watch::Receiver<Option<Instant>>,
 }
 
-impl Database {
-    pub(super) async fn start(
-        config: SharedDatabaseConfig,
-        machine: Machine,
-    ) -> Result<Self, ClusterError> {
+impl SharedDatabaseConfig {
+    /// Check the deployment without installing anything, even in automatic mode.
+    /// No broker is registered and no session or journal data is written.
+    pub async fn check_schema(mut self) -> Result<usize, ClusterError> {
+        self.schema_mode = SchemaMode::Manual;
+        let version = self.engine.schema_migrations().len();
+        self.open().await?;
+        Ok(version)
+    }
+
+    async fn open(self) -> Result<(Driver, driver::Wake), ClusterError> {
+        let engine = self.engine;
+        let mode = self.schema_mode;
         let (config, settings) =
-            tokio::task::spawn_blocking(move || config.settings().map(|s| (config, s)))
+            tokio::task::spawn_blocking(move || self.settings().map(|s| (self, s)))
                 .await
                 .map_err(io::Error::other)??;
-        let (client, mut wake) =
+        let (mut client, wake) =
             timeout(Duration::from_secs(20), Driver::connect(config, settings))
                 .await
                 .map_err(|_| {
@@ -96,6 +107,21 @@ impl Database {
                     )
                 })?
                 .map_err(io::Error::other)?;
+        timeout(TIMEOUT, client.ensure_schema(engine, mode))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "database schema check timed out")
+            })?
+            .map_err(io::Error::other)?;
+        Ok((client, wake))
+    }
+}
+impl Database {
+    pub(super) async fn start(
+        config: SharedDatabaseConfig,
+        machine: Machine,
+    ) -> Result<Self, ClusterError> {
+        let (client, mut wake) = config.open().await?;
         let owner = machine.owner;
         let view = Arc::new(View {
             machine: RwLock::new(machine),
@@ -335,15 +361,7 @@ impl Worker {
         Ok(())
     }
     async fn initialize(&mut self) -> ResultDb<()> {
-        // MySQL and Oracle implicitly commit DDL. PostgreSQL can serialize
-        // schema creation and registration in the same transaction.
-        if matches!(self.client, Driver::Postgres(_)) {
-            self.client.begin().await?;
-            self.client.schema().await?;
-        } else {
-            self.client.schema().await?;
-            self.client.begin().await?;
-        }
+        self.client.begin().await?;
         let config = self.view.machine.read().unwrap().config.startup().clone();
         let limits = config.reloadable_limits();
         let settings = rmp_serde::to_vec(&(

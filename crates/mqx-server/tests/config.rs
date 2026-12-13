@@ -663,6 +663,7 @@ fn shared_database_rejects_mixed_authorities_and_ambiguous_ownership() {
         json!({"node_id":0,"connection_file":"pg"}),
         json!({"node_id":1,"connection_file":""}),
         json!({"node_id":1,"password":"do-not-log"}),
+        json!({"node_id":1,"connection_file":"pg","schema_mode":"skip"}),
         json!({"node_id":1,"connection_file":"pg","cluster":"wrong"}),
     ] {
         reject(&json!({"shared_database":invalid}));
@@ -680,6 +681,14 @@ fn database_is_default_and_never_falls_back_to_local_storage() {
             parse(&json!({"shared_database":db}))
                 .shared_database
                 .is_some()
+        );
+        db["schema_mode"] = json!("manual");
+        assert_eq!(
+            parse(&json!({"shared_database":db}))
+                .shared_database
+                .unwrap()
+                .schema_mode,
+            mqx_broker::DatabaseSchemaMode::Manual,
         );
         db["auth"] = json!("iam");
         if engine == "oracle" {

@@ -1118,7 +1118,7 @@ impl Parser {
                     return Err("Duplicate 'shared_database'.".into());
                 }
                 self.config.shared_database = Some(serde::Deserialize::deserialize(v.json)
-                    .map_err(|_| ParseError("Invalid shared_database. Check engine, node_id, connection_file and authentication settings.".into()))?);
+                    .map_err(|_| ParseError("Invalid shared_database. Check engine, schema_mode (auto or manual), node_id, connection_file and authentication settings.".into()))?);
             }
             "storage_kms" => {
                 if self.config.storage_kms.is_some() {

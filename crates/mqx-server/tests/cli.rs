@@ -94,6 +94,8 @@ fn help_and_invalid_mosquitto_flags_are_actionable() {
     for (arg, diagnostic) in [
         ("-p", "-p argument given, but no port specified."),
         ("-c", "-c argument given, but no config file specified."),
+        ("--check-schema", "--check-schema requires -c FILE"),
+        ("--print-schema", "--print-schema requires"),
         ("--unknown", "Unknown option '--unknown'."),
     ] {
         let output = Command::new(BIN).arg(arg).output().unwrap();
@@ -104,6 +106,30 @@ fn help_and_invalid_mosquitto_flags_are_actionable() {
                 .contains(diagnostic)
         );
     }
+}
+
+#[test]
+fn schema_commands_reject_ambiguous_or_unsupported_targets() {
+    for args in [
+        &["--print-schema", "sqlite"][..],
+        &["--print-schema", "mysql", "--test-config"],
+        &["--check-schema", "--test-config", "-c", "unused"],
+        &["--print-schema", "oracle", "-c", "unused"],
+    ] {
+        let out = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("schema"));
+    }
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(config.path(), r#"{"standalone":true}"#).unwrap();
+    let out = Command::new(BIN)
+        .args(["--check-schema", "-c"])
+        .arg(config.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires shared database mode"));
 }
 
 #[cfg(unix)]

@@ -8,6 +8,10 @@ For a compatible upgrade replace one broker at a time. Clients on that broker mu
 - Back up the [database or local snapshot](backup-and-restore.md) and configuration before changing the deployment.
 - Keep database settings, node IDs and policies stable during the rollout.
 
+For a [DBA-managed database](cluster.md#apply-the-sql-yourself), check the target release before rolling out any broker. Read `version` from `mqextended.schema_migrations` on PostgreSQL or `mqextended_schema_migrations` on the other engines. Apply only missing numbered files from the new bundle, in order, then run the new `mqextended --check-schema -c /etc/mqextended/mqextended.json`. Do not edit the version rows yourself.
+
+If your database predates the history table, `001_initial.sql` registers the existing tables without clearing messages. `auto` mode does this on startup. SQL schema versions are separate from the broker state format. If the new schema is incompatible with the old brokers, stop all brokers before applying it. To roll back an incompatible change, restore the whole database backup.
+
 [State versions](#state-versions) explains the rules behind these points.
 
 ## Standalone broker

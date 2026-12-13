@@ -20,6 +20,7 @@ image:
   tag: "1.0.0"
 database:
   engine: postgresql
+  schemaMode: auto
   existingSecret: broker-db
   useCA: true
 auth:
@@ -27,6 +28,7 @@ auth:
 mqttTLS:
   existingSecret: broker-tls
 ```
+If the DBA creates tables, set `schemaMode: manual` under `database` and [apply the SQL](../operate/cluster.md#apply-the-sql-yourself) before `helm upgrade --install`. The Pods need only the broker login, not the DBA password.
 
 ```sh
 helm upgrade --install mqtt deploy/helm/mqextended -f values.yaml --wait

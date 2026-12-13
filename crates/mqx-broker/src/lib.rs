@@ -55,7 +55,7 @@ pub use persistence::{PersistenceCounts, PersistentState};
 use runtime::Live;
 pub use runtime::{
     BridgeAck, BridgeIdentity, BridgeSession, Broker, DatabaseAuth, DatabaseEngine,
-    SharedDatabaseConfig, SocketObservation,
+    DatabaseSchemaMode, SharedDatabaseConfig, SocketObservation,
 };
 pub use runtime::{FleetProviderFuture, IotAuthenticator, IotFleetProvider};
 pub use state::IotAuthorization;

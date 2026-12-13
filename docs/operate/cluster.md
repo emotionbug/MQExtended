@@ -4,7 +4,7 @@ Start with one broker. Add a second if clients need to reconnect while the first
 
 ## Configuration
 
-Create a dedicated database (a user schema on Oracle). On first start, the broker creates its tables. Give its account permission to create and use them. PostgreSQL also needs permission to create the `mqextended` schema. Use one database or schema per deployment.
+Create a separate database for each deployment (a user schema on Oracle). By default, `schema_mode` is `auto`: the broker applies missing SQL on startup. It needs permission to create tables and, on PostgreSQL, the `mqextended` schema. If a DBA manages the database, [use manual mode](#apply-the-sql-yourself).
 
 Put the connection details in a file readable only by the broker. For `/etc/mqextended/database.conf`, choose **one** line:
 
@@ -36,6 +36,37 @@ Omit `cafile` for a CA trusted by the system. Oracle uses a native Linux build, 
 `mqextended --test-config -c /etc/mqextended/mqextended.json` checks the settings and connection file without logging in. Start the service to check authentication and permissions. Restart after changing database settings or credentials.
 
 Without `shared_database`, the defaults are PostgreSQL, node ID `1` and `/etc/mqextended/database.conf`. A missing file or unavailable database stops startup. For a local broker without SQL, use `"standalone": true`. To save its state between runs, also set `"persistence": true`.
+## Apply the SQL yourself
+
+Use this on RDS or any installation where the broker must not create tables. The DBA and broker can use different accounts. IAM controls login, not SQL permissions.
+
+1. Set `"schema_mode": "manual"` inside `shared_database` on **every** broker. For Helm, set `database.schemaMode: manual`.
+2. Give the DBA the SQL from the **target release**. The Linux bundle has `share/mqextended/sql/<engine>/001_initial.sql`. MariaDB uses `mysql/`. The image has the same files under `/usr/share/mqextended/sql`. To export the SQL without a login, run:
+
+   ```sh
+   mqextended --print-schema postgresql > mqextended.sql
+   ```
+
+   Use `postgresql`, `mysql`, `mariadb` or `oracle`. On a fresh database, run the full script in a dedicated session. Stop on the first error. For example: `psql -X -v ON_ERROR_STOP=1 -d mqtt -f mqextended.sql`. For Oracle, run the block including the final `/` in SQL*Plus. For an upgrade, [apply only missing files](upgrades.md#before-you-upgrade).
+
+3. Grant the broker login access to the database, read access to the migration history, and read/write access to the three data tables. For PostgreSQL, with an existing login `mqx`:
+
+   ```sql
+   GRANT USAGE ON SCHEMA mqextended TO mqx;
+   GRANT SELECT ON mqextended.schema_migrations TO mqx;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON
+       mqextended.head, mqextended.journal, mqextended.nodes TO mqx;
+   ```
+
+   MySQL, MariaDB and Oracle use `mqextended_schema_migrations`, `mqextended_head`, `mqextended_journal` and `mqextended_nodes`. Use the same table grants. For Oracle, make all four names resolve in the broker session, for example with private synonyms pointing to the owner's tables. The broker needs no `CREATE`, `ALTER` or `DROP` grants in manual mode.
+
+4. Run the check with the broker's credentials before starting it:
+
+   ```sh
+   mqextended --check-schema -c /etc/mqextended/mqextended.json
+   ```
+
+   This connects and checks the migration history and required columns without changing the database, even in `auto` mode. It does not test write permissions. Missing SQL, an unsupported version or inaccessible tables stop startup before the broker registers a node or writes messages.
 
 ## AWS
 

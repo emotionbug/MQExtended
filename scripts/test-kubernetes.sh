@@ -65,8 +65,12 @@ spec:
 YAML
 "${k[@]}" expose pod db --port=5432
 "${k[@]}" wait --for=condition=Ready pod/db --timeout=180s
+# Apply the release SQL once, outside the broker Pods.
+for sql in crates/mqx-broker/sql/postgresql/*.sql; do
+    "${k[@]}" exec -i db -- psql -X -U mqx -d mqx -v ON_ERROR_STOP=1 <"$sql"
+done
 values=(--set-string image.repository=mqextended --set-string image.tag=chart-test \
-    --set-string auth.existingSecret=policies --set-string mqttTLS.existingSecret=client-listener --set database.existingSecret=database,database.useCA=true)
+    --set-string auth.existingSecret=policies --set-string mqttTLS.existingSecret=client-listener --set database.existingSecret=database,database.useCA=true),database.schemaMode=manual
 if "${h[@]}" template invalid "$chart" "${values[@]}" --set-string brokerOptions.sys_interval=11 >"$work/invalid-config" 2>&1; then
     echo 'Helm accepted a string for numeric brokerOptions.sys_interval' >&2
     exit 1
@@ -121,6 +125,7 @@ served_certificate() {
 for id in 0 1; do
     "${k[@]}" exec "single-$id" -- cat /run/mqextended/mqextended.json | jq -e --argjson id "$((id+1))" '
         .shared_database.node_id == $id and .shared_database.engine == "postgresql"
+        and .shared_database.schema_mode == "manual"
         and .shared_database.cafile == "/etc/mqextended/database/ca.crt"'
 done
 connect_to pod/single-1

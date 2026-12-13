@@ -1,3 +1,5 @@
+-- MQExtended SQL schema 1. Run the whole file in a dedicated session.
+BEGIN;
 -- Only startup uses the advisory lock. Normal writes serialize on the head row.
 SELECT pg_advisory_xact_lock(5571323233524630868);
 CREATE SCHEMA IF NOT EXISTS mqextended;
@@ -22,3 +24,9 @@ CREATE TABLE IF NOT EXISTS mqextended.nodes (
     applied bigint NOT NULL,
     sample bytea
 );
+CREATE TABLE IF NOT EXISTS mqextended.schema_migrations (
+    version bigint PRIMARY KEY CHECK (version > 0),
+    applied_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO mqextended.schema_migrations (version) VALUES (1) ON CONFLICT DO NOTHING;
+COMMIT;

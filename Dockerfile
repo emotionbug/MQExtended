@@ -16,6 +16,7 @@ FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /bundle/bin/mqextended /usr/local/bin/mqextended
+COPY --from=build /bundle/share/mqextended/sql /usr/share/mqextended/sql/
 COPY --from=build /bundle/LICENSE /bundle/THIRD-PARTY-NOTICES.gz /bundle/RUST-COPYRIGHT.html.gz /usr/share/doc/mqextended/
 USER 65532:65532
 ENTRYPOINT ["mqextended"]

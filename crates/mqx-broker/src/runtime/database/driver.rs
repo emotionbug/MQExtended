@@ -179,33 +179,16 @@ impl Driver {
         }
     }
 
-    pub(super) async fn schema(&mut self) -> ResultDb<()> {
+    pub(super) async fn apply_migration(&mut self, sql: &'static str) -> ResultDb<()> {
         match self {
-            Self::Postgres(c) => c.batch_execute(include_str!("../database.sql")).await?,
-            Self::Mysql(c) => {
-                for ddl in include_str!("mysql.sql")
-                    .split_terminator(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    c.query_drop(ddl).await?;
-                }
-            }
+            Self::Postgres(c) => c.batch_execute(sql).await?,
+            Self::Mysql(c) => c.query_drop(sql).await?,
             Self::Oracle(c) => {
                 let c = c.clone();
                 tokio::task::spawn_blocking(move || {
-                    for ddl in include_str!("oracle.sql")
-                        .split_terminator(';')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if let Err(err) = c.execute(ddl, &[])
-                            && err.oci_code() != Some(955)
-                        {
-                            return Err(err);
-                        }
-                    }
-                    Ok::<_, oracle::Error>(())
+                    // SQL*Plus uses a slash to submit the PL/SQL block. OCI takes the block itself.
+                    c.execute(sql.trim_end().trim_end_matches('/'), &[])
+                        .map(|_| ())
                 })
                 .await??;
             }

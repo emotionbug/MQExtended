@@ -10,7 +10,8 @@ mod proposals;
 mod telemetry;
 pub use bridge::{BridgeAck, BridgeIdentity, BridgeSession};
 pub use database::{
-    Authentication as DatabaseAuth, Engine as DatabaseEngine, SharedDatabaseConfig,
+    Authentication as DatabaseAuth, Engine as DatabaseEngine, SchemaMode as DatabaseSchemaMode,
+    SharedDatabaseConfig,
 };
 pub use iot_authorizer::IotAuthenticator;
 pub use iot_provisioning::{FleetProviderFuture, IotFleetProvider};

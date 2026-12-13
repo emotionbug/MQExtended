@@ -16,7 +16,8 @@ use std::{
 use mqx_auth::external::ExternalSecurity;
 use mqx_bridge::Bridges;
 use mqx_broker::{
-    Broker, BrokerConfig, ConnectionInfo, ListenerPolicy, ReloadableLimits, SecurityHandle,
+    Broker, BrokerConfig, ConnectionInfo, DatabaseEngine, ListenerPolicy, ReloadableLimits,
+    SecurityHandle,
 };
 use mqx_codec::QoS;
 use mqx_server::{
@@ -36,7 +37,7 @@ use process::{PidFile, StartupError, TERMINATING};
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-const USAGE: &str = "Usage: mqextended [-c <mqextended.json>] [-d] [-p <port>]... [-q] [-v] [--test-config] [--version] [-h]";
+const USAGE: &str = "Usage: mqextended [-c <mqextended.json>] [-d] [-p <port>]... [-q] [-v] [--test-config] [--version] [-h]\n       mqextended --print-schema <postgresql|mysql|mariadb|oracle>\n       mqextended --check-schema -c <mqextended.json>";
 
 #[derive(Default)]
 struct Cli {
@@ -46,6 +47,8 @@ struct Cli {
     quiet: bool,
     daemon: bool,
     test_config: bool,
+    check_schema: bool,
+    print_schema: Option<DatabaseEngine>,
 }
 
 impl Cli {
@@ -87,6 +90,19 @@ impl Cli {
                 Some("-q" | "--quiet") => cli.quiet = true,
                 Some("-d" | "--daemon") => cli.daemon = true,
                 Some("--test-config") => cli.test_config = true,
+                Some("--check-schema") => cli.check_schema = true,
+                Some("--print-schema") => {
+                    let engine = args
+                        .next()
+                        .and_then(|s| s.into_string().ok())
+                        .and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok())
+                        .ok_or_else(|| {
+                            error("--print-schema requires postgresql, mysql, mariadb or oracle.")
+                        })?;
+                    if cli.print_schema.replace(engine).is_some() {
+                        return Err(error("Specify --print-schema only once."));
+                    }
+                }
                 Some("--tls-keylog") => {
                     return Err(error(&format!(
                         "Unsupported Mosquitto option '{}'.",
@@ -99,6 +115,22 @@ impl Cli {
                         arg.to_string_lossy()
                     )));
                 }
+            }
+        }
+        if cli.check_schema || cli.print_schema.is_some() {
+            if cli.check_schema && cli.file.is_none() {
+                return Err(error("--check-schema requires -c FILE."));
+            }
+            if cli.test_config
+                || cli.daemon
+                || cli.verbose
+                || cli.quiet
+                || !cli.ports.is_empty()
+                || (cli.print_schema.is_some() && (cli.file.is_some() || cli.check_schema))
+            {
+                return Err(error(
+                    "Use --check-schema -c FILE or --print-schema ENGINE on its own.",
+                ));
             }
         }
         Ok(ControlFlow::Continue(cli))
@@ -138,6 +170,17 @@ fn start() -> Result<ExitCode, StartupError> {
             return Ok(ExitCode::SUCCESS);
         }
     };
+    if let Some(engine) = cli.print_schema {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        engine
+            .schema_migrations()
+            .iter()
+            .try_for_each(|script| stdout.write_all(script.as_bytes()))
+            .and_then(|()| stdout.flush())
+            .map_err(|err| StartupError::invalid(err.to_string()))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut config = match cli.file.as_deref() {
         Some(file) => {
             ServerConfig::load(file).map_err(|error| StartupError::invalid(error.to_string()))?
@@ -145,6 +188,20 @@ fn start() -> Result<ExitCode, StartupError> {
         None => ServerConfig::default(),
     }
     .with_command_line_ports(&cli.ports);
+    if cli.check_schema {
+        let db = config.shared_database.ok_or_else(|| {
+            StartupError::invalid("--check-schema requires shared database mode.")
+        })?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| StartupError::invalid(err.to_string()))?;
+        let version = runtime
+            .block_on(db.check_schema())
+            .map_err(|err| StartupError::invalid(err.to_string()))?;
+        println!("SQL schema version {version} is ready.");
+        return Ok(ExitCode::SUCCESS);
+    }
     // Mosquitto src/conf.c: config__parse_args overrides the configured location.
     if let Some(location) = std::env::var_os("MOSQUITTO_PERSISTENCE_LOCATION") {
         config.persistence.location = Some(location.into());

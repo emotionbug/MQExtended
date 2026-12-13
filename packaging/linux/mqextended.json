@@ -5,6 +5,7 @@
   ],
   "shared_database": {
     "engine": "postgresql",
+    "schema_mode": "auto",
     "node_id": 1,
     "connection_file": "/etc/mqextended/database.conf"
   },

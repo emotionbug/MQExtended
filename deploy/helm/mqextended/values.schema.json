@@ -264,6 +264,9 @@
             "oracle"
           ]
         },
+        "schemaMode": {
+          "enum": ["auto", "manual"]
+        },
         "existingSecret": {
           "$ref": "#/definitions/secretName"
         },
