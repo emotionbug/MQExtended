@@ -416,7 +416,9 @@ impl Retained {
         // A current system value can legitimately go unchanged for years.
         // Refresh only the retained copy: an already queued delivery keeps
         // its original deadline and never receives an unsolicited update.
-        Arc::make_mut(message).broker_expires = Some(now.saturating_add(MAX_MESSAGE_AGE));
+        let value = Arc::make_mut(message);
+        value.publication_id.invalidate();
+        value.broker_expires = Some(now.saturating_add(MAX_MESSAGE_AGE));
     }
 
     pub(crate) fn has_messages(&self) -> bool {
@@ -826,8 +828,16 @@ mod tests {
     fn renewed_system_value_expires_when_its_publisher_leaves() {
         let mut tree = Retained::default();
         let mut changes = 0;
-        tree.store(&message("$SYS/test", b"current", None));
+        let queued = message("$SYS/test", b"current", None);
+        queued.identify(&mut 0);
+        let previous = queued.projection_key().unwrap().0;
+        tree.store(&queued);
         assert!(tree.expire(MAX_MESSAGE_AGE, None, &mut changes, |_| true));
+        let renewed = tree.get("$SYS/test").unwrap();
+        assert_ne!(renewed.projection_key().unwrap().0, previous);
+        assert_eq!(queued.projection_key().unwrap().0, previous);
+        assert!(queued.broker_expired(MAX_MESSAGE_AGE));
+        assert!(!renewed.broker_expired(MAX_MESSAGE_AGE));
         assert!(tree.expire(MAX_MESSAGE_AGE, None, &mut changes, |_| false));
         assert!(!tree.expire(MAX_MESSAGE_AGE * 2, None, &mut changes, |_| false));
         assert_eq!(changes, 0);

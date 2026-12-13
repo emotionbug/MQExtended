@@ -62,10 +62,7 @@ fn message(
     let (id, source, properties, expires, broker_expires): (u64, _, _, _, _) =
         rmp_serde::from_slice(&attributes)?;
     let value = Message {
-        publication_id: PublicationId {
-            value: id.into(),
-            stored: cold.map(|n| Box::new((key, n))),
-        },
+        publication_id: PublicationId::recovered(id, key, cold),
         source,
         topic: row.text(start)?.into(),
         qos: qos(row.number(start + 1)?)?,

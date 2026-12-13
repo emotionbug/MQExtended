@@ -21,7 +21,23 @@ const BATCH: usize = 128;
 
 struct Publication {
     message: Arc<Message>,
-    attributes: Vec<u8>,
+    attributes: Option<Vec<u8>>,
+}
+
+impl Publication {
+    fn prepare(message: Arc<Message>) -> ResultDb<(Digest, Self)> {
+        if message.publication_id.value.get().is_none() {
+            return Err(Error::BadRow);
+        }
+        let (key, attributes) = message.projection_key()?;
+        Ok((
+            key,
+            Self {
+                message,
+                attributes,
+            },
+        ))
+    }
 }
 
 // A client header is independent of its subscriptions and its inbox. Never
@@ -136,32 +152,13 @@ struct Changes {
     removed_topics: Vec<Digest>,
     messages: HashMap<Digest, Publication>,
     obsolete: HashSet<Digest>,
-    seen: HashMap<usize, Digest>,
 }
 
 impl Changes {
-    fn intern(&mut self, message: Arc<Message>) -> ResultDb<Digest> {
-        // Each entry in messages holds its Arc until we finish comparing all
-        // clients, so the allocation cannot be reused during this pass.
-        let ptr = Arc::as_ptr(&message) as usize;
-        if let Some(key) = self.seen.get(&ptr) {
-            return Ok(*key);
+    fn reference(&mut self, key: Digest, publication: Publication) {
+        if publication.message.publication_id.cold().is_none() {
+            self.messages.entry(key).or_insert(publication);
         }
-        if let Some((key, _)) = message.publication_id.stored.as_deref() {
-            return Ok(*key);
-        }
-        if message.publication_id.value.get().is_none() {
-            return Err(Error::BadRow);
-        }
-        let attributes = message.sql_attributes()?;
-        let key = message.sql_key(&attributes);
-        let publication = Publication {
-            message,
-            attributes,
-        };
-        self.messages.entry(key).or_insert(publication);
-        self.seen.insert(ptr, key);
-        Ok(key)
     }
 
     fn client(&mut self, key: Digest, client: Client, mut old: Prior) -> ResultDb<()> {
@@ -202,7 +199,8 @@ impl Changes {
             .collect::<BTreeSet<_>>();
         let last = old.packets.last_key_value().map_or(-1, |(&n, _)| n);
         for packet in client.packets {
-            let message = packet.message.map(|msg| self.intern(msg)).transpose()?;
+            let publication = packet.message.map(Publication::prepare).transpose()?;
+            let message = publication.as_ref().map(|(key, _)| *key);
             let seq = match slots.range((message, next)..).next() {
                 Some(&(k, n)) if k == message => n,
                 _ if next > last => next.saturating_add(4095),
@@ -220,11 +218,21 @@ impl Changes {
                 Key(message),
                 Data(Some(packet.attributes)),
             ];
-            if let Some((old_key, mut previous)) = old.packets.remove(&seq) {
-                if old_key != message {
-                    self.obsolete.extend(old_key);
-                } else if previous.matches(2, &row[2..7])? && previous.matches(8, &row[8..])? {
-                    continue;
+            match old.packets.remove(&seq) {
+                // The existing FK proves the publication is present, even
+                // if the QoS handshake or duplicate flag changed.
+                Some((old_key, mut previous)) if old_key == message => {
+                    if previous.matches(2, &row[2..7])? && previous.matches(8, &row[8..])? {
+                        continue;
+                    }
+                }
+                old => {
+                    if let Some((old_key, _)) = old {
+                        self.obsolete.extend(old_key);
+                    }
+                    if let Some((key, publication)) = publication {
+                        self.reference(key, publication);
+                    }
                 }
             }
             self.deliveries.push(row);
@@ -646,7 +654,11 @@ impl Driver {
                     continue;
                 }
                 let msg = publication.message;
-                let bytes = msg.payload.len() + msg.topic.len() + publication.attributes.len();
+                let attributes = match publication.attributes {
+                    Some(attributes) => attributes,
+                    None => msg.sql_attributes()?,
+                };
+                let bytes = msg.payload.len() + msg.topic.len() + attributes.len();
                 if !publications.is_empty() && size + bytes > 1024 * 1024 {
                     self.insert_rows(TABLE, std::mem::take(&mut publications))
                         .await?;
@@ -659,7 +671,7 @@ impl Driver {
                     Int(msg.qos as i64),
                     Int(i64::from(msg.retain)),
                     Param::Payload(super::driver::Payload(msg.payload.clone())),
-                    Data(Some(publication.attributes)),
+                    Data(Some(attributes)),
                 ]);
             }
             self.insert_rows(TABLE, publications).await?;
@@ -720,12 +732,19 @@ impl Driver {
                 if let Some((path, msg)) = topic {
                     let path = rmp_serde::to_vec(&path)?;
                     let topic = msg.topic.to_string();
-                    let message = rows.intern(msg)?;
-                    if let Some((prev, order)) = old {
-                        if prev == message && path == order {
-                            continue;
+                    let (message, publication) = Publication::prepare(msg)?;
+                    match old {
+                        Some((prev, order)) if prev == message => {
+                            if path == order {
+                                continue;
+                            }
                         }
-                        rows.obsolete.insert(prev);
+                        old => {
+                            if let Some((prev, _)) = old {
+                                rows.obsolete.insert(prev);
+                            }
+                            rows.reference(message, publication);
+                        }
                     }
                     rows.retained.push([
                         Key(Some(key)),
@@ -739,7 +758,6 @@ impl Driver {
                 }
             }
         }
-        drop(rows.seen);
         let mut obsolete = rows.obsolete;
         obsolete.retain(|k| !rows.messages.contains_key(k));
         self.remove_rows("retained_messages", "topic_key", &rows.removed_topics)

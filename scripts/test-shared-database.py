@@ -377,6 +377,13 @@ def schema_lifecycle(root):
                     eventually(saved_filter)
                     unsubscribe(pub, b'independent/#')
                     eventually('NOT ' + saved_filter)
+                # Only the DUP bit changes. The delivery already proves the
+                # publication exists; no second read of messages is needed.
+                with hold('LOCK mqextended.messages IN ACCESS EXCLUSIVE MODE; SELECT 1'):
+                    send(pub, 0x3c, field(b'devices/2') + b'\x00\x07pending')
+                    assert read(pub, 4) == b'\x50\x02\x00\x07'
+                    eventually("""EXISTS (SELECT FROM mqextended.deliveries
+                                          WHERE phase='await_pubrel' AND duplicate_flag=1)""")
         # Reapplying the initial DDL must not reset the cursor or discard pending deliveries.
         sql(ddl)
         check()

@@ -427,8 +427,8 @@ impl State {
             }
         };
         let mut retained = |msg: &Arc<Message>| {
-            if let Some((key, size)) = msg.publication_id.stored.as_deref() {
-                reads.messages.insert(*key, *size);
+            if let Some((key, size)) = msg.publication_id.cold() {
+                reads.messages.insert(*key, size);
             }
             true
         };

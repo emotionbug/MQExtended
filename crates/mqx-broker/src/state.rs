@@ -3408,7 +3408,7 @@ impl DeliverySink<'_> {
                 if session.inbox.is_none() {
                     // Transient queues live only on the socket owner. Other
                     // brokers can replay SUBSCRIBE with cold headers alone.
-                    if packet.message.publication_id.stored.is_none() {
+                    if packet.message.publication_id.cold().is_none() {
                         self.effects.push(Effect::Deliver {
                             owner: session.epoch,
                             packet,

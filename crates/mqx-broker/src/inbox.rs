@@ -57,6 +57,7 @@ impl Message {
     pub(crate) const CERTIFICATE_PREFIX: &str = "$sparkplug/certificates/";
 
     pub(crate) fn cap_age(&mut self, published_at: Duration) {
+        self.publication_id.invalidate();
         let cap = published_at.saturating_add(MAX_MESSAGE_AGE);
         let cap = self
             .broker_expires

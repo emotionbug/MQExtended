@@ -4,20 +4,78 @@ use super::*;
 use crate::ClusterError;
 use std::sync::OnceLock;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PublicationId {
     pub(crate) value: OnceLock<u64>,
-    // Only the retained index can hold a reference without a body. Delivery
-    // packets always carry a complete, verified publication.
-    pub(crate) stored: Option<Box<([u8; 32], usize)>>,
+    // Only SQL-backed publications need a content key. Its presence says
+    // nothing about whether the transaction that first used it committed.
+    sql: OnceLock<Box<ContentKey>>,
 }
+
+#[derive(Debug, Clone)]
+struct ContentKey {
+    digest: [u8; 32],
+    // Only a retained header can have a non-resident body.
+    cold_len: Option<usize>,
+}
+
+impl PublicationId {
+    pub(crate) fn recovered(value: u64, digest: [u8; 32], cold_len: Option<usize>) -> Self {
+        Self {
+            value: value.into(),
+            sql: Box::new(ContentKey { digest, cold_len }).into(),
+        }
+    }
+
+    pub(crate) fn cold(&self) -> Option<(&[u8; 32], usize)> {
+        let key = self.sql.get()?;
+        Some((&key.digest, key.cold_len?))
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.sql.take();
+    }
+}
+
+impl PartialEq for PublicationId {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.cold() == other.cold()
+    }
+}
+impl Eq for PublicationId {}
 
 impl Message {
     pub(crate) fn payload_len(&self) -> usize {
         self.publication_id
-            .stored
-            .as_deref()
-            .map_or(self.payload.len(), |(_, size)| *size)
+            .cold()
+            .map_or(self.payload.len(), |(_, size)| size)
+    }
+
+    // Reuse the first encoding for INSERT. Subsequent checkpoints can
+    // compare a delivery's key without reading or encoding its contents.
+    pub(crate) fn projection_key(
+        &self,
+    ) -> Result<([u8; 32], Option<Vec<u8>>), rmp_serde::encode::Error> {
+        if let Some(key) = self.publication_id.sql.get() {
+            return Ok((key.digest, None));
+        }
+        let attributes = self.sql_attributes()?;
+        let digest = self.sql_key(&attributes);
+        self.publication_id.sql.get_or_init(|| {
+            Box::new(ContentKey {
+                digest,
+                cold_len: None,
+            })
+        });
+        Ok((digest, Some(attributes)))
+    }
+
+    pub(crate) fn park_payload(&mut self) -> Result<(), rmp_serde::encode::Error> {
+        self.projection_key()?;
+        self.publication_id.sql.get_mut().unwrap().cold_len = Some(self.payload.len());
+        self.payload = Default::default();
+        self.properties = Vec::new();
+        Ok(())
     }
 
     pub(crate) fn sql_attributes(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {

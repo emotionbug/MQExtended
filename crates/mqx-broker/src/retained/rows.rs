@@ -27,13 +27,9 @@ impl Retained {
     pub(crate) fn park(&mut self, topic: &str) -> Result<(), rmp_serde::encode::Error> {
         if !topic.starts_with("$SYS/")
             && let Some(slot) = self.slot_mut(topic)
-            && slot.publication_id.stored.is_none()
+            && slot.publication_id.cold().is_none()
         {
-            let key = slot.sql_key(&slot.sql_attributes()?);
-            let value = Arc::make_mut(slot);
-            value.publication_id.stored = Some(Box::new((key, value.payload.len())));
-            value.payload = Default::default();
-            value.properties = Vec::new();
+            Arc::make_mut(slot).park_payload()?;
         }
         Ok(())
     }
