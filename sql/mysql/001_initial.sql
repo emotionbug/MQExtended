@@ -2,7 +2,13 @@
 CREATE TABLE IF NOT EXISTS mqextended_head (
     singleton TINYINT PRIMARY KEY, version BIGINT NOT NULL, settings LONGBLOB NOT NULL,
     pos BIGINT NOT NULL DEFAULT 0 CHECK (pos >= 0),
+    written BIGINT NOT NULL DEFAULT 0 CHECK (written >= 0),
     CHECK (singleton=1)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS mqextended_journal_lanes (
+    lane BIGINT PRIMARY KEY CHECK (lane >= 0 AND lane < 64),
+    pos BIGINT NOT NULL DEFAULT 0 CHECK (pos >= 0),
+    written BIGINT NOT NULL DEFAULT 0 CHECK (written >= 0)
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS mqextended_journal (
     pos BIGINT PRIMARY KEY, data LONGBLOB NOT NULL
@@ -14,6 +20,7 @@ CREATE TABLE IF NOT EXISTS mqextended_nodes (
 CREATE TABLE IF NOT EXISTS mqextended_mqtt_state (
     singleton BIGINT PRIMARY KEY CHECK (singleton = 1),
     applied BIGINT NOT NULL CHECK (applied >= 0),
+    applied_count BIGINT NOT NULL DEFAULT 0 CHECK (applied_count >= 0),
     runtime_data LONGBLOB,
     security_data LONGBLOB,
     telemetry_data LONGBLOB,

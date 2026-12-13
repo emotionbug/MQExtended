@@ -11,7 +11,15 @@ BEGIN
     create_if_missing(q'[
         CREATE TABLE mqextended_head (
             singleton NUMBER(1) PRIMARY KEY CHECK (singleton=1), version NUMBER(19) NOT NULL, settings BLOB NOT NULL,
-            pos NUMBER(19) DEFAULT 0 NOT NULL CHECK (pos >= 0)
+            pos NUMBER(19) DEFAULT 0 NOT NULL CHECK (pos >= 0),
+            written NUMBER(19) DEFAULT 0 NOT NULL CHECK (written >= 0)
+        )
+    ]');
+    create_if_missing(q'[
+        CREATE TABLE mqextended_journal_lanes (
+            lane NUMBER(19) PRIMARY KEY CHECK (lane >= 0 AND lane < 64),
+            pos NUMBER(19) DEFAULT 0 NOT NULL CHECK (pos >= 0),
+            written NUMBER(19) DEFAULT 0 NOT NULL CHECK (written >= 0)
         )
     ]');
     create_if_missing(q'[
@@ -29,6 +37,7 @@ BEGIN
         CREATE TABLE mqextended_mqtt_state (
             singleton NUMBER(19) PRIMARY KEY CHECK (singleton = 1),
             applied NUMBER(19) NOT NULL CHECK (applied >= 0),
+            applied_count NUMBER(19) DEFAULT 0 NOT NULL CHECK (applied_count >= 0),
             runtime_data BLOB,
             security_data BLOB,
             telemetry_data BLOB,

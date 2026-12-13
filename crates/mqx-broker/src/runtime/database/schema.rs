@@ -7,18 +7,13 @@ impl Engine {
     /// Ordered, append-only migration scripts. File 001 installs version 1.
     pub fn schema_migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Postgresql => &[
-                include_str!("../../../../../sql/postgresql/001_initial.sql"),
-                include_str!("../../../../../sql/postgresql/002_parallel_journal.sql"),
-            ],
-            Self::Mysql | Self::Mariadb => &[
-                include_str!("../../../../../sql/mysql/001_initial.sql"),
-                include_str!("../../../../../sql/mysql/002_parallel_journal.sql"),
-            ],
-            Self::Oracle => &[
-                include_str!("../../../../../sql/oracle/001_initial.sql"),
-                include_str!("../../../../../sql/oracle/002_parallel_journal.sql"),
-            ],
+            Self::Postgresql => &[include_str!(
+                "../../../../../sql/postgresql/001_initial.sql"
+            )],
+            Self::Mysql | Self::Mariadb => {
+                &[include_str!("../../../../../sql/mysql/001_initial.sql")]
+            }
+            Self::Oracle => &[include_str!("../../../../../sql/oracle/001_initial.sql")],
         }
     }
 }
@@ -75,14 +70,6 @@ impl Driver {
         let mut installed = self.schema_version(required).await?;
         if installed < required && mode == SchemaMode::Auto {
             for (index, sql) in migrations.iter().enumerate().skip(installed) {
-                // Schema 1 brokers assume dense journal positions. Do not
-                // enable parallel writers while one still holds a live lease.
-                if index == 1 && self.one(
-                    "SELECT COUNT(*) FROM {db}nodes WHERE expires>{now} AND NOT EXISTS (SELECT 1 FROM {db}schema_migrations WHERE version=2)",
-                    vec![],
-                ).await?.number(0)? != 0 {
-                    return Err(Error::Schema("stop schema 1 brokers and wait for their leases to expire before upgrading to schema 2".into()));
-                }
                 self.apply_migration(sql).await.map_err(|err| Error::Schema(format!(
                     "migration {} failed: {err}; for DBA-managed installations apply the SQL separately and set shared_database.schema_mode to manual", index + 1
                 )))?;

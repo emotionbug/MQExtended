@@ -15,7 +15,7 @@ MQExtended takes JSON for its broker configuration; Mosquitto's own binary still
 - `crates/mqx-iot` — AWS IoT request routing, authorization and deterministic state applied by the broker
 - `crates/mqx-broker` — Protocol engine: sessions, QoS flows, retained, will, keepalive, takeover; state through a command-based state machine
 - `crates/mqx-broker/src/runtime/database` — shared SQL journal, snapshots, node leases, authentication and database drivers.
-- `sql/` — Numbered migrations for PostgreSQL, MySQL/MariaDB and Oracle. Add new files in version order, register them in `Engine::schema_migrations` and leave released files unchanged.
+- `sql/` — Numbered migrations for PostgreSQL, MySQL/MariaDB and Oracle. Until the first release, keep schema changes in each engine's `001_initial.sql`. After release, leave published files unchanged and register new migrations in version order in `Engine::schema_migrations`.
 - `crates/mqx-server` — The `mqextended` binary: JSON broker configuration, listeners, TLS, wiring
 - `crates/mqx-difftest` — Differential test harness running the same scenarios against Mosquitto and `mqextended`
 - `scripts/` — Generators for parity tables extracted from Mosquitto's test suite

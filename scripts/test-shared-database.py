@@ -274,12 +274,6 @@ def schema_lifecycle(root):
             pass
         assert sql("SELECT count(*) FROM pg_namespace WHERE nspname='mqextended'") == '0'
         ddl = subprocess.check_output([BINARY, '--print-schema', 'postgresql'], text=True)
-        sql((Path(__file__).resolve().parents[1] / 'sql/postgresql/001_initial.sql').read_text())
-        sql("INSERT INTO mqextended.nodes (id,token,applied,expires) VALUES (7,'test',0,now()+interval '1 minute')")
-        with server(root, 1, mode='auto', error=b'stop schema 1 brokers'):
-            pass
-        assert sql('SELECT max(version) FROM mqextended.schema_migrations') == '1'
-        sql('DELETE FROM mqextended.nodes WHERE id=7')
         sql(ddl)
         version = int(sql('SELECT max(version) FROM mqextended.schema_migrations'))
         sql('''CREATE ROLE broker LOGIN;
@@ -303,10 +297,11 @@ def schema_lifecycle(root):
             with server(root, 1, mode=mode, error=b'newer than supported'):
                 pass
         sql(f'DELETE FROM mqextended.schema_migrations WHERE version={version + 1}')
-        sql('ALTER TABLE mqextended.deliveries RENAME COLUMN packet_id TO unexpected')
-        with server(root, 1, mode='manual', error=b'missing or inaccessible'):
-            pass
-        sql('ALTER TABLE mqextended.deliveries RENAME COLUMN unexpected TO packet_id')
+        for table, column in [('deliveries', 'packet_id'), ('head', 'written'), ('mqtt_state', 'applied_count')]:
+            sql(f'ALTER TABLE mqextended.{table} RENAME COLUMN {column} TO unexpected')
+            with server(root, 1, mode='manual', error=b'missing or inaccessible'):
+                pass
+            sql(f'ALTER TABLE mqextended.{table} RENAME COLUMN unexpected TO {column}')
         assert sql('SELECT (SELECT count(*) FROM mqextended.head) + (SELECT count(*) FROM mqextended.nodes)') == '0'
         with server(root, 1, mode='manual') as (mqtt, _):
             independent_progress(mqtt)
@@ -332,7 +327,10 @@ def schema_lifecycle(root):
         # Reapplying the initial DDL must not reset the cursor or discard pending deliveries.
         sql(ddl)
         check()
-        assert sql("SELECT applied=pos AND pos>0 FROM mqextended.mqtt_state CROSS JOIN mqextended.head") == 't'
+        assert sql("""SELECT s.applied = greatest(h.pos, max(l.pos)) AND s.applied > 0
+                             AND s.applied_count = h.written + sum(l.written) AND sum(l.written) > 0
+                      FROM mqextended.mqtt_state s CROSS JOIN mqextended.head h CROSS JOIN mqextended.journal_lanes l
+                      GROUP BY s.applied, s.applied_count, h.pos, h.written""") == 't'
         assert sql("""SELECT count(*), count(DISTINCT d.message_key), count(r.topic_key), min(encode(m.payload,'hex'))
                       FROM mqextended.deliveries d JOIN mqextended.messages m USING(message_key)
                       LEFT JOIN mqextended.retained_messages r USING(message_key) WHERE m.topic='devices/1'""") == '4|2|2|00ff'

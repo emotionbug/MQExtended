@@ -1,13 +1,19 @@
 -- MQExtended SQL schema 1. Run the whole file in a dedicated session.
 BEGIN;
--- Only startup uses the advisory lock. Normal writes serialize on the head row.
+-- Serialize concurrent schema installs, not journal writes.
 SELECT pg_advisory_xact_lock(5571323233524630868);
 CREATE SCHEMA IF NOT EXISTS mqextended;
 CREATE TABLE IF NOT EXISTS mqextended.head (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     version integer NOT NULL,
     settings bytea NOT NULL,
-    pos bigint NOT NULL DEFAULT 0 CHECK (pos >= 0)
+    pos bigint NOT NULL DEFAULT 0 CHECK (pos >= 0),
+    written bigint NOT NULL DEFAULT 0 CHECK (written >= 0)
+);
+CREATE TABLE IF NOT EXISTS mqextended.journal_lanes (
+    lane bigint PRIMARY KEY CHECK (lane >= 0 AND lane < 64),
+    pos bigint NOT NULL DEFAULT 0 CHECK (pos >= 0),
+    written bigint NOT NULL DEFAULT 0 CHECK (written >= 0)
 );
 CREATE TABLE IF NOT EXISTS mqextended.journal (
     pos bigint PRIMARY KEY,
@@ -23,6 +29,7 @@ CREATE TABLE IF NOT EXISTS mqextended.nodes (
 CREATE TABLE IF NOT EXISTS mqextended.mqtt_state (
     singleton bigint PRIMARY KEY CHECK (singleton = 1),
     applied bigint NOT NULL CHECK (applied >= 0),
+    applied_count bigint NOT NULL DEFAULT 0 CHECK (applied_count >= 0),
     runtime_data bytea,
     security_data bytea,
     telemetry_data bytea,
