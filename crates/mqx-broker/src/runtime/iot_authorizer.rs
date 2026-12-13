@@ -126,6 +126,13 @@ impl Broker {
                 "Invalid custom authorizer Publish request",
             ));
         }
+        if self.admission_paused() {
+            return Ok(Response::error(
+                503,
+                "ServiceUnavailableException",
+                "Broker under storage pressure",
+            ));
+        }
         request.now = self.now().as_secs();
         let Reply::Iot(response) = self
             .submit(Command::IotAuthorizerPublish(

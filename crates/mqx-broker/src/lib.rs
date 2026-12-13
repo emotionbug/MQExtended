@@ -83,6 +83,49 @@ pub fn inet_ntop(ip: std::net::IpAddr) -> String {
     connection::ntop(ip)
 }
 
+/// Admission limits for durable MQTT state. Counts and byte limits are
+/// independent. A zero disables that limit without removing existing data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageLimits {
+    pub max_subscriptions_per_client: usize,
+    pub global_max_subscriptions: usize,
+    pub global_max_retained_messages: usize,
+    pub global_max_retained_bytes: u64,
+    pub global_max_queued_messages: usize,
+    pub global_max_queued_bytes: u64,
+    pub max_journal_bytes: u64,
+}
+
+impl Default for StorageLimits {
+    fn default() -> Self {
+        Self {
+            max_subscriptions_per_client: 1024,
+            global_max_subscriptions: 1_000_000,
+            global_max_retained_messages: 100_000,
+            global_max_retained_bytes: 256 * 1024 * 1024,
+            global_max_queued_messages: 1_000_000,
+            global_max_queued_bytes: 1024 * 1024 * 1024,
+            max_journal_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StorageMetrics {
+    pub retained_bytes: u64,
+    pub queued_messages: u64,
+    pub queued_bytes: u64,
+    pub parked_deliveries: u64,
+    pub session_expirations: u64,
+    pub retained_expirations: u64,
+    pub journal_entries: u64,
+    pub journal_bytes: u64,
+    pub lagging_entries: u64,
+    pub journal_pruned: u64,
+    pub demand_rows: u64,
+    pub journal_pressure: bool,
+}
+
 /// Broker-wide options. Zero-valued limits are disabled.
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -107,6 +150,7 @@ pub struct BrokerConfig {
     pub check_retain_source: bool,
     pub global_max_connections: usize,
     pub global_max_clients: usize,
+    pub storage: StorageLimits,
     pub connection_messages: bool,
     /// Global plugin callbacks also receive publications from outgoing bridges.
     pub sparkplug_aware: bool,
@@ -168,6 +212,7 @@ impl BrokerConfig {
             check_retain_source: self.check_retain_source,
             global_max_connections: self.global_max_connections,
             global_max_clients: self.global_max_clients,
+            storage: self.storage,
             connection_messages: self.connection_messages,
             sparkplug_aware: self.sparkplug_aware,
             iot: self.iot.clone(),
@@ -201,7 +246,8 @@ impl Default for BrokerConfig {
             allow_duplicate_messages: true,
             check_retain_source: true,
             global_max_connections: 0,
-            global_max_clients: 0,
+            global_max_clients: 100_000,
+            storage: StorageLimits::default(),
             connection_messages: true,
             sparkplug_aware: false,
             iot: None,

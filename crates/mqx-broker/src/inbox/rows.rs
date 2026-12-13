@@ -2,6 +2,59 @@
 //! handshakes. Standalone persistence deliberately uses different reconnect rules.
 use super::*;
 use crate::ClusterError;
+use std::sync::OnceLock;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PublicationId {
+    pub(crate) value: OnceLock<u64>,
+    // Only the retained index can hold a reference without a body. Delivery
+    // packets always carry a complete, verified publication.
+    pub(crate) stored: Option<Box<([u8; 32], usize)>>,
+}
+
+impl Message {
+    pub(crate) fn payload_len(&self) -> usize {
+        self.publication_id
+            .stored
+            .as_deref()
+            .map_or(self.payload.len(), |(_, size)| *size)
+    }
+
+    pub(crate) fn sql_attributes(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        rmp_serde::to_vec(&(
+            self.publication_id
+                .value
+                .get()
+                .expect("identified SQL message"),
+            &self.source,
+            &self.properties,
+            self.expires,
+            self.broker_expires,
+        ))
+    }
+
+    pub(crate) fn sql_key(&self, attributes: &[u8]) -> [u8; 32] {
+        let mut hash = openssl::sha::Sha256::new();
+        hash.update(&[self.qos as u8, u8::from(self.retain)]);
+        hash.update(&(self.topic.len() as u64).to_be_bytes());
+        hash.update(self.topic.as_bytes());
+        hash.update(&(attributes.len() as u64).to_be_bytes());
+        hash.update(attributes);
+        hash.update(&self.payload);
+        hash.finish()
+    }
+}
+
+// A disconnected inbox is append-only until CONNECT or a due expiry tick.
+// Keep its admission counters and compressed MID runs, not the deliveries.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Parked {
+    rows: usize,
+    bytes: u64,
+    pub(super) queued: usize,
+    pub(super) queued_bytes: usize,
+    pub(super) has_payload: bool,
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Cursor {
@@ -15,6 +68,7 @@ pub(crate) struct Cursor {
     bridge_receive_maximum: Option<u16>,
     expiry: Option<Duration>,
     bridge_mids: BTreeSet<PacketId>,
+    parked: Option<(Box<Parked>, MidRuns)>,
 }
 
 pub(crate) struct Packet<'a> {
@@ -43,7 +97,89 @@ impl Packet<'_> {
 }
 
 impl Inbox {
-    pub(crate) fn cursor(&self) -> Cursor {
+    pub(crate) fn stored_usage(&self) -> (usize, u64) {
+        let (rows, bytes) = self.parked.as_deref().map_or((0, 0), |p| (p.rows, p.bytes));
+        (
+            rows + self.outgoing_count() + self.incoming.len(),
+            bytes
+                + self.queue_stats.bytes as u64
+                + self.flight_stats.bytes as u64
+                + self.incoming_bytes as u64,
+        )
+    }
+
+    pub(crate) fn parked_usage(&self) -> (usize, u64) {
+        self.parked.as_deref().map_or((0, 0), |p| (p.rows, p.bytes))
+    }
+
+    pub(crate) fn parked_rows(&self) -> usize {
+        self.parked.as_deref().map_or(0, |p| p.rows)
+    }
+
+    fn summary(&self) -> Option<Box<Parked>> {
+        let (rows, bytes) = self.stored_usage();
+        (rows != 0).then(|| {
+            Box::new(Parked {
+                rows,
+                bytes,
+                queued: self.queue_stats.count + self.parked.as_ref().map_or(0, |p| p.queued),
+                queued_bytes: self.queue_stats.bytes
+                    + self.parked.as_ref().map_or(0, |p| p.queued_bytes),
+                has_payload: self.next_expiry().is_some(),
+            })
+        })
+    }
+
+    pub(crate) fn park(&mut self) {
+        let Some(summary) = self.summary() else {
+            return;
+        };
+        self.parked = Some(summary);
+        self.queued = VecDeque::new();
+        self.in_flight = VecDeque::new();
+        self.incoming.clear();
+        self.incoming_bytes = 0;
+        self.payloadless = 0;
+        self.queue_stats = Counters::default();
+        self.flight_stats = Counters::default();
+        self.flight_positions = QueuePositions::default();
+        self.queue_positions = QueuePositions::default();
+    }
+
+    pub(crate) fn thaw(&mut self, mut prefix: Inbox) -> Result<(), ClusterError> {
+        let summary = self.parked.take().expect("planned offline inbox");
+        if prefix.summary().as_deref().is_none_or(|loaded| {
+            loaded.rows != summary.rows
+                || loaded.bytes != summary.bytes
+                || loaded.queued != summary.queued
+                || loaded.queued_bytes != summary.queued_bytes
+        }) {
+            return Err(ClusterError::Restore(
+                "incomplete offline delivery prefix".into(),
+            ));
+        }
+        prefix.queued.append(&mut self.queued);
+        self.queued = prefix.queued;
+        self.in_flight = prefix.in_flight;
+        self.incoming = prefix.incoming;
+        self.incoming_bytes = prefix.incoming_bytes;
+        self.payloadless = prefix.payloadless;
+        self.flight_stats = prefix.flight_stats;
+        self.queue_stats.count += prefix.queue_stats.count;
+        self.queue_stats.bytes += prefix.queue_stats.bytes;
+        self.queue_stats.qos_count += prefix.queue_stats.qos_count;
+        self.queue_stats.qos_bytes += prefix.queue_stats.qos_bytes;
+        let mids = std::mem::take(&mut self.occupied_mids);
+        self.restore_mids();
+        if self.occupied_mids != mids {
+            return Err(ClusterError::Restore(
+                "inconsistent offline packet IDs".into(),
+            ));
+        }
+        self.validate_cursor()
+    }
+
+    pub(crate) fn cursor(&self, park: bool) -> Cursor {
         Cursor {
             last_mid: self.last_mid,
             last_delivered: self.last_delivered,
@@ -55,10 +191,18 @@ impl Inbox {
             bridge_receive_maximum: self.bridge_receive_maximum,
             expiry: self.expiry,
             bridge_mids: self.bridge_mids.clone(),
+            parked: if park {
+                self.summary().map(|p| (p, self.occupied_mids.clone()))
+            } else {
+                None
+            },
         }
     }
 
     pub(crate) fn from_cursor(c: Cursor) -> Self {
+        let (parked, occupied_mids) = c
+            .parked
+            .map_or_else(Default::default, |(p, mids)| (Some(p), mids));
         Self {
             last_mid: c.last_mid,
             last_delivered: c.last_delivered,
@@ -70,6 +214,8 @@ impl Inbox {
             bridge_receive_maximum: c.bridge_receive_maximum,
             expiry: c.expiry,
             bridge_mids: c.bridge_mids,
+            parked,
+            occupied_mids,
             ..Self::default()
         }
     }
@@ -79,6 +225,18 @@ impl Inbox {
         rows: &mut Vec<Packet<'static>>,
     ) -> Result<(), rmp_serde::encode::Error> {
         rows.reserve(self.in_flight.len() + self.queued.len() + self.incoming.len());
+        // Keep incoming handshakes ahead of the append-only offline tail.
+        for (&id, entry) in &self.incoming {
+            rows.push(Packet {
+                kind: "incoming",
+                id: Some(id),
+                phase: "await_pubrel",
+                qos: QoS::ExactlyOnce,
+                duplicate: entry.repeated,
+                message: entry.message.clone(),
+                attributes: vec![],
+            });
+        }
         for (kind, entries) in [("inflight", &self.in_flight), ("queued", &self.queued)] {
             for entry in entries {
                 let delivery = entry.delivery.as_ref();
@@ -101,17 +259,6 @@ impl Inbox {
                     attributes: rmp_serde::to_vec(&attributes)?,
                 });
             }
-        }
-        for (&id, entry) in &self.incoming {
-            rows.push(Packet {
-                kind: "incoming",
-                id: Some(id),
-                phase: "await_pubrel",
-                qos: QoS::ExactlyOnce,
-                duplicate: entry.repeated,
-                message: entry.message.clone(),
-                attributes: vec![],
-            });
         }
         Ok(())
     }
@@ -173,7 +320,7 @@ impl Inbox {
     }
 
     pub(crate) fn validate_cursor(&self) -> Result<(), ClusterError> {
-        if self.next_unsent > self.in_flight.len() {
+        if self.parked.is_none() && self.next_unsent > self.in_flight.len() {
             return Err(ClusterError::Restore(
                 "missing in-flight MQTT delivery".into(),
             ));

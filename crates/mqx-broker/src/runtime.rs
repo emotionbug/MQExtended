@@ -593,6 +593,20 @@ impl Broker {
         self.0.memory_pressure.load(Ordering::Relaxed)
     }
 
+    pub fn admission_paused(&self) -> bool {
+        self.memory_pressure() || self.database().is_some_and(database::Database::pressure)
+    }
+
+    /// Only the local file has a single authoritative bridge configuration.
+    /// In shared mode, any other broker may still be about to claim a bridge.
+    pub fn reconcile_local_bridges<'a>(&self, names: impl Iterator<Item = &'a str>) {
+        let mut runtime = self.0.runtime.lock().unwrap();
+        if let Some(local) = &mut runtime.local {
+            local.state.remove_unconfigured_bridges(&names.collect());
+            self.schedule_local_expiry(&mut runtime);
+        }
+    }
+
     /// Connection notices are reloadable independently of broker-wide protocol rules.
     pub fn set_connection_messages(&self, enabled: bool) {
         self.0.connection_messages.store(enabled, Ordering::Relaxed);
@@ -623,6 +637,15 @@ impl Broker {
         if request.mqtt || region != &request.region || account != &request.account {
             return Ok(crate::iot::forbidden(
                 "Request is outside the configured AWS IoT scope",
+            ));
+        }
+        if matches!(request.action.as_str(), "Publish" | "SendDirectMessage")
+            && self.admission_paused()
+        {
+            return Ok(mqx_iot::Response::error(
+                503,
+                "ServiceUnavailableException",
+                "Broker under storage pressure",
             ));
         }
         if mqx_iot::logging::handles(&request.action) {
@@ -1206,7 +1229,7 @@ impl Broker {
                 claim.publisher.security = security.0.id;
                 claim.verdicts = self.resolve_claim(&claim).await;
                 let mut runtime = self.0.runtime.lock().unwrap();
-                if claim.internal_bridge.is_none() && self.memory_pressure() {
+                if claim.internal_bridge.is_none() && self.admission_paused() {
                     return Ok(ClaimResult::Full);
                 }
                 claim.now = self.now();
@@ -1247,10 +1270,15 @@ impl Broker {
                 // fence. Its state is needed at CONNECT, not for the socket lifetime.
                 Box::pin(log.ensure_boot()).await?;
                 claim.publisher.security = Box::pin(log.security(security, false)).await?;
+                // An external listener can resume a session first created on
+                // a file-ACL listener. Resolve every queued topic before CONNECT.
+                if !claim.clean_start && claim.publisher.external.is_some() {
+                    log.cluster.resume_acl(claim.publisher.id.clone()).await?;
+                }
                 claim.verdicts = self.resolve_claim(&claim).await;
                 // Registration and resume ACLs can outlast the last RSS sample.
                 // Refuse locally before allocating a pending claim or submitting it.
-                if claim.internal_bridge.is_none() && self.memory_pressure() {
+                if claim.internal_bridge.is_none() && self.admission_paused() {
                     return Ok(ClaimResult::Full);
                 }
                 claim.now = self.now();
@@ -1288,7 +1316,7 @@ impl Broker {
                     && log.wait_for_session_capacity(&request.publisher.id).await
                 {
                     request.verdicts = self.resolve_claim(&request).await;
-                    if self.memory_pressure() {
+                    if self.admission_paused() {
                         return Ok(ClaimResult::Full);
                     }
                     request.now = self.now();

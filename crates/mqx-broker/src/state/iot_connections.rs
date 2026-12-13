@@ -352,6 +352,16 @@ impl State {
         if confirmation.is_some() && session.max_qos == QoS::AtMostOnce {
             return aws::invalid("Delivery confirmation requires a receiver that supports QoS 1");
         }
+        if session.inbox.is_some()
+            && !self
+                .queue_expiry
+                .accepts(&self.config, message.payload.len())
+        {
+            return aws::throttled();
+        }
+        if self.retained.changed.position != 0 {
+            message.identify(&mut self.last_publication);
+        }
         let qos = message.qos;
         let packet = Delivery {
             message: Arc::new(message),

@@ -109,13 +109,14 @@ def request(addr, path):
 
 
 @contextlib.contextmanager
-def server(root, node, *, mode=SCHEMA_MODE, error=None):
+def server(root, node, *, mode=SCHEMA_MODE, error=None, **options):
     mqtt, api = port(), port()
     while api == mqtt:
         api = port()
     config = root / f'node-{mqtt}.json'
     config.write_text(json.dumps({
         'allow_anonymous': True,
+        **options,
         'listeners': [{'host': '127.0.0.1', 'port': mqtt},
                       {'host': '127.0.0.1', 'port': api, 'protocol': 'http_api'}],
         'shared_database': {'node_id': node, 'engine': ENGINE, 'schema_mode': mode,
@@ -146,6 +147,7 @@ def server(root, node, *, mode=SCHEMA_MODE, error=None):
                         break
                     except (OSError, http.client.HTTPException):
                         time.sleep(.03)
+            proc.api = api
             yield mqtt, proc
             if proc.poll() is None:
                 proc.terminate()
@@ -160,6 +162,13 @@ def server(root, node, *, mode=SCHEMA_MODE, error=None):
                 proc.wait()
 
 
+def metric(proc, name):
+    for line in request(proc.api, '/metrics').splitlines():
+        if line.startswith(name + ' '):
+            return int(line.split()[1])
+    raise AssertionError(name)
+
+
 def materialized(root):
     return int(subprocess.check_output([
         binaries() / 'psql', '-h', root, '-U', 'mqx', '-d', 'postgres', '-XAt',
@@ -167,6 +176,21 @@ def materialized(root):
                  WHERE s.applied=greatest(h.pos,(SELECT max(pos) FROM mqextended.journal_lanes))
                    AND s.applied_count=h.written+(SELECT sum(written) FROM mqextended.journal_lanes)''',
     ]))
+
+
+@contextlib.contextmanager
+def hold_sql(root, statement):
+    with subprocess.Popen([
+        binaries() / 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-h', root, '-U', 'mqx', '-d', 'postgres',
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as session:
+        try:
+            session.stdin.write(f'BEGIN; {statement};\n')
+            session.stdin.flush()
+            assert select.select([session.stdout], [], [], 5)[0] and session.stdout.readline().strip() == '1'
+            yield
+        finally:
+            session.stdin.close()
+            session.wait(timeout=5)
 
 
 def schema_lifecycle(root):
@@ -181,20 +205,8 @@ def schema_lifecycle(root):
             assert time.monotonic() < deadline, predicate
             time.sleep(.04)
 
-    @contextlib.contextmanager
     def hold(statement):
-        # Confirm the database owns the lock before sending any test traffic.
-        with subprocess.Popen([
-            binaries() / 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-h', root, '-U', 'mqx', '-d', 'postgres',
-        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as session:
-            try:
-                session.stdin.write(f'BEGIN; {statement};\n')
-                session.stdin.flush()
-                assert select.select([session.stdout], [], [], 5)[0] and session.stdout.readline().strip() == '1'
-                yield
-            finally:
-                session.stdin.close()
-                session.wait(timeout=5)
+        return hold_sql(root, statement)
 
     def join_peer():
         with server(root, 3, mode='manual') as (mqtt, _), connect(mqtt, b'joiner', clean=True) as peer:
@@ -353,8 +365,13 @@ def schema_lifecycle(root):
                     JOIN mqextended.messages m USING (message_key) WHERE m.topic='devices/1'
                     ORDER BY d.client_key, d.seq_no"""
         stable = sql(pinned)
-        with server(root, 1, mode='manual') as (mqtt, _):
+        with server(root, 1, mode='manual') as (mqtt, broker):
+            # No subscriber or publisher has resumed. The routing index
+            # accounts for all pending records but has fetched no payloads.
+            assert metric(broker, 'mqx_db_parked_deliveries') == 5
+            assert metric(broker, 'mqx_db_demand_rows_total') == 0
             with connect(mqtt, b'writer', resume=True) as pub:
+                assert metric(broker, 'mqx_db_demand_rows_total') == 1
                 send(pub, 0x62, b'\x00\x07')
                 assert read(pub, 4) == b'\x70\x02\x00\x07'
             eventually("""(SELECT count(*) FROM mqextended.deliveries d JOIN mqextended.messages m USING (message_key)
@@ -362,6 +379,13 @@ def schema_lifecycle(root):
             # Appending to each offline queue must leave its existing deliveries
             # and subscription untouched, even across a coordinator restart.
             assert sql(pinned) == stable
+            assert metric(broker, 'mqx_db_demand_rows_total') == 1
+            with connect(mqtt, b'lookup', clean=True) as lookup:
+                subscribe(lookup, b'unrelated/#')
+                assert metric(broker, 'mqx_db_demand_rows_total') == 1
+                subscribe(lookup, b'devices/#')
+                receive(lookup, b'devices/1', b'\x00\xff', retained=True)
+                assert metric(broker, 'mqx_db_demand_rows_total') == 2
             queue = "FROM mqextended.deliveries d JOIN mqextended.sessions s USING (client_key) WHERE s.client_id='first'"
             tail = f'SELECT d.seq_no, d.xmin {queue} ORDER BY d.seq_no DESC LIMIT 1'
             for name in (b'first', b'second'):
@@ -405,6 +429,74 @@ def schema_lifecycle(root):
         assert sql('SELECT id,token FROM mqextended.nodes ORDER BY id') == members
         assert sql('SELECT count(*) FROM mqextended.journal_lanes WHERE lane=7') == '0'
         print('postgresql: DBA install, parallel commits, rollback, concurrent startup, gap rejection, incremental MQTT rows, QoS 2 restart and cleanup passed')
+
+def journal_pressure(root):
+    def wait_pressure(value):
+        until = time.monotonic() + 8
+        while metric(broker, 'mqx_db_journal_pressure') != value:
+            assert time.monotonic() < until, 'journal pressure did not change'
+            time.sleep(.05)
+
+    with postgres(root), server(root, 1, max_journal_bytes=32768, sys_interval=0) as (mqtt, broker):
+        with connect(mqtt, b'live', clean=True) as pub:
+            with hold_sql(root, 'SELECT 1 FROM mqextended.mqtt_state FOR UPDATE'):
+                for mid in (1, 2, 3):
+                    body = field(b'large') + mid.to_bytes(2, 'big') + b'x' * 12000
+                    pub.sendall(bytes([0x32, 128 + len(body) % 128, len(body) // 128]) + body)
+                    assert read(pub, 4) == bytes([0x40, 2, 0, mid])
+                wait_pressure(1)
+                assert metric(broker, 'mqx_db_journal_bytes') >= 32768
+                ping(pub)
+                client = http.client.HTTPConnection('127.0.0.1', broker.api, timeout=2)
+                try:
+                    client.request('GET', '/api/v1/mqx/ready')
+                    assert client.getresponse().status == 503
+                finally:
+                    client.close()
+            wait_pressure(0)
+            assert metric(broker, 'mqx_db_journal_pruned_total') > 0
+            request(broker.api, '/api/v1/mqx/ready')
+            publish(pub, b'after', b'can write')
+
+
+def churn(root):
+    with postgres(root):
+        cfg = dict(global_max_retained_messages=16, global_max_retained_bytes=512,
+                   max_subscriptions_per_client=2, global_max_queued_messages=16,
+                   global_max_queued_bytes=512, sys_interval=0)
+        for cycle in range(3):
+            names = [f'c{cycle}/{i}'.encode() for i in range(16)]
+            with server(root, 1, **cfg) as (mqtt, broker):
+                assert metric(broker, 'mqx_db_demand_rows_total') == 0
+                with connect(mqtt, b'sleeper') as sub:
+                    subscribe(sub, b'+/+')
+                    send(sub, 0xe0)
+                    assert not sub.recv(1)
+                with connect(mqtt, b'writer', clean=True) as pub:
+                    for topic in names:
+                        publish(pub, topic, topic.ljust(32, b'_'), retain=True)
+                    publish(pub, b'over/budget', b'x', retain=True)
+                    assert metric(broker, 'mqx_retained_bytes') == 512
+                    assert metric(broker, 'mqx_queued_bytes') == 512
+            with server(root, 2, **cfg) as (mqtt, broker):
+                assert metric(broker, 'mqx_db_parked_deliveries') == 16
+                with connect(mqtt, b'sleeper', resume=True) as sub:
+                    for topic in names:
+                        receive(sub, topic, topic.ljust(32, b'_'))
+                    ping(sub)
+                with connect(mqtt, b'sleeper', clean=True) as sub:
+                    ping(sub)
+                with connect(mqtt, b'writer', clean=True) as pub:
+                    for topic in names:
+                        publish(pub, topic, b'', retain=True)
+                    assert metric(broker, 'mqx_retained_bytes') == 0
+                    assert metric(broker, 'mqx_queued_bytes') == 0
+            assert subprocess.check_output([
+                binaries() / 'psql', '-h', root, '-U', 'mqx', '-d', 'postgres', '-XAt',
+                '-c', 'SELECT (SELECT count(*) FROM mqextended.messages) + '
+                      '(SELECT count(*) FROM mqextended.deliveries) + (SELECT count(*) FROM mqextended.journal)',
+            ]).strip() == b'0'
+
 
 def exercise(root):
     if ENGINE != 'postgresql':
@@ -472,6 +564,11 @@ if __name__ == '__main__':
     if ENGINE == 'postgresql':
         with tempfile.TemporaryDirectory(prefix='mqxschema-', dir='/tmp') as directory:
             schema_lifecycle(Path(directory))
+        with tempfile.TemporaryDirectory(prefix='mqxchurn-', dir='/tmp') as directory:
+            churn(Path(directory))
+        with tempfile.TemporaryDirectory(prefix='mqxpressure-', dir='/tmp') as directory:
+            journal_pressure(Path(directory))
+        print('postgresql: demand reads, three fill/drain cycles and journal pressure recovery passed')
     with tempfile.TemporaryDirectory(prefix='mqxdb-', dir='/tmp') as directory:
         exercise(Path(directory))
     print(f'{ENGINE}: write order, takeover, offline replay, QoS 2, will, MQTT rows and restart passed')

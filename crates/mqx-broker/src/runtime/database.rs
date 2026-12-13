@@ -5,6 +5,7 @@ mod driver;
 mod journal;
 use journal::{Cut, MAX_ENTRIES};
 mod projection;
+mod recovery;
 mod schema;
 mod settings;
 use super::*;
@@ -79,6 +80,7 @@ impl Entry {
 enum Request {
     Append(Box<Command>, bool, oneshot::Sender<Option<Applied>>),
     Refresh(oneshot::Sender<()>),
+    ResumeAcl(Arc<str>, oneshot::Sender<()>),
     Coordinator(oneshot::Sender<bool>),
     Visible(i64, oneshot::Sender<bool>),
     Stop(oneshot::Sender<()>),
@@ -95,6 +97,14 @@ struct View {
     machine: RwLock<Machine>,
     // Updated and sampled under the same machine lock as the sparse position.
     applied_count: AtomicI64,
+    projected: AtomicI64,
+    metadata: Mutex<Option<(i64, [[u8; 32]; 4])>>,
+    journal_entries: AtomicU64,
+    journal_bytes: AtomicU64,
+    lagging_entries: AtomicU64,
+    pressure: AtomicBool,
+    pruned: AtomicU64,
+    fetches: AtomicU64,
     members: RwLock<Members>,
 }
 
@@ -172,6 +182,14 @@ impl Database {
         let view = Arc::new(View {
             machine: RwLock::new(machine),
             applied_count: AtomicI64::new(0),
+            projected: AtomicI64::new(0),
+            metadata: Mutex::default(),
+            journal_entries: AtomicU64::default(),
+            journal_bytes: AtomicU64::default(),
+            lagging_entries: AtomicU64::default(),
+            pressure: AtomicBool::default(),
+            pruned: AtomicU64::default(),
+            fetches: AtomicU64::default(),
             members: RwLock::default(),
         });
         let (renew, lease) = watch::channel(None);
@@ -185,7 +203,9 @@ impl Database {
             applied: 0,
             renew: renew.clone(),
         };
-        match timeout(TIMEOUT, worker.initialize()).await {
+        // Schema and routing-index recovery run before there is a lease.
+        // A slow/failed request still has its own driver deadline.
+        match timeout(Duration::from_secs(300), worker.initialize()).await {
             Ok(Ok(())) => (),
             Ok(Err(Error::Broker(error))) => return Err(error),
             Ok(Err(error)) => return Err(io::Error::other(error).into()),
@@ -205,6 +225,20 @@ impl Database {
             applied,
             renew.clone(),
         ));
+        // Registration pins the checkpoint, but replay can take longer than
+        // a lease. Renew independently before catching up, not after it.
+        let recovery = async {
+            worker.refresh().await?;
+            worker.members().await?;
+            worker.sample_journal().await
+        };
+        tokio::select! {
+            result = timeout(Duration::from_secs(300), recovery) => {
+                result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "journal recovery timed out"))?
+                    .map_err(io::Error::other)?;
+            }
+            _ = tasks.join_next() => return Err(io::Error::other(Error::LeaseTimeout).into()),
+        }
         tasks.spawn(projection::run(projection, view.clone(), id));
         tokio::spawn(async move {
             let result = tokio::select! {
@@ -267,6 +301,19 @@ impl Database {
             .filter(|_| self.serving())
     }
 
+    pub(super) fn pressure(&self) -> bool {
+        self.view.pressure.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn storage_metrics(&self, stats: &mut crate::StorageMetrics) {
+        stats.journal_entries = self.view.journal_entries.load(Ordering::Relaxed);
+        stats.journal_bytes = self.view.journal_bytes.load(Ordering::Relaxed);
+        stats.lagging_entries = self.view.lagging_entries.load(Ordering::Relaxed);
+        stats.journal_pruned = self.view.pruned.load(Ordering::Relaxed);
+        stats.demand_rows = self.view.fetches.load(Ordering::Relaxed);
+        stats.journal_pressure = self.pressure();
+    }
+
     pub(super) fn sample(&self, sample: NodeSample) {
         self.view.members.write().unwrap().sample = Some(sample);
     }
@@ -316,6 +363,10 @@ impl Database {
             .await?;
         Ok(applied.expect("ordinary writes do not require the coordinator"))
     }
+    pub(super) async fn resume_acl(&self, id: Arc<str>) -> Result<(), ClusterError> {
+        self.request(|tx| Request::ResumeAcl(id, tx)).await
+    }
+
     pub(super) async fn confirm_coordinator(&self) -> Result<bool, ClusterError> {
         self.request(Request::Coordinator).await
     }
@@ -465,6 +516,7 @@ impl Worker {
         // Pin the MQTT rows and prevent pruning before taking any writer
         // locks. Normal traffic can continue throughout the database load.
         self.client.begin().await?;
+        self.client.recovery_timeout().await?;
         let checkpoint = self.client.load_checkpoint().await?;
         let config = self.view.machine.read().unwrap().config.startup().clone();
         let limits = config.reloadable_limits();
@@ -478,6 +530,7 @@ impl Worker {
             config.retain_available,
             config.check_retain_source,
             config.global_max_clients,
+            config.storage,
             config.sparkplug_aware,
             &config.iot,
         ))?;
@@ -522,6 +575,7 @@ impl Worker {
             self.applied = state.applied as i64;
             self.view.machine.write().unwrap().install(state)?;
             self.view.applied_count.store(count, Ordering::Relaxed);
+            self.view.projected.store(self.applied, Ordering::Release);
         }
         let mut cut = self.register_lane().await?;
         if cut.pos == 0 {
@@ -556,8 +610,6 @@ impl Worker {
             )
             .await?;
         self.client.finish(true).await?;
-        self.refresh().await?;
-        self.members().await?;
         if Instant::now() >= deadline {
             return Err(Error::Fenced);
         }
@@ -659,6 +711,14 @@ impl Worker {
                     }
                     Request::Refresh(reply) => {
                         self.refresh().await?;
+                        let _ = reply.send(());
+                    }
+                    Request::ResumeAcl(id, reply) => {
+                        self.refresh().await?;
+                        let count = self.view.machine.read().unwrap().state.parked_rows(&id);
+                        if count != 0 {
+                            self.load_inbox(&id, count).await?;
+                        }
                         let _ = reply.send(());
                     }
                     Request::Coordinator(reply) => {
@@ -763,6 +823,17 @@ impl Worker {
     // A committed local range is contiguous within its reserved block. Merge
     // it between earlier and later peer rows without fetching our own payloads.
     async fn replay(&mut self, end: Cut, mut local: Option<LocalBatch>) -> ResultDb<bool> {
+        // Only this worker changes residency, never between planning the reads
+        // for an entry and applying it.
+        let through = self.view.projected.swap(0, Ordering::AcqRel);
+        if through > 0 {
+            self.view
+                .machine
+                .write()
+                .unwrap()
+                .state
+                .materialized(through)?;
+        }
         let count = self.view.applied_count.load(Ordering::Relaxed);
         let (base, last) = local.as_ref().map_or((0, 0), |batch| {
             (batch.base, batch.base + batch.entries.len() as i64)
@@ -806,19 +877,19 @@ impl Worker {
                 if pos > last
                     && let Some(batch) = local.take()
                 {
-                    self.apply_local(batch)?;
+                    self.apply_local(batch).await?;
                 }
                 let entry = match &row {
                     driver::Row::Postgres(pg) => rmp_serde::from_slice(pg.try_get(1)?)?,
                     _ => rmp_serde::from_slice(&row.data(1)?)?,
                 };
                 fence |= matches!(&entry,Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
-                let applied = self.apply(pos, entry)?;
+                let applied = self.apply(pos, entry).await?;
                 fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());
             }
         }
         if let Some(batch) = local {
-            self.apply_local(batch)?;
+            self.apply_local(batch).await?;
         }
         if self.applied != end.pos {
             return Err(Error::Gap(self.applied));
@@ -826,9 +897,9 @@ impl Worker {
         Ok(fence)
     }
 
-    fn apply_local(&mut self, batch: LocalBatch) -> ResultDb<()> {
+    async fn apply_local(&mut self, batch: LocalBatch) -> ResultDb<()> {
         for (i, (entry, tx)) in batch.entries.into_iter().enumerate() {
-            let result = self.apply(batch.base + i as i64 + 1, entry)?;
+            let result = self.apply(batch.base + i as i64 + 1, entry).await?;
             let _ = tx.send(result);
         }
         Ok(())
@@ -849,7 +920,14 @@ impl Worker {
         }
         Ok(())
     }
-    fn apply(&mut self, index: i64, entry: Entry) -> ResultDb<Option<Applied>> {
+    async fn apply(&mut self, index: i64, entry: Entry) -> ResultDb<Option<Applied>> {
+        let mut restore = Vec::new();
+        if let Entry::Command(command) = &entry {
+            let plan = self.view.machine.read().unwrap().state.plan_reads(command);
+            if !plan.clients.is_empty() || !plan.messages.is_empty() {
+                restore = self.load_demand(plan).await?;
+            }
+        }
         // The lease task and journal run independently. Do not dispatch
         // effects if a stalled commit returns after the local deadline.
         if self
@@ -877,9 +955,56 @@ impl Worker {
                 None
             }
         };
+        for message in restore {
+            machine.state.exchange_retained(message);
+        }
         self.view.applied_count.fetch_add(1, Ordering::Relaxed);
         self.applied = index;
         Ok(reply)
+    }
+
+    async fn sample_journal(&mut self) -> ResultDb<()> {
+        // A sparse lane position is not an entry count. Measure committed
+        // rows, including any backlog pinned by a peer, not table allocation.
+        let size = match self.client {
+            Driver::Postgres(_) => "COALESCE(SUM(octet_length(data)),0)::bigint",
+            Driver::Mysql(_) => "CAST(COALESCE(SUM(OCTET_LENGTH(data)),0) AS SIGNED)",
+            Driver::Oracle(_) => "COALESCE(SUM(DBMS_LOB.GETLENGTH(data)),0)",
+        };
+        let sql = format!(
+            "SELECT COUNT(*),{size},COUNT(CASE WHEN pos>slowest THEN 1 END)
+            FROM {{db}}journal CROSS JOIN (SELECT MIN(applied) AS slowest FROM {{db}}nodes) peers"
+        );
+        let row = self.client.one(&sql, vec![]).await?;
+        let bytes = row.number(1)? as u64;
+        self.view
+            .journal_entries
+            .store(row.number(0)? as u64, Ordering::Relaxed);
+        self.view.journal_bytes.store(bytes, Ordering::Relaxed);
+        self.view
+            .lagging_entries
+            .store(row.number(2)? as u64, Ordering::Relaxed);
+        let limit = self
+            .view
+            .machine
+            .read()
+            .unwrap()
+            .config
+            .startup()
+            .storage
+            .max_journal_bytes;
+        let was_high = self.view.pressure.load(Ordering::Relaxed);
+        let high = limit != 0 && bytes >= if was_high { limit - limit / 4 } else { limit };
+        if high != was_high {
+            self.view.pressure.store(high, Ordering::Relaxed);
+            tracing::warn!(
+                bytes,
+                limit,
+                high,
+                "shared journal admission pressure changed"
+            );
+        }
+        Ok(())
     }
 
     async fn heartbeat(&mut self) -> ResultDb<()> {
@@ -891,6 +1016,7 @@ impl Worker {
             self.retire(pos, 0, self.now()).await?;
             self.client.finish(true).await?;
         }
-        self.refresh().await
+        self.refresh().await?;
+        self.sample_journal().await
     }
 }

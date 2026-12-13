@@ -30,6 +30,13 @@
         "check_retain_source": {
           "type": "boolean"
         },
+        "max_subscriptions_per_client": { "type": "integer", "minimum": 0 },
+        "global_max_subscriptions": { "type": "integer", "minimum": 0 },
+        "global_max_retained_messages": { "type": "integer", "minimum": 0 },
+        "global_max_retained_bytes": { "type": "integer", "minimum": 0 },
+        "global_max_queued_messages": { "type": "integer", "minimum": 0 },
+        "global_max_queued_bytes": { "type": "integer", "minimum": 0 },
+        "max_journal_bytes": { "type": "integer", "minimum": 0 },
         "global_max_clients": {
           "type": "integer",
           "minimum": 0

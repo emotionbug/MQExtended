@@ -234,6 +234,15 @@ impl Driver {
         }
         Ok(())
     }
+    // Joining and projecting share a cursor lock. A large routing index
+    // must not trip the normal four-second query timeout on a live peer.
+    pub(super) async fn recovery_timeout(&mut self) -> ResultDb<()> {
+        if let Self::Postgres(c) = self {
+            c.batch_execute("SET LOCAL statement_timeout='300s'; SET LOCAL idle_in_transaction_session_timeout='300s'").await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn begin(&mut self) -> ResultDb<()> {
         match self {
             Self::Postgres(c) => {

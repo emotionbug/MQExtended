@@ -121,6 +121,7 @@ impl PersistenceConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerLimits {
     pub global_max_clients: usize,
+    pub storage: mqx_broker::StorageLimits,
     pub global_max_connections: usize,
     /// Linux process RSS threshold in bytes. Zero disables load shedding.
     pub memory_high_watermark: u64,
@@ -316,7 +317,8 @@ impl Default for BrokerLimits {
     // Mosquitto src/conf.c: config__init_reload.
     fn default() -> Self {
         Self {
-            global_max_clients: 0,
+            global_max_clients: 100_000,
+            storage: mqx_broker::StorageLimits::default(),
             global_max_connections: 0,
             max_inflight_messages: 20,
             max_inflight_bytes: 0,
@@ -1163,6 +1165,25 @@ impl Parser {
                 self.config.limits.allow_duplicate_messages = v.boolean()?;
             }
             "global_max_clients" => self.config.limits.global_max_clients = v.nonnegative()?,
+            "max_subscriptions_per_client" => {
+                self.config.limits.storage.max_subscriptions_per_client = v.nonnegative()?
+            }
+            "global_max_subscriptions" => {
+                self.config.limits.storage.global_max_subscriptions = v.nonnegative()?
+            }
+            "global_max_retained_messages" => {
+                self.config.limits.storage.global_max_retained_messages = v.nonnegative()?
+            }
+            "global_max_retained_bytes" => {
+                self.config.limits.storage.global_max_retained_bytes = v.unsigned()?
+            }
+            "global_max_queued_messages" => {
+                self.config.limits.storage.global_max_queued_messages = v.nonnegative()?
+            }
+            "global_max_queued_bytes" => {
+                self.config.limits.storage.global_max_queued_bytes = v.unsigned()?
+            }
+            "max_journal_bytes" => self.config.limits.storage.max_journal_bytes = v.unsigned()?,
             "global_max_connections" => {
                 self.config.limits.global_max_connections = v.nonnegative()?
             }

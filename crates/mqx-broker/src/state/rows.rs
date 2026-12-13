@@ -84,6 +84,12 @@ impl<K: Ord + Clone> Changes<K> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Reads {
+    pub clients: BTreeMap<Arc<str>, usize>,
+    pub messages: BTreeMap<[u8; 32], usize>,
+}
+
 pub(crate) struct SessionRow {
     pub client_id: Arc<str>,
     pub epoch: u64,
@@ -104,6 +110,7 @@ pub(crate) struct FilterRow {
 }
 
 pub(crate) struct Client {
+    pub prefix: usize,
     pub session: SessionRow,
     pub filters: Vec<FilterRow>,
     pub packets: Vec<Packet<'static>>,
@@ -117,6 +124,15 @@ pub(crate) struct Metadata {
 }
 
 impl Session {
+    fn can_park(&self) -> bool {
+        // A live transport, a bridge or an outstanding ACL decision can
+        // consume an inbox without first claiming this client.
+        self.owner.is_none()
+            && self.internal_bridge.is_none()
+            && self.pending.is_empty()
+            && self.publisher.external.is_none()
+    }
+
     fn rows(&self) -> Result<Client, rmp_serde::encode::Error> {
         let attributes = rmp_serde::to_vec(&(
             &self.publisher,
@@ -129,7 +145,9 @@ impl Session {
             self.will_at,
             &self.internal_bridge,
             self.username_verified,
-            self.inbox.as_ref().map(Inbox::cursor),
+            self.inbox
+                .as_ref()
+                .map(|inbox| inbox.cursor(self.can_park())),
         ))?;
         let session = SessionRow {
             client_id: self.publisher.id.clone(),
@@ -177,6 +195,7 @@ impl Session {
             });
         }
         Ok(Client {
+            prefix: self.inbox.as_ref().map_or(0, Inbox::parked_rows),
             session,
             filters,
             packets,
@@ -194,9 +213,143 @@ impl State {
         self.retained.changed.position = position;
     }
 
-    pub(crate) fn materialized(&mut self, position: i64) {
+    pub(crate) fn materialized(&mut self, position: i64) -> Result<(), rmp_serde::encode::Error> {
+        for (id, &at) in &self.sessions.changed.keys {
+            if at <= position
+                && let Some(session) = self.sessions.entries.get_mut(id)
+                && session.can_park()
+                && let Some(inbox) = session.inbox.as_mut()
+            {
+                inbox.park();
+            }
+        }
         self.sessions.changed.forget(position);
-        self.retained.changed.forget(position);
+        let mut changes = std::mem::take(&mut self.retained.changed);
+        for (topic, &at) in &changes.keys {
+            if at <= position {
+                self.retained.park(topic)?;
+            }
+        }
+        changes.forget(position);
+        self.retained.changed = changes;
+        Ok(())
+    }
+
+    pub(crate) fn parked_rows(&self, id: &str) -> usize {
+        self.sessions
+            .get(id)
+            .and_then(|s| s.inbox.as_ref())
+            .map_or(0, Inbox::parked_rows)
+    }
+
+    pub(crate) fn thaw(&mut self, id: &str, prefix: Inbox) -> Result<(), ClusterError> {
+        self.sessions
+            .entries
+            .get_mut(id)
+            .and_then(|s| s.inbox.as_mut())
+            .ok_or_else(|| invalid("missing offline session"))?
+            .thaw(prefix)
+    }
+
+    pub(crate) fn exchange_retained(&mut self, value: Arc<Message>) -> Option<Arc<Message>> {
+        self.retained.swap_body(value)
+    }
+
+    pub(crate) fn plan_reads(&self, command: &Command) -> Reads {
+        let mut reads = Reads::default();
+        let mut claim = |request: &Claim| {
+            let id = &request.publisher.id;
+            let count = self.parked_rows(id);
+            if !request.clean_start
+                && count != 0
+                && self.sessions[id].expires.is_none_or(|at| at > request.now)
+            {
+                reads.clients.insert(id.clone(), count);
+            }
+        };
+        let mut retained = |msg: &Arc<Message>| {
+            if let Some((key, size)) = msg.publication_id.stored.as_deref() {
+                reads.messages.insert(*key, *size);
+            }
+            true
+        };
+        let mut act = |lease: &Lease, operation: &Operation| {
+            let (filters, now, root) = match operation {
+                Operation::Subscribe(filters, now) => (
+                    filters,
+                    now,
+                    self.sessions
+                        .get(&lease.id)
+                        .is_none_or(|s| s.internal_bridge.is_none()),
+                ),
+                Operation::BridgePrepare { filters, now, .. } => (filters, now, false),
+                _ => return,
+            };
+            for request in filters {
+                if request.retain_handling != 2
+                    && let Some((None, path)) = split_filter(&request.filter)
+                    && validate_topic_filter(path).is_ok()
+                {
+                    self.retained.inspect(
+                        path,
+                        *now,
+                        root,
+                        self.config.retain_max_age,
+                        |id| self.sessions.contains_key(id),
+                        &mut retained,
+                    );
+                }
+            }
+        };
+        match command {
+            Command::Claim { request, .. } => claim(request),
+            Command::Act(lease, op) => act(lease, op),
+            Command::Batch(batch) | Command::EagerBatch(batch) => {
+                for entry in batch {
+                    match entry {
+                        BatchEntry::Claim { request, .. } => claim(request),
+                        BatchEntry::Act(entry) => {
+                            for op in &entry.operations {
+                                act(&entry.lease, op);
+                            }
+                        }
+                    }
+                }
+            }
+            Command::AdvanceClock { now, .. } | Command::Expire(now)
+                if self.queue_expiry.at.is_some_and(|at| at <= *now) =>
+            {
+                for (_, id) in self
+                    .queue_expiry
+                    .deadlines
+                    .iter()
+                    .take_while(|(at, _)| at <= now)
+                    .take(QUEUE_SWEEP_BATCH)
+                {
+                    let count = self.parked_rows(id);
+                    if count != 0 {
+                        reads.clients.insert(id.clone(), count);
+                    }
+                }
+            }
+            Command::Iot(r, _) | Command::IotAuthorizerPublish(r, _)
+                if r.action == "GetRetainedMessage" =>
+            {
+                if let Some(message) = self
+                    .retained
+                    .get(&r.path.get(1..).unwrap_or_default().join("/"))
+                    && !Retained::expired(
+                        message,
+                        Duration::from_secs(r.now),
+                        self.config.retain_max_age,
+                    )
+                {
+                    retained(message);
+                }
+            }
+            _ => (),
+        }
+        reads
     }
 
     pub(crate) fn changed_clients(&self, after: i64) -> impl Iterator<Item = ChangedClient<'_>> {

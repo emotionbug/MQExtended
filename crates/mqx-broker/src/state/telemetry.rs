@@ -80,6 +80,23 @@ impl<'a> Store<'a> {
 }
 
 impl State {
+    pub(crate) fn storage_metrics(&self) -> crate::StorageMetrics {
+        crate::StorageMetrics {
+            retained_bytes: self.retained.bytes() as u64,
+            queued_messages: self.queue_expiry.messages as u64,
+            queued_bytes: self.queue_expiry.bytes,
+            parked_deliveries: self
+                .sessions
+                .values()
+                .filter_map(|s| s.inbox.as_ref())
+                .map(|inbox| inbox.parked_rows() as u64)
+                .sum(),
+            session_expirations: self.session_expirations,
+            retained_expirations: self.retained_expirations,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn gauges(&self, values: &mut Values) {
         values.set(Metric::Sessions, self.sessions.len() as i64);
         values.set(Metric::SharedSubscriptions, self.subscriptions[1] as i64);
@@ -104,6 +121,12 @@ impl State {
         let mut store = Store::with_retained(&self.retained);
         self.visit_persistent_store(&mut store);
         let (mut count, mut bytes) = store.totals();
+        // A parked inbox has no live Message pointers to visit.
+        for inbox in self.sessions.values().filter_map(|s| s.inbox.as_ref()) {
+            let (rows, size) = inbox.parked_usage();
+            count += rows as i64;
+            bytes += size as i64;
+        }
         if self.config.retain_available {
             let startup = startup && self.sys.wall.is_none();
             let uptime = if startup { 0 } else { self.sys.uptime(now) };

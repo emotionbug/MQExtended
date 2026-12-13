@@ -4,6 +4,39 @@ use super::*;
 use crate::ClusterError;
 
 impl Retained {
+    fn slot_mut(&mut self, topic: &str) -> Option<&mut Arc<Message>> {
+        let mut branch = if topic.starts_with('$') {
+            &mut self.dollar
+        } else {
+            &mut self.ordinary
+        };
+        for level in topic.split('/') {
+            branch = branch.children.as_mut()?.get_mut(level)?;
+        }
+        branch.message.as_mut()
+    }
+
+    pub(crate) fn swap_body(&mut self, value: Arc<Message>) -> Option<Arc<Message>> {
+        let slot = self.slot_mut(&value.topic)?;
+        if slot.publication_id.value != value.publication_id.value {
+            return None;
+        }
+        Some(std::mem::replace(slot, value))
+    }
+
+    pub(crate) fn park(&mut self, topic: &str) -> Result<(), rmp_serde::encode::Error> {
+        if !topic.starts_with("$SYS/")
+            && let Some(slot) = self.slot_mut(topic)
+            && slot.publication_id.stored.is_none()
+        {
+            let key = slot.sql_key(&slot.sql_attributes()?);
+            let value = Arc::make_mut(slot);
+            value.publication_id.stored = Some(Box::new((key, value.payload.len())));
+            value.payload = Default::default();
+            value.properties = Vec::new();
+        }
+        Ok(())
+    }
     pub(crate) fn ordered(&self, topic: &str) -> Option<(Vec<u64>, Arc<Message>)> {
         let mut branch = self.root(topic);
         let mut path = Vec::new();
@@ -22,7 +55,7 @@ impl Retained {
         message: &Arc<Message>,
     ) -> Result<(), ClusterError> {
         let invalid = || ClusterError::Restore("invalid retained topic order".into());
-        if message.payload.is_empty() || path.len() != message.topic.split('/').count() {
+        if message.payload_len() == 0 || path.len() != message.topic.split('/').count() {
             return Err(invalid());
         }
         self.store(message);

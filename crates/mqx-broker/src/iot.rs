@@ -537,7 +537,7 @@ pub(crate) fn list_retained(
             json!({
                 "topic": message.topic,
                 "qos": message.qos as u8,
-                "payloadSize": message.payload.len(),
+                "payloadSize": message.payload_len(),
                 "lastModifiedTime": last_modified(message),
             })
         })

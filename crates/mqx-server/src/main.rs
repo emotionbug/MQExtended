@@ -425,6 +425,34 @@ fn startup_only_changes(running: &ServerConfig, fresh: &ServerConfig) -> Vec<&'s
             old.global_max_clients != new.global_max_clients,
         ),
         (
+            "max_subscriptions_per_client",
+            old.storage.max_subscriptions_per_client != new.storage.max_subscriptions_per_client,
+        ),
+        (
+            "global_max_subscriptions",
+            old.storage.global_max_subscriptions != new.storage.global_max_subscriptions,
+        ),
+        (
+            "global_max_retained_messages",
+            old.storage.global_max_retained_messages != new.storage.global_max_retained_messages,
+        ),
+        (
+            "global_max_retained_bytes",
+            old.storage.global_max_retained_bytes != new.storage.global_max_retained_bytes,
+        ),
+        (
+            "global_max_queued_messages",
+            old.storage.global_max_queued_messages != new.storage.global_max_queued_messages,
+        ),
+        (
+            "global_max_queued_bytes",
+            old.storage.global_max_queued_bytes != new.storage.global_max_queued_bytes,
+        ),
+        (
+            "max_journal_bytes",
+            old.storage.max_journal_bytes != new.storage.max_journal_bytes,
+        ),
+        (
             "global_max_connections",
             old.global_max_connections != new.global_max_connections,
         ),
@@ -777,6 +805,7 @@ async fn serve_broker(
             .map_err(|error| ServerError::Listen(Box::new(error)))?;
         if let Some(persistence) = &persistence {
             persistence.restore(&broker, &config).await?;
+            broker.reconcile_local_bridges(config.bridges.iter().map(|b| b.name.as_str()));
         }
         (broker, server)
     };
@@ -1077,6 +1106,7 @@ fn broker_config(config: &ServerConfig) -> BrokerConfig {
         // Mosquitto's net__socket_accept does; the broker must not count them again.
         global_max_connections: 0,
         global_max_clients: limits.global_max_clients,
+        storage: limits.storage,
         connection_messages: config.log.connection_messages,
         sparkplug_aware: config.sparkplug_aware,
         iot: None,

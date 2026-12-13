@@ -377,7 +377,9 @@ impl State {
                 return R::NOT_AUTHORIZED;
             }
         }
-        if !self.ingest_iot_rules(&message, context, effects) {
+        if (message.retain && !self.retained_fits(&message.topic, message.payload.len()))
+            || !self.ingest_iot_rules(&message, context, effects)
+        {
             return R::QUOTA_EXCEEDED;
         }
         if ingest {

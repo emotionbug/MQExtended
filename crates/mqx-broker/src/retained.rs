@@ -119,12 +119,12 @@ struct Totals {
 impl Totals {
     fn add(&mut self, message: &Message) {
         self.count += 1;
-        self.bytes += message.payload.len() as i64;
+        self.bytes += message.payload_len() as i64;
     }
 
     fn remove(&mut self, message: &Message) {
         self.count -= 1;
-        self.bytes -= message.payload.len() as i64;
+        self.bytes -= message.payload_len() as i64;
     }
 }
 
@@ -231,7 +231,7 @@ impl Retained {
     }
 
     pub(crate) fn store(&mut self, message: &Arc<Message>) {
-        if message.payload.is_empty() {
+        if message.payload_len() == 0 {
             // retain.c: retain__store creates a hierarchy even for an absent
             // tombstone. Only live messages should keep a topic path here.
             self.clear_existing(message);
@@ -440,7 +440,7 @@ impl Branch {
     ) {
         let Some(level) = levels.next() else {
             if let Some(previous) = self.message.replace(message.clone()) {
-                totals.bytes += message.payload.len() as i64 - previous.payload.len() as i64;
+                totals.bytes += message.payload_len() as i64 - previous.payload_len() as i64;
             } else {
                 totals.add(message);
             }

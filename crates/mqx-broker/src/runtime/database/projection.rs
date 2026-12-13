@@ -6,12 +6,11 @@ use super::{
     driver::{Param, Row},
 };
 use crate::{
-    inbox::{Message, rows::Packet},
-    state::rows::{Client, FilterRow, Metadata, SessionRow},
+    inbox::Message,
+    state::rows::{Client, Metadata},
 };
 use Param::{Data, Int, Key, Label, Text};
-use mqx_codec::{PacketId, QoS};
-use openssl::sha::{Sha256, sha256};
+use openssl::sha::sha256;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -23,20 +22,6 @@ const BATCH: usize = 128;
 struct Publication {
     message: Arc<Message>,
     attributes: Vec<u8>,
-}
-
-impl Publication {
-    fn key(&self) -> Digest {
-        let mut hash = Sha256::new();
-        let msg = &self.message;
-        hash.update(&[msg.qos as u8, u8::from(msg.retain)]);
-        hash.update(&(msg.topic.len() as u64).to_be_bytes());
-        hash.update(msg.topic.as_bytes());
-        hash.update(&(self.attributes.len() as u64).to_be_bytes());
-        hash.update(&self.attributes);
-        hash.update(&msg.payload);
-        hash.finish()
-    }
 }
 
 // A client header is independent of its subscriptions and its inbox. Never
@@ -115,19 +100,18 @@ impl Changes {
         if let Some(key) = self.seen.get(&ptr) {
             return Ok(*key);
         }
-        let id = message.publication_id.get().ok_or(Error::BadRow)?;
-        let attributes = rmp_serde::to_vec(&(
-            id,
-            &message.source,
-            &message.properties,
-            message.expires,
-            message.broker_expires,
-        ))?;
+        if let Some((key, _)) = message.publication_id.stored.as_deref() {
+            return Ok(*key);
+        }
+        if message.publication_id.value.get().is_none() {
+            return Err(Error::BadRow);
+        }
+        let attributes = message.sql_attributes()?;
+        let key = message.sql_key(&attributes);
         let publication = Publication {
             message,
             attributes,
         };
-        let key = publication.key();
         self.messages.entry(key).or_insert(publication);
         self.seen.insert(ptr, key);
         Ok(key)
@@ -143,7 +127,7 @@ impl Changes {
             return Ok(());
         };
         let s = client.session;
-        let count = client.packets.len() as i64;
+        let count = (client.prefix + client.packets.len()) as i64;
         let header = [
             Key(Some(key)),
             Int(s.epoch as i64),
@@ -186,13 +170,19 @@ impl Changes {
         // Use sparse, ordered slots, not Vec indices. A PUBACK removing the
         // front packet must not renumber every other queued delivery. Reuse
         // slots left to right, including repeated copies of a publication.
+        // The materialized, disconnected prefix is immutable. Only compare
+        // the in-memory tail against appends from previous projection passes.
+        let mut next = 0;
+        for _ in 0..client.prefix {
+            let (seq, _) = old.packets.pop_first().ok_or(Error::BadRow)?;
+            next = seq.checked_add(1).ok_or(Error::BadRow)?;
+        }
         let slots = old
             .packets
             .iter()
             .map(|(&n, (msg, _))| (*msg, n))
             .collect::<BTreeSet<_>>();
         let last = old.packets.last_key_value().map_or(-1, |(&n, _)| n);
-        let mut next = 0;
         for packet in client.packets {
             let message = packet.message.map(|msg| self.intern(msg)).transpose()?;
             let seq = match slots.range((message, next)..).next() {
@@ -245,14 +235,6 @@ impl Row {
             }
         }
         Ok(true)
-    }
-}
-fn qos(n: i64) -> ResultDb<QoS> {
-    match n {
-        0 => Ok(QoS::AtMostOnce),
-        1 => Ok(QoS::AtLeastOnce),
-        2 => Ok(QoS::ExactlyOnce),
-        _ => Err(Error::BadRow),
     }
 }
 
@@ -459,7 +441,12 @@ impl Driver {
         Ok(clients)
     }
 
-    async fn changes(&mut self, capture: Capture, through: i64) -> ResultDb<()> {
+    async fn changes(
+        &mut self,
+        capture: Capture,
+        through: i64,
+        prior: Option<[Digest; 4]>,
+    ) -> ResultDb<[Digest; 4]> {
         let Capture {
             position: pos,
             applied_count,
@@ -584,109 +571,29 @@ impl Driver {
                 AND NOT EXISTS (SELECT 1 FROM {{db}}deliveries d WHERE d.message_key={{db}}messages.message_key)
                 AND NOT EXISTS (SELECT 1 FROM {{db}}retained_messages r WHERE r.message_key={{db}}messages.message_key)"), bind_keys(batch)).await?;
         }
-        self.exec("UPDATE {db}mqtt_state SET applied=?,applied_count=?,runtime_data=?,security_data=?,telemetry_data=?,iot_data=? WHERE singleton=1",
-            vec![Int(pos), Int(applied_count), Data(Some(metadata.runtime)), Data(Some(metadata.security)),
-                Data(Some(metadata.telemetry)), Data(Some(metadata.iot))]).await?;
-        Ok(())
-    }
-    async fn load_rows(&mut self, pos: u64, mut meta: Row) -> ResultDb<State> {
-        let mut state = State::default();
-        let mut clients = HashMap::new();
-        for mut row in self.query("SELECT client_key,client_id,epoch,owner_node,persistent,expires_at,delivery_count,attributes FROM {db}sessions", vec![]).await? {
-            let key = row.key(0)?;
-            let client_id: Arc<str> = row.text(1)?.into();
-            if sha256(client_id.as_bytes()) != key { return Err(Error::BadRow); }
-            clients.insert(key, (client_id.clone(), row.number(6)?, 0i64));
-            state.load_session(SessionRow {
-                client_id, epoch: row.number(2)? as u64, owner_node: row.number(3)? as u64,
-                persistent: row.number(4)? != 0, expires_at: row.number(5)? as u64, attributes: row.data(7)?,
-            })?;
-        }
-        for mut row in self.query("SELECT client_key,topic_filter,sub_order,qos,bridge,no_local,retain_as_published,identifier FROM {db}subscriptions", vec![]).await? {
-            let (client, _, _) = clients.get(&row.key(0)?).ok_or(Error::BadRow)?;
-            state.load_filter(client, FilterRow {
-                filter: row.text(1)?.into(), order: row.number(2)? as u64, qos: qos(row.number(3)?)?,
-                bridge: row.number(4)? != 0, no_local: row.number(5)? != 0, retain_as_published: row.number(6)? != 0,
-                identifier: row.number(7)?.try_into().map_err(|_| Error::BadRow)?,
-            })?;
-        }
-        let mut messages = HashMap::new();
-        for mut row in self
-            .query(
-                "SELECT message_key,topic,qos,retain_flag,payload,attributes FROM {db}messages",
-                vec![],
-            )
-            .await?
+        let mut update = String::from("UPDATE {db}mqtt_state SET applied=?,applied_count=?");
+        let mut params = vec![Int(pos), Int(applied_count)];
+        let mut hashes = [[0; 32]; 4];
+        for (i, (column, data)) in [
+            ("runtime_data", metadata.runtime),
+            ("security_data", metadata.security),
+            ("telemetry_data", metadata.telemetry),
+            ("iot_data", metadata.iot),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let key = row.key(0)?;
-            let attributes = row.data(5)?;
-            let (id, source, properties, expires, broker_expires): (u64, _, _, _, _) =
-                rmp_serde::from_slice(&attributes)?;
-            let message = Arc::new(Message {
-                publication_id: id.into(),
-                source,
-                topic: row.text(1)?.into(),
-                qos: qos(row.number(2)?)?,
-                retain: row.number(3)? != 0,
-                payload: row.data(4)?.into(),
-                properties,
-                expires,
-                broker_expires,
-            });
-            let publication = Publication {
-                message,
-                attributes,
-            };
-            if publication.key() != key {
-                return Err(Error::BadRow);
+            hashes[i] = sha256(&data);
+            if prior.as_ref().is_none_or(|old| old[i] != hashes[i]) {
+                update.push(',');
+                update.push_str(column);
+                update.push_str("=?");
+                params.push(Data(Some(data)));
             }
-            messages.insert(key, publication.message);
         }
-        for mut row in self.query("SELECT client_key,seq_no,queue_kind,packet_id,qos,phase,duplicate_flag,message_key,attributes FROM {db}deliveries ORDER BY client_key,seq_no", vec![]).await? {
-            let (client, _, next) = clients.get_mut(&row.key(0)?).ok_or(Error::BadRow)?;
-            if row.number(1)? < 0 { return Err(Error::BadRow); }
-            *next += 1;
-            let message = row.bytes(7)?.map(|key| messages.get(key.as_slice()).cloned().ok_or(Error::BadRow)).transpose()?;
-            let id = PacketId::new(row.number(3)?.try_into().map_err(|_| Error::BadRow)?);
-            state.load_packet(client, Packet {
-                kind: &row.text(2)?, id, qos: qos(row.number(4)?)?, phase: &row.text(5)?,
-                duplicate: row.number(6)? != 0, message, attributes: row.data(8)?,
-            })?;
-        }
-        if clients.values().any(|(_, expected, next)| expected != next) {
-            return Err(Error::BadRow);
-        }
-        let mut retained = Vec::new();
-        for mut row in self
-            .query(
-                "SELECT topic_key,topic,message_key,path_order FROM {db}retained_messages",
-                vec![],
-            )
-            .await?
-        {
-            let message = messages.get(&row.key(2)?).ok_or(Error::BadRow)?;
-            if row.key(0)? != sha256(message.topic.as_bytes())
-                || row.text(1)? != message.topic.as_ref()
-            {
-                return Err(Error::BadRow);
-            }
-            let path: Vec<u64> = rmp_serde::from_slice(&row.data(3)?)?;
-            retained.push((path, message));
-        }
-        retained.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (path, message) in retained {
-            state.load_retained(&path, message)?;
-        }
-        state.load_metadata(
-            pos,
-            Metadata {
-                runtime: meta.data(1)?,
-                security: meta.data(2)?,
-                telemetry: meta.data(3)?,
-                iot: meta.data(4)?,
-            },
-        )?;
-        Ok(state)
+        update.push_str(" WHERE singleton=1");
+        self.exec(&update, params).await?;
+        Ok(hashes)
     }
 
     pub(super) async fn load_checkpoint(&mut self) -> ResultDb<Option<(State, i64)>> {
@@ -742,24 +649,88 @@ impl Driver {
 
     async fn lock_cursor(&mut self) -> ResultDb<i64> {
         self.begin().await?;
+        self.recovery_timeout().await?;
         self.cursor(true).await
     }
 
     async fn project(&mut self, view: &Arc<View>, through: i64) -> ResultDb<()> {
+        use std::sync::atomic::Ordering;
         let source = view.clone();
         let capture =
             tokio::task::spawn_blocking(move || Capture::read(&source, through)).await??;
         let mut position = through;
+        let mut saved = None;
         if let Some(capture) = capture {
             position = capture.position;
-            self.changes(capture, through).await?;
+            // A peer can still be reading the old offline queue or retained
+            // value to apply this command. Its applied cursor is the read pin.
+            // Never wait for a peer while holding the checkpoint lock.
+            let owner = view.machine.read().unwrap().owner;
+            let deadline = tokio::time::Instant::now() + super::HEARTBEAT * 2;
+            while self
+                .one(
+                    "SELECT COUNT(*) FROM {db}nodes WHERE applied<? AND (id<>? OR token<>?)",
+                    vec![
+                        Int(position),
+                        Int(owner.node as i64),
+                        Param::Token(owner.incarnation),
+                    ],
+                )
+                .await?
+                .number(0)?
+                != 0
+            {
+                self.finish(false).await?;
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(position, "MQTT checkpoint waiting for a slow broker");
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if self.lock_cursor().await? != through {
+                    self.finish(false).await?;
+                    return Ok(());
+                }
+            }
+            let prior = view
+                .metadata
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(at, _)| *at == through)
+                .map(|(_, hashes)| *hashes);
+            saved = Some((position, self.changes(capture, through, prior).await?));
         }
-        // A lagging broker still needs the original command's effects. Never
-        // remove commands beyond this transaction's captured state.
-        self.exec("DELETE FROM {db}journal WHERE pos<=? AND pos<=COALESCE((SELECT MIN(applied) FROM {db}nodes),?)",
-            vec![Int(position),Int(position)]).await?;
+        // Bound each delete statement. Never use elapsed time or a position
+        // difference as a count: journal positions are sparse.
+        let safe = self
+            .one(
+                "SELECT COALESCE(MIN(applied),?) FROM {db}nodes",
+                vec![Int(position)],
+            )
+            .await?
+            .number(0)?
+            .min(position);
+        let delete = match self {
+            Self::Postgres(_) => {
+                "DELETE FROM {db}journal WHERE pos IN (SELECT pos FROM {db}journal WHERE pos<=? ORDER BY pos LIMIT 4096)"
+            }
+            Self::Mysql(_) => "DELETE FROM {db}journal WHERE pos<=? ORDER BY pos LIMIT 4096",
+            Self::Oracle(_) => "DELETE FROM {db}journal WHERE pos<=? AND ROWNUM<=4096",
+        };
+        let mut removed = self.exec(delete, vec![Int(safe)]).await?;
         self.finish(true).await?;
-        view.machine.write().unwrap().state.materialized(position);
+        if let Some(saved) = saved {
+            *view.metadata.lock().unwrap() = Some(saved);
+        }
+        view.projected.store(position, Ordering::Release);
+        view.pruned.fetch_add(removed, Ordering::Relaxed);
+        // The safe prefix cannot grow new readers. Drain it in separate
+        // transactions without monopolizing the cursor lock during a join.
+        while removed == 4096 {
+            removed = self.exec(delete, vec![Int(safe)]).await?;
+            self.flush_oracle().await?;
+            view.pruned.fetch_add(removed, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -783,7 +754,8 @@ pub(super) async fn run(
             client.project(&view, through).await?;
         } else {
             let through = client.cursor(false).await?;
-            view.machine.write().unwrap().state.materialized(through);
+            view.projected
+                .store(through, std::sync::atomic::Ordering::Release);
         }
     }
 }

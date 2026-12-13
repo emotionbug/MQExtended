@@ -54,6 +54,14 @@ impl Broker {
         Ok(())
     }
 
+    pub fn storage_metrics(&self) -> crate::StorageMetrics {
+        let mut stats = self.read_state(State::storage_metrics);
+        if let Some(db) = self.database() {
+            db.storage_metrics(&mut stats);
+        }
+        stats
+    }
+
     pub fn metrics(&self) -> BrokerMetrics {
         let mut values = self.0.traffic.snapshot();
         self.read_state(|state| state.gauges(&mut values));

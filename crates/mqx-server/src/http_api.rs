@@ -219,7 +219,7 @@ impl HttpApi {
                 api_response(data)
             }
             "/api/v1/mqx/ready" => health_response(
-                !broker.memory_pressure() && ready(),
+                !broker.admission_paused() && ready(),
                 "ready\n",
                 "not ready\n",
             ),
@@ -348,6 +348,7 @@ fn cluster_status(broker: &Broker) -> serde_json::Value {
 
 async fn prometheus(broker: &Broker) -> String {
     let stats = broker.metrics();
+    let storage = broker.storage_metrics();
     let mut body = String::new();
     for (metric, kind, value) in [
         ("connections", "gauge", stats.connections),
@@ -366,6 +367,23 @@ async fn prometheus(broker: &Broker) -> String {
     ] {
         writeln!(body, "# TYPE mqx_{metric} {kind}\nmqx_{metric} {value}").unwrap();
     }
+    for (metric, kind, value) in [
+        ("retained_bytes", "gauge", storage.retained_bytes),
+        ("queued_messages", "gauge", storage.queued_messages),
+        ("queued_bytes", "gauge", storage.queued_bytes),
+        (
+            "sessions_expired_total",
+            "counter",
+            storage.session_expirations,
+        ),
+        (
+            "retained_expired_total",
+            "counter",
+            storage.retained_expirations,
+        ),
+    ] {
+        writeln!(body, "# TYPE mqx_{metric} {kind}\nmqx_{metric} {value}").unwrap();
+    }
     if let Some(offset) = broker.cluster_clock_offset_seconds() {
         let name = "mqx_cluster_clock_offset_seconds";
         writeln!(body, "# TYPE {name} gauge\n{name} {offset}").unwrap();
@@ -375,8 +393,19 @@ async fn prometheus(broker: &Broker) -> String {
         for (name, value) in [
             ("connected", u64::from(connected)),
             ("apply_index", applied),
+            ("journal_entries", storage.journal_entries),
+            ("journal_bytes", storage.journal_bytes),
+            ("journal_lag_entries", storage.lagging_entries),
+            ("journal_pressure", u64::from(storage.journal_pressure)),
+            ("parked_deliveries", storage.parked_deliveries),
         ] {
             writeln!(body, "# TYPE mqx_db_{name} gauge\nmqx_db_{name} {value}").unwrap();
+        }
+        for (name, value) in [
+            ("journal_pruned_total", storage.journal_pruned),
+            ("demand_rows_total", storage.demand_rows),
+        ] {
+            writeln!(body, "# TYPE mqx_db_{name} counter\nmqx_db_{name} {value}").unwrap();
         }
         write_histogram(
             &mut body,

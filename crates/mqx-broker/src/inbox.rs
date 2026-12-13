@@ -34,7 +34,7 @@ pub(crate) struct Message {
     // SQL identity distinguishes independent equal publications from fan-out.
     // It is local to the database, not part of the MQTT or standalone format.
     #[serde(skip)]
-    pub(crate) publication_id: std::sync::OnceLock<u64>,
+    pub(crate) publication_id: rows::PublicationId,
     pub(crate) source: Publisher,
     pub(crate) topic: Box<str>,
     pub(crate) payload: Bytes,
@@ -48,7 +48,7 @@ pub(crate) struct Message {
 
 impl Message {
     pub(crate) fn identify(&self, last: &mut u64) {
-        self.publication_id.get_or_init(|| {
+        self.publication_id.value.get_or_init(|| {
             *last += 1;
             *last
         });
@@ -366,7 +366,7 @@ impl QueuePositions {
 
 // Consecutive occupied packet IDs are one run, so wrapping past a stalled
 // inbox doesn't probe every MID while holding the broker state lock.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MidRuns {
     ranges: BTreeMap<u16, u16>,
     // Mosquitto's database can contain repeated outgoing IDs after wrap.
@@ -461,6 +461,8 @@ pub(crate) struct Inbox {
     payloadless: usize,
     expiry: Option<Duration>,
     bridge_mids: BTreeSet<PacketId>,
+    #[serde(skip)]
+    parked: Option<Box<rows::Parked>>,
     #[serde(skip)]
     occupied_mids: MidRuns,
     #[serde(skip)]
@@ -658,6 +660,9 @@ impl Inbox {
     }
 
     pub(crate) fn restore_mids(&mut self) {
+        if self.parked.is_some() {
+            return;
+        }
         self.occupied_mids = MidRuns::default();
         for id in self
             .in_flight
@@ -679,12 +684,14 @@ impl Inbox {
     }
 
     pub(crate) fn next_expiry(&self) -> Option<Duration> {
-        (self.in_flight.len() + self.queued.len() + self.incoming.len() > self.payloadless)
+        (self.parked.as_ref().is_some_and(|p| p.has_payload)
+            || self.in_flight.len() + self.queued.len() + self.incoming.len() > self.payloadless)
             .then_some(self.expiry)
             .flatten()
     }
 
     pub(crate) fn expire(&mut self, now: Duration) -> u64 {
+        debug_assert!(self.parked.is_none());
         let mut expired = 0;
         let mut expiry = None;
         let mut index = 0;
@@ -925,12 +932,6 @@ impl Inbox {
     // last admitted packet can cross the configured byte limit.
     fn flight_available(&self, qos: QoS, config: &BrokerConfig) -> bool {
         if qos == QoS::AtMostOnce {
-            if self.send_maximum(config) == 0 && config.max_inflight_bytes == 0 {
-                return true;
-            }
-            if config.max_queued_messages == 0 && config.max_inflight_bytes == 0 {
-                return true;
-            }
             return below(
                 self.flight_stats.count - self.next_unsent,
                 config.max_queued_messages,
@@ -967,10 +968,12 @@ impl Inbox {
         let extra_count = if online { self.send_maximum(config) } else { 0 };
         let extra_bytes = if online { config.max_inflight_bytes } else { 0 };
         below(
-            self.queue_stats.count.saturating_sub(extra_count),
+            (self.queue_stats.count + self.parked.as_ref().map_or(0, |p| p.queued))
+                .saturating_sub(extra_count),
             config.max_queued_messages,
         ) && below(
-            self.queue_stats.bytes.saturating_sub(extra_bytes),
+            (self.queue_stats.bytes + self.parked.as_ref().map_or(0, |p| p.queued_bytes))
+                .saturating_sub(extra_bytes),
             config.max_queued_bytes,
         )
     }
@@ -1499,6 +1502,12 @@ impl Inbox {
         } else {
             Receive::Quota
         }
+    }
+
+    pub(crate) fn incoming_bytes_for(&self, id: PacketId) -> Option<usize> {
+        self.incoming
+            .get(&id)
+            .map(|entry| entry.message.as_ref().map_or(0, |m| m.payload.len()))
     }
 
     // A QoS 1 PUBLISH is immediately acknowledged and has no incoming

@@ -517,6 +517,10 @@ pub(crate) struct State {
     #[serde(skip)]
     dollar_roots: BTreeMap<Arc<str>, usize>,
     retain_sweep: Option<Duration>,
+    #[serde(skip)]
+    session_expirations: u64,
+    #[serde(skip)]
+    retained_expirations: u64,
     pub(crate) sys: Sampler,
     sys_counters: Values,
     #[serde(skip)]
@@ -543,8 +547,17 @@ pub(crate) struct State {
     iot_authorizers: Option<Box<iot_authorizer::Grants>>,
 }
 
+// Limit the number of SQL inboxes a maintenance tick can bring back at once.
+const QUEUE_SWEEP_BATCH: usize = 32;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct QueueExpiry {
+    #[serde(skip)]
+    usage: BTreeMap<Arc<str>, (usize, u64)>,
+    #[serde(skip)]
+    messages: usize,
+    #[serde(skip)]
+    bytes: u64,
     #[serde(skip)]
     sessions: BTreeMap<Arc<str>, Duration>,
     #[serde(skip)]
@@ -553,8 +566,31 @@ struct QueueExpiry {
 }
 
 impl QueueExpiry {
+    fn accepts(&self, config: &BrokerConfig, size: usize) -> bool {
+        let limits = config.storage;
+        (limits.global_max_queued_messages == 0
+            || self.messages < limits.global_max_queued_messages)
+            && (limits.global_max_queued_bytes == 0
+                || self.bytes.saturating_add(size as u64) <= limits.global_max_queued_bytes)
+    }
+
     fn update(&mut self, session: &Session) {
         let id = &session.publisher.id;
+        let (count, bytes) = session.inbox.as_ref().map_or((0, 0), Inbox::stored_usage);
+        let usage = (
+            count + session.pending.len(),
+            bytes + session.pending_bytes as u64,
+        );
+        let old = self.usage.get(id).copied().unwrap_or_default();
+        if usage != old {
+            self.messages = self.messages - old.0 + usage.0;
+            self.bytes = self.bytes - old.1 + usage.1;
+            if usage.0 == 0 {
+                self.usage.remove(id);
+            } else {
+                self.usage.insert(id.clone(), usage);
+            }
+        }
         let at = session
             .inbox
             .as_ref()
@@ -574,11 +610,19 @@ impl QueueExpiry {
             let tick = queue_expiry_tick(at);
             self.at = Some(self.at.map_or(tick, |previous| previous.min(tick)));
         } else {
-            self.remove(id);
+            self.unschedule(id);
         }
     }
 
     fn remove(&mut self, id: &str) {
+        if let Some((count, bytes)) = self.usage.remove(id) {
+            self.messages -= count;
+            self.bytes -= bytes;
+        }
+        self.unschedule(id);
+    }
+
+    fn unschedule(&mut self, id: &str) {
         if let Some((id, at)) = self.sessions.remove_entry(id) {
             let removed = self.deadlines.remove(&(at, id));
             debug_assert!(removed, "scheduled session must have a deadline");
@@ -591,7 +635,9 @@ impl QueueExpiry {
     fn take_due(&mut self, now: Duration) -> BTreeSet<Arc<str>> {
         // Process due sessions in client ID order, as in the full sweep.
         let mut due = BTreeSet::new();
-        while self.deadlines.first().is_some_and(|(at, _)| *at <= now) {
+        while due.len() < QUEUE_SWEEP_BATCH
+            && self.deadlines.first().is_some_and(|(at, _)| *at <= now)
+        {
             let Some((at, id)) = self.deadlines.pop_first() else {
                 debug_assert!(false, "due deadline must still be present");
                 break;
@@ -603,7 +649,13 @@ impl QueueExpiry {
                 debug_assert!(false, "deadline must match its tracked session");
             }
         }
-        self.at = self.deadlines.first().map(|(at, _)| queue_expiry_tick(*at));
+        self.at = self.deadlines.first().map(|(at, _)| {
+            if *at <= now {
+                now
+            } else {
+                queue_expiry_tick(*at)
+            }
+        });
         due
     }
 }
@@ -828,6 +880,19 @@ impl State {
             startup_config: config.clone(),
             config,
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn remove_unconfigured_bridges(&mut self, names: &BTreeSet<&str>) {
+        let removed: Vec<_> = self
+            .bridges
+            .iter()
+            .filter(|(name, _)| !names.contains(name.as_ref()))
+            .map(|(_, id)| id.clone())
+            .collect();
+        for id in removed {
+            self.remove_session(&id);
+            self.persistence_changes += 1;
         }
     }
 
@@ -1593,6 +1658,7 @@ impl State {
                 self.publish_will(will, now, effects);
             }
             self.sys_counters.add(Metric::Expired, 1);
+            self.session_expirations += 1;
             effects.push(Effect::Expired(id));
         }
         while let Some((&(at, _), id)) = self.wills.first_key_value() {
@@ -1605,12 +1671,14 @@ impl State {
             }
         }
         if self.retain_sweep.is_some_and(|at| at <= now) {
+            let before = self.retained.count();
             let pending = self.retained.expire(
                 now,
                 self.config.retain_max_age,
                 &mut self.persistence_changes,
                 |source| self.sessions.contains_key(source),
             );
+            self.retained_expirations += (before - self.retained.count()) as u64;
             self.retain_sweep = pending.then(|| now.saturating_add(self.retained_sweep_interval()));
         } else if self.retain_sweep_stalled(now) {
             // Rebase only the periodic sweep, not the absolute message deadlines.
@@ -1724,6 +1792,22 @@ impl State {
         }
     }
 
+    fn retained_fits(&self, topic: &str, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let limits = self.config.storage;
+        let old = self.retained.get(topic);
+        let previous = old.map_or(0, |m| m.payload_len());
+        (old.is_some()
+            || limits.global_max_retained_messages == 0
+            || (self.retained.count() as usize) < limits.global_max_retained_messages)
+            && (bytes <= previous
+                || limits.global_max_retained_bytes == 0
+                || (self.retained.bytes() as u64).saturating_add((bytes - previous) as u64)
+                    <= limits.global_max_retained_bytes)
+    }
+
     fn store_retained(&mut self, message: &Arc<Message>, now: Duration) {
         if self.retained.changed.position != 0 {
             message.identify(&mut self.last_publication);
@@ -1796,6 +1880,11 @@ impl State {
         if let Some(bridge) = &mut session.internal_bridge {
             session.inbox.as_mut().unwrap().reset_bridge_mids();
             bridge.online = false;
+            // An unowned bridge can outlive a removed configuration. A real
+            // failover reclaims it and cancels this deadline like any session.
+            let at = now.saturating_add(Duration::from_secs(30 * 86400));
+            session.expires = Some(at);
+            self.expirations.insert((at, session.epoch), id);
             return;
         }
         let pending_id = (!session.pending.is_empty()).then(|| id.clone());
@@ -1958,6 +2047,7 @@ impl State {
                 self.publish_will(will, claim.now, effects);
             }
             if expired {
+                self.session_expirations += 1;
                 effects.push(Effect::Expired(id.clone()));
             }
         }
@@ -2454,6 +2544,24 @@ impl State {
                             if self.retained.changed.position != 0 {
                                 message.identify(&mut self.last_publication);
                             }
+                            let size = message.payload.len();
+                            let fits = match inbox.incoming_bytes_for(id) {
+                                None => self.queue_expiry.accepts(&self.config, size),
+                                Some(previous) => {
+                                    let max = self.config.storage.global_max_queued_bytes;
+                                    max == 0
+                                        || size <= previous
+                                        || self
+                                            .queue_expiry
+                                            .bytes
+                                            .saturating_add((size - previous) as u64)
+                                            <= max
+                                }
+                            };
+                            if !fits {
+                                self.sys_counters.add(Metric::Dropped, 1);
+                                break 'publish Reply::PublishReason(R::QUOTA_EXCEEDED.0);
+                            }
                             break 'publish match inbox.receive(id, message, &self.config) {
                                 Receive::Accepted => Reply::NoChange,
                                 Receive::Quota => {
@@ -2492,6 +2600,7 @@ impl State {
                     return Reply::LocalInbox;
                 };
                 if let Some(message) = inbox.release(id) {
+                    self.queue_expiry.update(session);
                     self.publish_application(message, context, effects, false);
                 }
                 Reply::NoChange
@@ -2729,6 +2838,17 @@ impl State {
                 identifier,
             };
             let existed = session.filters.contains_key(filter.as_str());
+            let limits = self.config.storage;
+            if !existed
+                && ((limits.max_subscriptions_per_client != 0
+                    && session.filters.len() >= limits.max_subscriptions_per_client)
+                    || (limits.global_max_subscriptions != 0
+                        && self.subscriptions.iter().sum::<usize>()
+                            >= limits.global_max_subscriptions))
+            {
+                codes.push(SubscribeReturnCode::Failure);
+                continue;
+            }
             let mut retained_complete = true;
             if let Some(group) = group {
                 // src/topic_tok.c: sub__topic_tokenise always puts shared
@@ -2946,7 +3066,10 @@ impl State {
         }
         let matched = router.matched;
         // MQExtended still routes retained publications live under pressure.
-        if message.retain && (!storage_pressure || message.payload.is_empty()) {
+        if message.retain
+            && (!storage_pressure || message.payload.is_empty())
+            && self.retained_fits(topic, message.payload.len())
+        {
             // retain.c: retain__store counts writes and clears outside $SYS.
             self.persistence_changes += u64::from(!topic.starts_with("$SYS"));
             self.store_retained(&message, context.now);
@@ -3101,6 +3224,16 @@ impl DeliverySink<'_> {
         check: PendingCheck,
     ) {
         let drop_offline = self.storage_pressure && !session.delivery_online();
+        if (session.inbox.is_some()
+            || !session.pending.is_empty()
+            || matches!(decision, AclDecision::Missing(_)))
+            && !self
+                .queue_expiry
+                .accepts(self.config, packet.message.payload.len())
+        {
+            self.counters.add(Metric::Dropped, 1);
+            return;
+        }
         match decision {
             AclDecision::Allow if session.pending.is_empty() || drop_offline => {}
             // Do not create an offline backlog of unresolved ACL checks either.
@@ -3138,15 +3271,12 @@ impl DeliverySink<'_> {
                     AclDecision::Deny | AclDecision::Error => unreachable!(),
                 };
                 let at = queue_message_expiry(&packet.message);
-                let earliest = session.next_pending_expiry();
                 increment_index_count(session.pending_deadlines.entry(at).or_default());
-                if earliest.is_none_or(|old| at < old) {
-                    self.queue_expiry.update(session);
-                }
                 session.pending_bytes = session
                     .pending_bytes
                     .saturating_add(packet.message.payload.len());
                 session.pending.push_back(PendingDelivery { packet, check });
+                self.queue_expiry.update(session);
                 return;
             }
         }
@@ -3159,12 +3289,7 @@ impl DeliverySink<'_> {
             self.persistence_changes,
             self.storage_pressure,
         );
-        if session
-            .inbox
-            .as_ref()
-            .and_then(Inbox::next_expiry)
-            .is_some()
-        {
+        if session.inbox.is_some() {
             self.queue_expiry.update(session);
         }
     }
@@ -3603,6 +3728,130 @@ mod tests {
             Reply::Unsubscribed(vec![R::SUCCESS.0])
         );
         assert!(state.dollar_roots.is_empty());
+    }
+
+    #[test]
+    fn retained_sweeps_reclaim_cold_bodies_and_reuse_quota_without_subscribers() {
+        let seconds = Duration::from_secs;
+        let mut state = State::new(Arc::new(BrokerConfig {
+            retain_expiry_interval: Some(seconds(5)),
+            retain_max_age: Some(seconds(8)),
+            storage: crate::StorageLimits {
+                global_max_retained_messages: 2,
+                global_max_retained_bytes: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        for cycle in 0..32 {
+            let start = cycle * 10;
+            let pos = start as i64 + 1;
+            state.track_entry(pos);
+            for (topic, expiry) in [("early", Some(seconds(start + 3))), ("normal", None)] {
+                assert!(state.retained_fits(topic, 8));
+                let msg = retained_test_message(topic, expiry).published(seconds(start));
+                state.store_retained(&msg, seconds(start));
+            }
+            state.materialized(pos).unwrap();
+            assert_eq!(state.storage_metrics().retained_bytes, 16);
+            assert!(!state.retained_fits("third", 1));
+            assert!(!state.retained_fits("normal", 9));
+            assert!(state.retained_fits("normal", 8));
+            assert!(state.retained_fits("normal", 0));
+            for (elapsed, count) in [(5, 1), (10, 0)] {
+                let now = seconds(start + elapsed);
+                let tick = Command::AdvanceClock {
+                    previous: state.clock,
+                    now,
+                };
+                assert!(state.plan_reads(&tick).messages.is_empty());
+                state.track_entry(pos + elapsed as i64);
+                state.apply(tick);
+                assert_eq!(state.retained.count(), count);
+                assert_eq!(state.retained.bytes(), count * 8);
+                assert!(state.retained.get("early").is_none());
+            }
+            assert!(state.retain_sweep.is_none());
+            assert_eq!(
+                state.storage_metrics().retained_expirations,
+                2 * (cycle + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_filters_at_capacity_and_reclaiming_session_and_queue_slots() {
+        let mut state = State::new(Arc::new(BrokerConfig {
+            global_max_clients: 2,
+            storage: crate::StorageLimits {
+                max_subscriptions_per_client: 2,
+                global_max_subscriptions: 3,
+                global_max_queued_messages: 2,
+                global_max_queued_bytes: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let mut open = |name: &str| {
+            let Reply::Claimed { lease, .. } = state.apply(claim(name.into(), false)).reply else {
+                panic!()
+            };
+            lease
+        };
+        let a = open("a");
+        let b = open("b");
+        assert_eq!(state.apply(claim("c".into(), false)).reply, Reply::Full);
+        let qos = QoS::AtLeastOnce;
+        let subscribe = |state: &mut State, lease: &Lease, filter: &str| {
+            state
+                .apply(Command::Act(
+                    lease.clone(),
+                    Operation::Subscribe(
+                        vec![SubscriptionRequest::legacy((filter.to_owned(), qos))],
+                        Duration::ZERO,
+                    ),
+                ))
+                .reply
+        };
+        let success = Reply::Subscribed(vec![SubscribeReturnCode::Success(qos)]);
+        let failure = Reply::Subscribed(vec![SubscribeReturnCode::Failure]);
+        assert_eq!(subscribe(&mut state, &a, "events"), success);
+        assert_eq!(subscribe(&mut state, &a, "$share/g/other"), success);
+        assert_eq!(subscribe(&mut state, &a, "more"), failure);
+        assert_eq!(subscribe(&mut state, &b, "events"), success);
+        assert_eq!(subscribe(&mut state, &b, "more"), failure);
+        assert_eq!(subscribe(&mut state, &a, "events"), success);
+        state.apply(Command::Act(
+            a.clone(),
+            Operation::Unsubscribe(vec!["$share/g/other".into()]),
+        ));
+        assert_eq!(subscribe(&mut state, &b, "more"), success);
+        for lease in [a.clone(), b] {
+            state.apply(Command::Act(
+                lease,
+                Operation::Disconnect {
+                    now: Duration::ZERO,
+                    expiry: None,
+                    graceful: true,
+                },
+            ));
+        }
+        for _ in 0..12 {
+            state.publish(
+                retained_test_message("events", None).published(Duration::ZERO),
+                Duration::ZERO,
+                &mut Vec::new(),
+            );
+        }
+        assert_eq!(state.storage_metrics().queued_messages, 2);
+        assert_eq!(state.storage_metrics().queued_bytes, 16);
+        state.remove_session(&a.id);
+        assert_eq!(state.storage_metrics().queued_messages, 1);
+        assert_eq!(state.storage_metrics().queued_bytes, 8);
+        assert!(matches!(
+            state.apply(claim("c".into(), false)).reply,
+            Reply::Claimed { .. }
+        ));
     }
 
     #[test]
@@ -4518,6 +4767,12 @@ mod tests {
         assert_eq!(bridge.expires, None);
         assert!(!bridge.internal_bridge.as_ref().unwrap().online);
         assert!(!restored.sessions.contains_key("clean-bridge"));
+        restored.remove_unconfigured_bridges(&BTreeSet::from(["bridge"]));
+        assert!(restored.sessions.contains_key("bridge"));
+        restored.remove_unconfigured_bridges(&BTreeSet::new());
+        assert!(!restored.sessions.contains_key("bridge"));
+        assert!(restored.bridges.is_empty());
+        assert!(restored.sessions.contains_key("offline-unlimited"));
 
         // A Mosquitto record with no timestamp still starts a clock on import.
         let mut mosquitto = image;
