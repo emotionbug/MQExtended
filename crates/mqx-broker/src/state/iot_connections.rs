@@ -69,14 +69,20 @@ impl State {
                     socket: None,
                 },
             );
-        } else if let Some(history) = &mut self.iot_connections {
+        } else if let Some(history) = self
+            .iot_connections
+            .active_mut(|h| h.records.contains_key(id))
+        {
             // A new non-IoT connection must never see history from that client ID.
             history.remove(id);
         }
     }
 
     pub(super) fn record_iot_disconnect(&mut self, id: &Arc<str>, now: Duration, api: bool) {
-        let Some(history) = &mut self.iot_connections else {
+        let Some(history) = self
+            .iot_connections
+            .active_mut(|h| h.records.contains_key(id))
+        else {
             return;
         };
         let session = &self.sessions[id];
@@ -116,7 +122,7 @@ impl State {
     pub(super) fn record_iot_disconnect_reason(&mut self, id: &str, epoch: Epoch, reason: &str) {
         if let Some(record) = self
             .iot_connections
-            .as_mut()
+            .active_mut(|h| h.records.contains_key(id))
             .and_then(|history| history.records.get_mut(id))
             .filter(|record| record.epoch == epoch && record.disconnect_reason.is_none())
         {
@@ -126,7 +132,7 @@ impl State {
 
     fn iot_connection_record(&mut self, lease: &Lease) -> Option<&mut ConnectionRecord> {
         self.iot_connections
-            .as_mut()?
+            .active_mut(|h| h.records.contains_key(&lease.id))?
             .records
             .get_mut(&lease.id)
             .filter(|record| record.epoch == lease.epoch)

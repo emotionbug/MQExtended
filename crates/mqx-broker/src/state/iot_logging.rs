@@ -37,7 +37,7 @@ impl State {
             let mut store = mqx_iot::Store::default();
             let response = store.apply_logging(control, binding);
             if store.logging_configured() {
-                self.iot = Some(Box::new(store));
+                *self.iot = Some(Box::new(store));
             }
             response
         };
@@ -48,11 +48,7 @@ impl State {
     }
 
     pub(super) fn log_iot_session(&mut self, id: &str, kind: EventKind, now: Duration) {
-        let Some(store) = self
-            .iot
-            .as_deref_mut()
-            .filter(|store| store.logging_enabled())
-        else {
+        let Some(store) = self.iot.active_mut(|store| store.logging_enabled()) else {
             return;
         };
         let Some(session) = self.sessions.get(id) else {
@@ -94,11 +90,7 @@ impl State {
         ip: Option<IpAddr>,
         now: Duration,
     ) {
-        let Some(store) = self
-            .iot
-            .as_deref_mut()
-            .filter(|store| store.logging_enabled())
-        else {
+        let Some(store) = self.iot.active_mut(|store| store.logging_enabled()) else {
             return;
         };
         self.persistence_changes += u64::from(enqueue(

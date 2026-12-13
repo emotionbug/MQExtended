@@ -1686,6 +1686,23 @@ async fn iot_commands_survive_database_restart() {
         .unwrap();
     let request = iot_request("CreateThing", &["things", "persisted"], b"{}");
     assert_eq!(original.iot_request(request).await.unwrap().status, 200);
+    let shadow = &["things", "persisted", "shadow"];
+    let before = original.storage_metrics().journal_pruned;
+    for value in [10, 20] {
+        let body = format!(r#"{{"state":{{"reported":{{"voltage":{value}}}}}}}"#);
+        let request = iot_request("UpdateThingShadow", shadow, body.as_bytes());
+        assert_eq!(original.iot_request(request).await.unwrap().status, 200);
+        if value == 10 {
+            // Replace a value of the same size after a committed checkpoint.
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while original.storage_metrics().journal_pruned == before {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
     original.shutdown();
     original.shutdown_cluster().await.unwrap();
     drop(original);
@@ -1698,6 +1715,10 @@ async fn iot_commands_survive_database_restart() {
     assert_eq!(result.status, 200);
     let value: serde_json::Value = serde_json::from_slice(&result.body).unwrap();
     assert_eq!(value["thingName"], "persisted");
+    let request = iot_request("GetThingShadow", shadow, b"");
+    let result = restarted.iot_request(request).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&result.body).unwrap();
+    assert_eq!(value["state"]["reported"]["voltage"], 20);
     restarted.shutdown();
     restarted.shutdown_cluster().await.unwrap();
 }

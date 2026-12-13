@@ -403,8 +403,7 @@ impl State {
         };
         let Some(store) = self
             .iot
-            .as_mut()
-            .filter(|store| store.has_rules() && store.accepts_namespace(region, account))
+            .active_mut(|store| store.has_rules() && store.accepts_namespace(region, account))
         else {
             return true;
         };

@@ -98,7 +98,7 @@ struct View {
     // Updated and sampled under the same machine lock as the sparse position.
     applied_count: AtomicI64,
     projected: AtomicI64,
-    metadata: Mutex<Option<(i64, [[u8; 32]; 4])>>,
+    metadata: Mutex<Option<projection::SavedMetadata>>,
     journal_entries: AtomicU64,
     journal_bytes: AtomicU64,
     lagging_entries: AtomicU64,

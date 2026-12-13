@@ -80,7 +80,7 @@ impl State {
                 "Fleet provisioning is not configured",
             )));
         };
-        let Some(store) = &mut self.iot else {
+        let Some(store) = self.iot.as_mut() else {
             return Reply::Iot(Box::new(aws::forbidden(
                 "Fleet provisioning is not configured",
             )));

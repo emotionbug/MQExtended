@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     inbox::Message,
-    state::rows::{Client, FilterRow, Metadata},
+    state::rows::{Client, FilterRow, MetadataDelta, Revisions},
 };
 use Param::{Data, Int, Key, Label, Text};
 use openssl::sha::sha256;
@@ -35,17 +35,25 @@ const PACKETS: &str =
 const RETAINED: &str = "topic_key,message_key,path_order,topic";
 
 type Topic = Option<(Vec<u64>, Arc<Message>)>;
+#[derive(Clone, Copy)]
+pub(super) struct SavedMetadata {
+    position: i64,
+    revisions: Revisions,
+    hashes: [Digest; 4],
+}
+
 struct Capture {
     position: i64,
     applied_count: i64,
-    metadata: Metadata,
+    metadata: MetadataDelta,
+    revisions: Revisions,
     clients: Vec<(Digest, Client)>,
     removed_sessions: Vec<Digest>,
     filters: Vec<(Digest, Vec<FilterRow>)>,
     topics: Vec<(Digest, Topic)>,
 }
 impl Capture {
-    fn read(view: &View, through: i64) -> ResultDb<Option<Self>> {
+    fn read(view: &View, through: i64, prior: Option<Revisions>) -> ResultDb<Option<Self>> {
         let machine = view.machine.read().unwrap();
         let state = &machine.state;
         let position = state.applied as i64;
@@ -71,12 +79,14 @@ impl Capture {
             .changed_retained(through)
             .map(|(topic, value)| (sha256(topic.as_bytes()), value))
             .collect();
+        let (revisions, metadata) = state.metadata(prior)?;
         Ok(Some(Self {
             position,
             applied_count: view
                 .applied_count
                 .load(std::sync::atomic::Ordering::Relaxed),
-            metadata: state.metadata()?,
+            metadata,
+            revisions,
             clients,
             removed_sessions,
             filters,
@@ -672,11 +682,12 @@ impl Driver {
         capture: Capture,
         through: i64,
         prior: Option<[Digest; 4]>,
-    ) -> ResultDb<[Digest; 4]> {
+    ) -> ResultDb<SavedMetadata> {
         let Capture {
             position: pos,
             applied_count,
             metadata,
+            revisions,
             clients,
             removed_sessions,
             filters,
@@ -759,16 +770,17 @@ impl Driver {
         self.remove_orphans(obsolete.into_iter()).await?;
         let mut update = String::from("UPDATE {db}mqtt_state SET applied=?,applied_count=?");
         let mut params = vec![Int(pos), Int(applied_count)];
-        let mut hashes = [[0; 32]; 4];
+        let mut hashes = prior.unwrap_or_default();
         for (i, (column, data)) in [
-            ("runtime_data", metadata.runtime),
+            ("runtime_data", Some(metadata.runtime)),
             ("security_data", metadata.security),
-            ("telemetry_data", metadata.telemetry),
+            ("telemetry_data", Some(metadata.telemetry)),
             ("iot_data", metadata.iot),
         ]
         .into_iter()
         .enumerate()
         {
+            let Some(data) = data else { continue };
             hashes[i] = sha256(&data);
             if prior.as_ref().is_none_or(|old| old[i] != hashes[i]) {
                 update.push(',');
@@ -779,7 +791,11 @@ impl Driver {
         }
         update.push_str(" WHERE singleton=1");
         self.exec(&update, params).await?;
-        Ok(hashes)
+        Ok(SavedMetadata {
+            position: pos,
+            revisions,
+            hashes,
+        })
     }
 
     pub(super) async fn load_checkpoint(&mut self) -> ResultDb<Option<(State, i64)>> {
@@ -841,9 +857,18 @@ impl Driver {
 
     async fn project(&mut self, view: &Arc<View>, through: i64) -> ResultDb<()> {
         use std::sync::atomic::Ordering;
+        // Revisions are local. Re-encode every section after startup or a
+        // handoff, and never publish a new revision until the commit succeeds.
+        let prior = view
+            .metadata
+            .lock()
+            .unwrap()
+            .filter(|m| m.position == through);
+        let revisions = prior.map(|m| m.revisions);
         let source = view.clone();
         let capture =
-            tokio::task::spawn_blocking(move || Capture::read(&source, through)).await??;
+            tokio::task::spawn_blocking(move || Capture::read(&source, through, revisions))
+                .await??;
         let mut position = through;
         let mut saved = None;
         if let Some(capture) = capture {
@@ -877,14 +902,10 @@ impl Driver {
                     return Ok(());
                 }
             }
-            let prior = view
-                .metadata
-                .lock()
-                .unwrap()
-                .as_ref()
-                .filter(|(at, _)| *at == through)
-                .map(|(_, hashes)| *hashes);
-            saved = Some((position, self.changes(capture, through, prior).await?));
+            saved = Some(
+                self.changes(capture, through, prior.map(|m| m.hashes))
+                    .await?,
+            );
         }
         // Bound each delete statement. Never use elapsed time or a position
         // difference as a count: journal positions are sparse.

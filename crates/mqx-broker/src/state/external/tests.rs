@@ -967,7 +967,7 @@ fn pending_wills_share_queue_limits_and_expire_out_of_order_after_restore() {
 #[test]
 fn iot_session_resume_never_indexes_an_empty_verdict_queue() {
     let mut state = state(BrokerConfig::default());
-    state.iot = Some(Box::default());
+    *state.iot = Some(Box::default());
     connect(&mut state, claim("subscriber", false, true));
     connect(&mut state, claim("subscriber", false, true));
     assert!(state.pending_verdicts(NOW).is_empty());

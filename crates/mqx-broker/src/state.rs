@@ -489,7 +489,7 @@ pub(crate) struct State {
     startup_config: Arc<BrokerConfig>,
     #[serde(skip)]
     acls: BTreeMap<u64, Arc<AclFile>>,
-    acl_text: BTreeMap<u64, Option<Bytes>>,
+    acl_text: rows::Tracked<BTreeMap<u64, Option<Bytes>>>,
     pub(crate) applied: u64,
     nodes: BTreeMap<u64, NodeIdentity>,
     last_epoch: Epoch,
@@ -526,10 +526,10 @@ pub(crate) struct State {
     #[serde(skip)]
     pub(crate) persistence_changes: u64,
     pending_import: Option<PendingImport>,
-    dynamic_security: Option<DynamicPolicy>,
+    dynamic_security: rows::Tracked<Option<DynamicPolicy>>,
     limits: Option<ReloadableLimits>,
-    verdicts: VerdictCache,
-    pending_wills: PendingWills,
+    verdicts: rows::Tracked<VerdictCache>,
+    pending_wills: rows::Tracked<PendingWills>,
     #[serde(skip)]
     pending_sessions: PendingSessions,
     #[serde(skip)]
@@ -538,11 +538,11 @@ pub(crate) struct State {
     queue_expiry: QueueExpiry,
     pub(crate) clock: Option<Duration>,
     clock_pending_losses: BTreeSet<u64>,
-    pub(crate) iot: Option<Box<mqx_iot::Store>>,
-    iot_connections: Option<Box<iot_connections::ConnectionHistory>>,
-    iot_lifecycle: BTreeMap<Epoch, iot_lifecycle::LifecycleSession>,
+    pub(crate) iot: rows::Tracked<Option<Box<mqx_iot::Store>>>,
+    iot_connections: rows::Tracked<Option<Box<iot_connections::ConnectionHistory>>>,
+    iot_lifecycle: rows::Tracked<BTreeMap<Epoch, iot_lifecycle::LifecycleSession>>,
     last_iot_epoch: Epoch,
-    iot_authorizers: Option<Box<iot_authorizer::Grants>>,
+    iot_authorizers: rows::Tracked<Option<Box<iot_authorizer::Grants>>>,
 }
 
 // Limit the number of SQL inboxes a maintenance tick can bring back at once.
@@ -1309,7 +1309,7 @@ impl State {
         } else {
             restored.config = restored.startup_config.clone();
         }
-        for (&id, text) in &restored.acl_text {
+        for (&id, text) in restored.acl_text.iter() {
             if let Some(text) = text {
                 restored
                     .acls
@@ -1385,7 +1385,7 @@ impl State {
             }
             Command::InitDynamicSecurity(data) => {
                 if self.dynamic_security.is_none() {
-                    self.dynamic_security = Some(DynamicPolicy { revision: 1, data });
+                    *self.dynamic_security = Some(DynamicPolicy { revision: 1, data });
                     Reply::DynamicSecurityInitialized
                 } else {
                     Reply::NoChange
@@ -1658,18 +1658,26 @@ impl State {
 
     fn expire(&mut self, now: Duration, effects: &mut Vec<Effect>) {
         self.expire_import(now);
-        self.verdicts.expire(now);
+        if self.verdicts.next_expiry().is_some_and(|at| at <= now) {
+            self.verdicts.expire(now);
+        }
         if self
             .iot
-            .as_mut()
+            .active_mut(|s| s.fleet_next_expiry().is_some_and(|at| at <= now.as_secs()))
             .is_some_and(|s| s.fleet_expire(now.as_secs()))
         {
             self.persistence_changes += 1;
         }
-        if let Some(history) = &mut self.iot_connections {
+        if let Some(history) = self
+            .iot_connections
+            .active_mut(|h| h.next_expiry().is_some_and(|at| at <= now))
+        {
             history.expire(now);
         }
-        if let Some(grants) = &mut self.iot_authorizers {
+        if let Some(grants) = self
+            .iot_authorizers
+            .active_mut(|g| g.next_expiry().is_some_and(|at| at <= now))
+        {
             grants.expire(now);
         }
         if self.queue_expiry.at.is_some_and(|at| at <= now) {
@@ -5662,6 +5670,40 @@ mod tests {
         assert!(state.sessions.contains_key(&id));
         state.apply(Command::Expire(Duration::from_secs(60)));
         assert!(!state.sessions.contains_key(&id));
+    }
+
+    #[test]
+    fn incremental_checkpoint_preserves_a_same_size_acl_replacement() {
+        let mut state = State::new(Arc::new(BrokerConfig::default()));
+        let set = |text| Command::SetAcl {
+            security: 1,
+            text: Some(Bytes::from_static(text)),
+            initial: false,
+        };
+        state.apply(set(b"topic read zone/a\n"));
+        let (previous, base) = state.metadata(None).unwrap();
+        state.apply(Command::Expire(Duration::from_secs(1)));
+        let (previous, idle) = state.metadata(Some(previous)).unwrap();
+        assert!(idle.security.is_none() && idle.iot.is_none());
+        let replacement = b"topic read zone/b\n";
+        state.apply(set(replacement));
+        let (_, delta) = state.metadata(Some(previous)).unwrap();
+        let mut loaded = State::default();
+        loaded
+            .load_metadata(
+                3,
+                rows::Metadata {
+                    runtime: delta.runtime,
+                    security: delta.security.or(base.security).unwrap(),
+                    telemetry: delta.telemetry,
+                    iot: delta.iot.or(base.iot).unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            loaded.acl_text(1).unwrap().as_deref(),
+            Some(replacement.as_slice())
+        );
     }
 
     #[test]

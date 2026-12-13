@@ -973,8 +973,10 @@ impl State {
     }
 
     pub(super) fn cache_verdicts(&mut self, verdicts: &[ResolvedVerdict], now: Duration) {
-        self.pending_sessions.cache_updated(verdicts, now);
-        self.verdicts.insert(verdicts, now);
+        if !verdicts.is_empty() {
+            self.pending_sessions.cache_updated(verdicts, now);
+            self.verdicts.insert(verdicts, now);
+        }
     }
 
     pub(super) fn request_pending(&self, id: &str, now: Duration, effects: &mut Vec<Effect>) {

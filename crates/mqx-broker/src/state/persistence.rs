@@ -210,7 +210,7 @@ impl State {
                 message.identify(&mut self.last_publication);
             }
         }
-        self.iot = iot;
+        *self.iot = iot;
         self.last_iot_epoch = last_iot_epoch;
         self.last_epoch = self.last_epoch.max(last_iot_epoch);
         for index in retained {

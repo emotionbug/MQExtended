@@ -165,12 +165,56 @@ pub(crate) struct Client {
     pub packets: Vec<Packet<'static>>,
 }
 
-pub(crate) struct Metadata {
-    pub runtime: Vec<u8>,
-    pub security: Vec<u8>,
-    pub telemetry: Vec<u8>,
-    pub iot: Vec<u8>,
+// Local only. A mutable borrow invalidates the previous encoding even if
+// the caller changes a value in place without changing a collection's size.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Tracked<T> {
+    value: T,
+    #[serde(skip)]
+    revision: u64,
 }
+
+impl<T> Deref for Tracked<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for Tracked<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.revision += 1;
+        &mut self.value
+    }
+}
+
+impl<T> Tracked<Option<T>> {
+    // Checking a disabled service or an idle deadline isn't a mutation.
+    pub(super) fn active_mut(&mut self, active: impl FnOnce(&T) -> bool) -> Option<&mut T> {
+        if self.value.as_ref().is_some_and(active) {
+            self.as_mut()
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Revisions {
+    security: [u64; 4],
+    iot: [u64; 5],
+}
+
+pub(crate) struct Metadata<T = Vec<u8>> {
+    pub runtime: Vec<u8>,
+    pub security: T,
+    pub telemetry: Vec<u8>,
+    pub iot: T,
+}
+
+pub(crate) type MetadataDelta = Metadata<Option<Vec<u8>>>;
 
 impl Session {
     fn can_park(&self) -> bool {
@@ -547,7 +591,25 @@ impl State {
 
     // These are broker-wide counters, policy and extension state, never client
     // inboxes, subscriptions or retained payloads. Preserve shared-group rotation.
-    pub(crate) fn metadata(&self) -> Result<Metadata, rmp_serde::encode::Error> {
+    pub(crate) fn metadata(
+        &self,
+        prior: Option<Revisions>,
+    ) -> Result<(Revisions, MetadataDelta), rmp_serde::encode::Error> {
+        let revisions = Revisions {
+            security: [
+                self.acl_text.revision,
+                self.dynamic_security.revision,
+                self.verdicts.revision,
+                self.pending_wills.revision,
+            ],
+            iot: [
+                self.iot.revision,
+                self.iot_connections.revision,
+                self.iot_lifecycle.revision,
+                self.last_iot_epoch,
+                self.iot_authorizers.revision,
+            ],
+        };
         let runtime = rmp_serde::to_vec(&(
             &self.nodes,
             self.last_epoch,
@@ -566,26 +628,39 @@ impl State {
             self.subscriptions,
             self.retained.count(),
         ))?;
-        let security = rmp_serde::to_vec(&(
-            &self.acl_text,
-            &self.dynamic_security,
-            &self.verdicts,
-            &self.pending_wills,
-        ))?;
+        let security = prior
+            .is_none_or(|p| p.security != revisions.security)
+            .then(|| {
+                rmp_serde::to_vec(&(
+                    &self.acl_text,
+                    &self.dynamic_security,
+                    &self.verdicts,
+                    &self.pending_wills,
+                ))
+            })
+            .transpose()?;
         let telemetry = rmp_serde::to_vec(&(&self.sys, &self.sys_counters))?;
-        let iot = rmp_serde::to_vec(&(
-            &self.iot,
-            &self.iot_connections,
-            &self.iot_lifecycle,
-            self.last_iot_epoch,
-            &self.iot_authorizers,
-        ))?;
-        Ok(Metadata {
-            runtime,
-            security,
-            telemetry,
-            iot,
-        })
+        let iot = prior
+            .is_none_or(|p| p.iot != revisions.iot)
+            .then(|| {
+                rmp_serde::to_vec(&(
+                    &self.iot,
+                    &self.iot_connections,
+                    &self.iot_lifecycle,
+                    self.last_iot_epoch,
+                    &self.iot_authorizers,
+                ))
+            })
+            .transpose()?;
+        Ok((
+            revisions,
+            Metadata {
+                runtime,
+                security,
+                telemetry,
+                iot,
+            },
+        ))
     }
 
     pub(crate) fn load_metadata(
