@@ -42,6 +42,13 @@ pub(super) struct SavedMetadata {
     hashes: [Digest; 4],
 }
 
+#[derive(Default)]
+struct Filters {
+    resets: Vec<Digest>,
+    removed: Vec<(Digest, i64)>,
+    updates: Vec<(Digest, FilterRow)>,
+}
+
 struct Capture {
     position: i64,
     applied_count: i64,
@@ -49,7 +56,7 @@ struct Capture {
     revisions: Revisions,
     clients: Vec<(Digest, Client)>,
     removed_sessions: Vec<Digest>,
-    filters: Vec<(Digest, Vec<FilterRow>)>,
+    filters: Filters,
     topics: Vec<(Digest, Topic)>,
 }
 impl Capture {
@@ -70,11 +77,19 @@ impl Capture {
                 None => (),
             }
         }
-        let filters = state
-            .changed_filters(through)
-            .filter(|(_, rows)| through != 0 || !rows.is_empty())
-            .map(|(id, rows)| (sha256(id.as_bytes()), rows))
-            .collect();
+        let mut filters = Filters::default();
+        for (id, reset, edits) in state.changed_filters(through) {
+            let key = sha256(id.as_bytes());
+            if reset {
+                filters.resets.push(key);
+            }
+            for (order, row) in edits {
+                match row {
+                    Some(row) => filters.updates.push((key, row.clone())),
+                    None => filters.removed.push((key, order as i64)),
+                }
+            }
+        }
         let topics = state
             .changed_retained(through)
             .map(|(topic, value)| (sha256(topic.as_bytes()), value))
@@ -399,6 +414,16 @@ impl Driver {
         removed: &[(Digest, i64)],
     ) -> ResultDb<()> {
         for batch in removed.chunks(BATCH) {
+            // MariaDB 11.8 scans the whole table for a singleton row IN
+            // list, including a one-row remainder after a full batch.
+            if let [(key, n)] = batch {
+                self.exec(
+                    &format!("DELETE FROM {{db}}{table} WHERE client_key=? AND {column}=?"),
+                    vec![Key(Some(*key)), Int(*n)],
+                )
+                .await?;
+                continue;
+            }
             let pairs = vec!["(?,?)"; batch.len()].join(",");
             let params = batch
                 .iter()
@@ -507,65 +532,30 @@ impl Driver {
         Ok(clients)
     }
 
-    async fn write_filters(
-        &mut self,
-        filters: Vec<(Digest, Vec<FilterRow>)>,
-        through: i64,
-    ) -> ResultDb<()> {
-        let mut filters = filters.into_iter();
-        while filters.len() != 0 {
-            let n = client_batch(filters.as_slice(), Vec::len);
-            let mut prior = HashMap::new();
-            if through != 0 {
-                let sql = format!(
-                    "SELECT {FILTERS} FROM {{db}}subscriptions WHERE client_key IN ({})",
-                    markers(n)
-                );
-                let keys = filters.as_slice()[..n]
-                    .iter()
-                    .map(|(key, _)| Key(Some(*key)))
-                    .collect();
-                for mut row in self.query(&sql, keys).await? {
-                    prior.insert((row.key(0)?, row.number(1)?), row);
-                }
-            }
-            let mut updates = Vec::new();
-            for (key, rows) in filters.by_ref().take(n) {
-                for f in rows {
-                    let order = f.order as i64;
-                    let fields = [
+    async fn write_filters(&mut self, filters: Filters) -> ResultDb<()> {
+        self.remove_rows("subscriptions", "client_key", &filters.resets)
+            .await?;
+        self.remove_children("subscriptions", "sub_order", &filters.removed)
+            .await?;
+        let mut updates = filters.updates.into_iter();
+        while updates.len() != 0 {
+            let batch = updates
+                .by_ref()
+                .take(BATCH)
+                .map(|(key, f)| {
+                    [
+                        Key(Some(key)),
+                        Int(f.order as i64),
+                        Text(f.filter.to_string()),
                         Int(f.qos as i64),
                         Int(i64::from(f.bridge)),
                         Int(i64::from(f.no_local)),
                         Int(i64::from(f.retain_as_published)),
                         Int(i64::from(f.identifier)),
-                    ];
-                    if let Some(mut old) = prior.remove(&(key, order))
-                        && old.text(2)? == f.filter.as_ref()
-                        && old.matches(3, &fields)?
-                    {
-                        continue;
-                    }
-                    let [qos, bridge, local, retain, id] = fields;
-                    updates.push([
-                        Key(Some(key)),
-                        Int(order),
-                        Text(f.filter.to_string()),
-                        qos,
-                        bridge,
-                        local,
-                        retain,
-                        id,
-                    ]);
-                }
-            }
-            if !prior.is_empty() {
-                let removed = prior.into_keys().collect::<Vec<_>>();
-                self.remove_children("subscriptions", "sub_order", &removed)
-                    .await?;
-            }
-            self.merge_rows("subscriptions", FILTERS, 2, updates)
-                .await?;
+                    ]
+                })
+                .collect();
+            self.merge_rows("subscriptions", FILTERS, 2, batch).await?;
         }
         Ok(())
     }
@@ -760,7 +750,7 @@ impl Driver {
         self.insert_publications(rows.messages).await?;
         self.merge_rows("sessions", SESSIONS, 1, rows.sessions)
             .await?;
-        self.write_filters(filters, through).await?;
+        self.write_filters(filters).await?;
         self.merge_rows("deliveries", PACKETS, 2, rows.deliveries)
             .await?;
         self.merge_rows("retained_messages", RETAINED, 1, rows.retained)

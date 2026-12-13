@@ -328,17 +328,22 @@ impl State {
                     }
                 })
                 .members;
-            members.replace(id, subscription);
+            members.replace(id.clone(), subscription);
         } else {
             if !session.filters.contains_key(&entry.filter) {
                 track_dollar_root(&mut self.dollar_roots, path);
             }
-            self.normal.insert(path, id, subscription).unwrap();
+            self.normal.insert(path, id.clone(), subscription).unwrap();
         }
         if !session.filters.contains_key(&entry.filter) {
             increment_index_count(&mut self.subscriptions[usize::from(group.is_some())]);
         }
         self.last_subscription += 1;
+        if let Some(old) = session.filters.get(&entry.filter) {
+            self.filter_changes.remove(&id, old.order);
+        }
+        self.filter_changes
+            .set(&id, &entry.filter, self.last_subscription, subscription);
         session.filters.insert(
             entry.filter,
             IndexedSubscription {

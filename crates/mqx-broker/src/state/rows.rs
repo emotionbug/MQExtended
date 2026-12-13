@@ -16,8 +16,6 @@ pub(super) struct Sessions {
     entries: BTreeMap<Arc<str>, Session>,
     #[serde(skip)]
     changed: Changes<Arc<str>>,
-    #[serde(skip)]
-    filters: Changes<Arc<str>>,
 }
 
 // Immutable access needs no tracking. All paths that can mutate a session,
@@ -35,10 +33,8 @@ impl Sessions {
         self.changed.mark(&session.publisher.id);
         Some(session)
     }
-    // Filter rows have their own cursor. Editing them alone must not
-    // serialize or compare the client's entire delivery queue.
+    // Filter edits are tracked by sub_order, separately from the inbox.
     pub(super) fn editing_filters(&mut self, id: &Arc<str>) -> Option<&mut Session> {
-        self.filters.mark(id);
         self.entries.get_mut(id)
     }
     pub(super) fn for_action(&mut self, lease: &Lease, op: &Operation) -> Option<&mut Session> {
@@ -50,14 +46,11 @@ impl Sessions {
             return Some(session);
         }
         match op {
-            Operation::BridgePrepare { .. } => self.filters.mark(&lease.id),
-            Operation::Unsubscribe(_) | Operation::IotLifecycleUnsubscribe(..) => {
-                self.filters.mark(&lease.id);
-                return Some(session);
-            }
-            // Subscribe marks accepted filters. Fan-out marks receivers
-            // separately, including a sender subscribed to its own topic.
-            Operation::Subscribe(..)
+            // Fan-out marks receivers separately, including a sender
+            // subscribed to its own topic.
+            Operation::Unsubscribe(_)
+            | Operation::IotLifecycleUnsubscribe(..)
+            | Operation::Subscribe(..)
             | Operation::Forward(..)
             | Operation::ForwardBirth { .. }
             | Operation::IotForward(..) => return Some(session),
@@ -78,14 +71,9 @@ impl Sessions {
     }
     pub(super) fn entry(&mut self, id: Arc<str>) -> btree_map::Entry<'_, Arc<str>, Session> {
         self.changed.mark(&id);
-        let entry = self.entries.entry(id);
-        if let btree_map::Entry::Vacant(new) = &entry {
-            self.filters.mark(new.key());
-        }
-        entry
+        self.entries.entry(id)
     }
     pub(super) fn insert(&mut self, id: Arc<str>, session: Session) -> Option<Session> {
-        self.filters.mark(&id);
         self.changed.mark(&id);
         self.entries.insert(id, session)
     }
@@ -149,6 +137,72 @@ pub(crate) struct SessionRow {
     pub attributes: Vec<u8>,
 }
 
+// Keep the last edit per primary key. A reset discards earlier edits, but
+// must outlive a clean start that reuses the same client ID before commit.
+#[derive(Debug, Default)]
+pub(super) struct FilterChanges {
+    position: i64,
+    clients: BTreeMap<Arc<str>, FilterEdits>,
+}
+
+#[derive(Debug, Default)]
+struct FilterEdits {
+    reset: i64,
+    rows: BTreeMap<u64, (i64, Option<FilterRow>)>,
+}
+
+impl FilterChanges {
+    pub(super) fn reset(&mut self, id: &Arc<str>) {
+        if self.position != 0 {
+            self.clients.insert(
+                id.clone(),
+                FilterEdits {
+                    reset: self.position,
+                    rows: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: &Arc<str>, order: u64) {
+        if self.position != 0 {
+            self.clients
+                .entry(id.clone())
+                .or_default()
+                .rows
+                .insert(order, (self.position, None));
+        }
+    }
+
+    pub(super) fn set(&mut self, id: &Arc<str>, filter: &Arc<str>, order: u64, sub: Subscription) {
+        if self.position == 0 {
+            return;
+        }
+        let row = FilterRow {
+            filter: filter.clone(),
+            order,
+            qos: sub.qos,
+            bridge: sub.bridge,
+            no_local: sub.no_local,
+            retain_as_published: sub.retain_as_published,
+            identifier: sub.identifier,
+        };
+        self.clients
+            .entry(id.clone())
+            .or_default()
+            .rows
+            .insert(order, (self.position, Some(row)));
+    }
+
+    fn materialized(&mut self, position: i64) {
+        self.clients.retain(|_, edits| {
+            edits.rows.retain(|_, (at, _)| *at > position);
+            edits.reset > position || !edits.rows.is_empty()
+        });
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct FilterRow {
     pub filter: Arc<str>,
     pub order: u64,
@@ -286,7 +340,7 @@ fn invalid(error: impl std::fmt::Display) -> ClusterError {
 impl State {
     pub(crate) fn track_entry(&mut self, position: i64) {
         self.sessions.changed.position = position;
-        self.sessions.filters.position = position;
+        self.filter_changes.position = position;
         self.retained.changed.position = position;
     }
 
@@ -294,7 +348,7 @@ impl State {
         for id in self.sessions.changed.take_through(position) {
             Self::park_inbox(&mut self.sessions.entries, &mut self.queue_expiry, &id);
         }
-        self.sessions.filters.keys.retain(|_, at| *at > position);
+        self.filter_changes.materialized(position);
         let mut changes = std::mem::take(&mut self.retained.changed);
         for topic in changes.take_through(position) {
             self.retained.park(&topic)?;
@@ -558,28 +612,28 @@ impl State {
     pub(crate) fn changed_filters(
         &self,
         after: i64,
-    ) -> impl Iterator<Item = (&Arc<str>, Vec<FilterRow>)> {
-        self.sessions.filters.after(after).filter_map(move |id| {
-            // Removed sessions lose all their filters via the FK cascade.
-            let session = self.sessions.get(id)?;
-            let rows = session
-                .filters
-                .iter()
-                .map(|(filter, entry)| {
-                    let sub = entry.subscription;
-                    FilterRow {
-                        filter: filter.clone(),
-                        order: entry.order,
-                        qos: sub.qos,
-                        bridge: sub.bridge,
-                        no_local: sub.no_local,
-                        retain_as_published: sub.retain_as_published,
-                        identifier: sub.identifier,
-                    }
-                })
-                .collect();
-            Some((id, rows))
-        })
+    ) -> impl Iterator<
+        Item = (
+            &Arc<str>,
+            bool,
+            impl Iterator<Item = (u64, Option<&FilterRow>)>,
+        ),
+    > {
+        self.filter_changes
+            .clients
+            .iter()
+            .filter_map(move |(id, edits)| {
+                // An absent session loses its children via the FK cascade.
+                if edits.reset != 0 && !self.sessions.contains_key(id) {
+                    return None;
+                }
+                let reset = after != 0 && edits.reset > after;
+                let rows = edits.rows.iter().filter_map(move |(&order, (at, row))| {
+                    (*at > after && (row.is_some() || (after != 0 && !reset)))
+                        .then_some((order, row.as_ref()))
+                });
+                Some((id, reset, rows))
+            })
     }
 
     pub(crate) fn changed_retained(&self, after: i64) -> impl Iterator<Item = ChangedTopic<'_>> {

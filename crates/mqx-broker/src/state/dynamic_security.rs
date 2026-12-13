@@ -196,12 +196,13 @@ impl State {
             // plugin_public.c: disconnect_client drops unauthorized subscriptions
             // from persistent sessions using the new policy, then discards the will.
             if session.inbox.is_some() {
-                session.filters.retain(|filter, _| {
+                session.filters.retain(|filter, entry| {
                     if acl.check(&session.publisher, filter, Access::Subscribe, false, None)
                         == AclDecision::Allow
                     {
                         return true;
                     }
+                    self.filter_changes.remove(id, entry.order);
                     remove_filter(
                         &mut self.normal,
                         &mut self.shared,

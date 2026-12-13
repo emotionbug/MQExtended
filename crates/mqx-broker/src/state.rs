@@ -498,6 +498,8 @@ pub(crate) struct State {
     last_publication: u64,
     sessions: rows::Sessions,
     #[serde(skip)]
+    filter_changes: rows::FilterChanges,
+    #[serde(skip)]
     active_nodes: BTreeMap<u64, BTreeSet<Arc<str>>>,
     #[serde(skip)]
     active_users: BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
@@ -2364,6 +2366,7 @@ impl State {
                 let inbox = session.inbox.as_mut().unwrap();
                 inbox.bridge_receive_maximum = receive_maximum;
                 inbox.bridge_reset(bridge.local_clean, clean_incoming);
+                self.filter_changes.reset(&lease.id);
                 for filter in std::mem::take(&mut session.filters).keys() {
                     remove_filter(
                         &mut self.normal,
@@ -2484,7 +2487,8 @@ impl State {
                     {
                         reason = R::NO_SUBSCRIPTION_EXISTED;
                     }
-                    if acl_allowed && session.filters.remove(filter.as_str()).is_some() {
+                    if acl_allowed && let Some(entry) = session.filters.remove(filter.as_str()) {
+                        self.filter_changes.remove(&lease.id, entry.order);
                         reason = R::SUCCESS;
                         remove_filter(
                             &mut self.normal,
@@ -2768,6 +2772,7 @@ impl State {
 
     fn remove_session(&mut self, id: &Arc<str>) {
         let session = self.sessions.remove(id).unwrap();
+        self.filter_changes.reset(id);
         if let Some(owner) = session.owner {
             Self::unindex_owner(
                 &mut self.active_nodes,
@@ -2966,12 +2971,20 @@ impl State {
                 accepted.push(filter.as_str());
             }
             if let Some(entry) = session.filters.get_mut(filter.as_str()) {
-                entry.subscription = subscription;
+                if entry.subscription != subscription {
+                    entry.subscription = subscription;
+                    let order = entry.order;
+                    let (name, _) = session.filters.get_key_value(filter.as_str()).unwrap();
+                    self.filter_changes.set(id, name, order, subscription);
+                }
             } else {
                 increment_index_count(&mut self.subscriptions[usize::from(group.is_some())]);
                 self.last_subscription += 1;
+                let name = Arc::from(filter);
+                self.filter_changes
+                    .set(id, &name, self.last_subscription, subscription);
                 session.filters.insert(
-                    Arc::from(filter),
+                    name,
                     IndexedSubscription {
                         order: self.last_subscription,
                         subscription,

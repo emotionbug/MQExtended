@@ -57,9 +57,14 @@ def connect(addr, name, *, resume=False, clean=False, will=False):
     return sock
 
 
-def subscribe(sock, topic):
-    send(sock, 0x82, b'\x00\x01' + field(topic) + b'\x01')
-    assert read(sock, 5) == b'\x90\x03\x00\x01\x01'
+def subscribe(sock, topic, qos=1):
+    send(sock, 0x82, b'\x00\x01' + field(topic) + bytes([qos]))
+    assert read(sock, 5) == b'\x90\x03\x00\x01' + bytes([qos])
+
+
+def unsubscribe(sock, topic):
+    send(sock, 0xa2, b'\x00\x02' + field(topic))
+    assert read(sock, 4) == b'\xb0\x02\x00\x02'
 
 
 def ping(sock):
@@ -339,7 +344,9 @@ def schema_lifecycle(root):
                 pass
             sql(f'ALTER TABLE mqextended.{table} RENAME COLUMN unexpected TO {column}')
         assert sql('SELECT (SELECT count(*) FROM mqextended.head) + (SELECT count(*) FROM mqextended.nodes)') == '0'
-        with server(root, 1, mode='manual') as (mqtt, _):
+        # Periodic $SYS replacements would independently check deliveries
+        # for orphan references during the filter-only lock test below.
+        with server(root, 1, mode='manual', sys_interval=0) as (mqtt, _):
             independent_progress(mqtt)
             for name in (b'first', b'second'):
                 with connect(mqtt, name) as sub:
@@ -367,8 +374,7 @@ def schema_lifecycle(root):
                     subscribe(pub, b'independent/#')
                     saved_filter = "EXISTS (SELECT FROM mqextended.subscriptions WHERE topic_filter='independent/#')"
                     eventually(saved_filter)
-                    send(pub, 0xa2, b'\x00\x02' + field(b'independent/#'))
-                    assert read(pub, 4) == b'\xb0\x02\x00\x02'
+                    unsubscribe(pub, b'independent/#')
                     eventually('NOT ' + saved_filter)
         # Reapplying the initial DDL must not reset the cursor or discard pending deliveries.
         sql(ddl)
@@ -621,6 +627,13 @@ def exercise(root):
             # Exercise CLOB and BLOB binds beyond Oracle 19c's standard
             # VARCHAR2/RAW limits, including a binary retained value.
             topics.append(b'page/' + b'x' * 4096)
+            with connect(a, b'edits') as edits:
+                subscribe(edits, b'edit/stable')
+                subscribe(edits, b'edit/replace')
+                subscribe(edits, b'edit/drop')
+                subscribe(edits, b'edit/rejoin')
+                send(edits, 0xe0)
+                assert not edits.recv(1)
             with connect(a, b'discard') as old:
                 subscribe(old, b'page/#')
                 subscribe(old, b'trash')
@@ -655,6 +668,13 @@ def exercise(root):
                 assert time.monotonic() < deadline, 'offline append was not materialized'
                 time.sleep(.05)
             assert metric(current, 'mqx_db_demand_rows_total') == reads
+            with connect(a, b'edits', resume=True) as edits:
+                subscribe(edits, b'edit/replace', 0)
+                unsubscribe(edits, b'edit/drop')
+                unsubscribe(edits, b'edit/rejoin')
+                subscribe(edits, b'edit/rejoin')
+                send(edits, 0xe0)
+                assert not edits.recv(1)
             with connect(a, b'pages', resume=True) as sub:
                 receive(sub, b'filter/' + topics[0], b'parked')
                 for topic in topics[1:]:
@@ -666,6 +686,27 @@ def exercise(root):
                 ping(sub)
             subscribe(fresh, b'retained')
             receive(fresh, b'retained', b'committed', retained=True)
+        with server(root, 1) as (a, current), connect(a, b'fresh', clean=True) as fresh:
+            with connect(a, b'edits', resume=True) as edits:
+                for name in (b'drop', b'rejoin', b'replace', b'stable'):
+                    publish(fresh, b'edit/' + name, name)
+                for name, qos in [(b'rejoin', 1), (b'replace', 0), (b'stable', 1)]:
+                    receive(edits, b'edit/' + name, name, qos=qos)
+                ping(edits)
+            # Reuse a client key before the next checkpoint. Its previous
+            # filters must not attach to the replacement session.
+            with connect(a, b'edits', clean=True) as edits:
+                subscribe(edits, b'edit/temporary')
+                send(edits, 0xe0)
+                assert not edits.recv(1)
+            with connect(a, b'edits') as edits:
+                subscribe(edits, b'edit/new')
+        with server(root, 1) as (a, current), connect(a, b'fresh', clean=True) as fresh:
+            with connect(a, b'edits', resume=True) as edits:
+                for name in (b'stable', b'temporary', b'new'):
+                    publish(fresh, b'edit/' + name, name)
+                receive(edits, b'edit/new', b'new')
+                ping(edits)
             publish(fresh, b'data', b'before-db-stop')
             if pg:
                 pg.send_signal(signal.SIGINT)
