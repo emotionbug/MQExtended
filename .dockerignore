@@ -6,8 +6,8 @@
 !crates/*/Cargo.toml
 !crates/*/src/
 !crates/*/src/**
-!crates/mqx-broker/sql/
-!crates/mqx-broker/sql/**
+!sql/
+!sql/**
 !LICENSE
 !THIRD-PARTY-NOTICES
 !packaging/

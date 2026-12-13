@@ -46,6 +46,7 @@ This example uses memory only. The default mode requires a [shared database](doc
 | Install it on a server | [Install on Linux](docs/install/linux.md) |
 | Run a cluster on Kubernetes | [Install on Kubernetes](docs/install/kubernetes.md) |
 | Configure SQL or use an AWS role | [Database setup and IAM](docs/operate/cluster.md) |
+| Give the DBA the schema | [PostgreSQL](sql/postgresql/), [MySQL and MariaDB](sql/mysql/), [Oracle](sql/oracle/) · [Manual installation](docs/operate/cluster.md#apply-the-sql-yourself) |
 | Replace a running Mosquitto | [Migrating from Mosquitto](docs/install/migrate-from-mosquitto.md) |
 | Look up a setting | [Broker configuration](docs/operate/configuration.md) |
 | Move to a new version | [Upgrades](docs/operate/upgrades.md) |

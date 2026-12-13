@@ -91,8 +91,8 @@ install -m 0644 -- LICENSE "$work/THIRD-PARTY-NOTICES" "$bundle/"
 install -m 0644 -- "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$bundle/RUST-COPYRIGHT.html"
 install -Dm 0644 -- packaging/linux/mqextended.json "$bundle/etc/mqextended.json"
 install -Dm 0644 -- packaging/linux/mqextended.service "$bundle/lib/systemd/system/mqextended.service"
-for sql in crates/mqx-broker/sql/*/*.sql; do
-    install -Dm 0644 -- "$sql" "$bundle/share/mqextended/${sql#crates/mqx-broker/}"
+for sql in sql/*/*.sql; do
+    install -Dm 0644 -- "$sql" "$bundle/share/mqextended/$sql"
 done
 cd "$bundle"
 sha256sum bin/mqextended etc/mqextended.json lib/systemd/system/mqextended.service \

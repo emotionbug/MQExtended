@@ -36,12 +36,13 @@ Omit `cafile` for a CA trusted by the system. Oracle uses a native Linux build, 
 `mqextended --test-config -c /etc/mqextended/mqextended.json` checks the settings and connection file without logging in. Start the service to check authentication and permissions. Restart after changing database settings or credentials.
 
 Without `shared_database`, the defaults are PostgreSQL, node ID `1` and `/etc/mqextended/database.conf`. A missing file or unavailable database stops startup. For a local broker without SQL, use `"standalone": true`. To save its state between runs, also set `"persistence": true`.
+
 ## Apply the SQL yourself
 
 Use this on RDS or any installation where the broker must not create tables. The DBA and broker can use different accounts. IAM controls login, not SQL permissions.
 
 1. Set `"schema_mode": "manual"` inside `shared_database` on **every** broker. For Helm, set `database.schemaMode: manual`.
-2. Give the DBA the SQL from the **target release**. The Linux bundle has `share/mqextended/sql/<engine>/001_initial.sql`. MariaDB uses `mysql/`. The image has the same files under `/usr/share/mqextended/sql`. To export the SQL without a login, run:
+2. Give the DBA the numbered SQL files from the **target release**. In the repository, open [PostgreSQL](../../sql/postgresql/), [MySQL and MariaDB](../../sql/mysql/) or [Oracle](../../sql/oracle/). The Linux bundle has the same directories under `share/mqextended/sql/` and the image under `/usr/share/mqextended/sql/`. To export the SQL without a login, run:
 
    ```sh
    mqextended --print-schema postgresql > mqextended.sql

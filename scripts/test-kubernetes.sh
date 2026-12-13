@@ -66,7 +66,7 @@ YAML
 "${k[@]}" expose pod db --port=5432
 "${k[@]}" wait --for=condition=Ready pod/db --timeout=180s
 # Apply the release SQL once, outside the broker Pods.
-for sql in crates/mqx-broker/sql/postgresql/*.sql; do
+for sql in sql/postgresql/*.sql; do
     "${k[@]}" exec -i db -- psql -X -U mqx -d mqx -v ON_ERROR_STOP=1 <"$sql"
 done
 values=(--set-string image.repository=mqextended --set-string image.tag=chart-test \

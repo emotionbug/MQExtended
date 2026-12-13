@@ -7,9 +7,13 @@ impl Engine {
     /// Ordered, append-only migration scripts. File 001 installs version 1.
     pub fn schema_migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Postgresql => &[include_str!("../../../sql/postgresql/001_initial.sql")],
-            Self::Mysql | Self::Mariadb => &[include_str!("../../../sql/mysql/001_initial.sql")],
-            Self::Oracle => &[include_str!("../../../sql/oracle/001_initial.sql")],
+            Self::Postgresql => &[include_str!(
+                "../../../../../sql/postgresql/001_initial.sql"
+            )],
+            Self::Mysql | Self::Mariadb => {
+                &[include_str!("../../../../../sql/mysql/001_initial.sql")]
+            }
+            Self::Oracle => &[include_str!("../../../../../sql/oracle/001_initial.sql")],
         }
     }
 }
