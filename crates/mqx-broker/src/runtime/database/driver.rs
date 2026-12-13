@@ -155,7 +155,20 @@ impl Driver {
                 let wake = Wake::Listen(notify, reader);
                 client.batch_execute("SET synchronous_commit=on; SET statement_timeout='4s'; SET idle_in_transaction_session_timeout='4s'").await?;
                 if journal {
-                    client.batch_execute("LISTEN mqextended_changed").await?;
+                    // The append plan is independent of payload and lane. Avoid
+                    // replanning the array bind and compress large batches with
+                    // LZ4 where available. Respect explicit operator settings.
+                    client
+                        .batch_execute(
+                            "LISTEN mqextended_changed;
+                         SELECT set_config(s.name, pref.value, false)
+                         FROM pg_catalog.pg_settings s
+                         JOIN (VALUES ('plan_cache_mode','force_generic_plan'),
+                                      ('default_toast_compression','lz4')) pref(name,value)
+                           ON s.name=pref.name
+                         WHERE s.source='default' AND pref.value=ANY(s.enumvals)",
+                        )
+                        .await?;
                     client
                         .query_one(
                             "SELECT set_config('mqx.node_id', $1, false)",

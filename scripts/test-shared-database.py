@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from test_postgres import postgres, binaries
 BINARY = Path(os.environ.get('MQEXTENDED_BIN', 'target/debug/mqextended')).resolve()
@@ -162,7 +163,9 @@ def server(root, node, *, mode=SCHEMA_MODE, error=None):
 def materialized(root):
     return int(subprocess.check_output([
         binaries() / 'psql', '-h', root, '-U', 'mqx', '-d', 'postgres', '-XAt',
-        '-c', 'SELECT applied FROM mqextended.mqtt_state WHERE applied=(SELECT pos FROM mqextended.head)',
+        '-c', '''SELECT s.applied FROM mqextended.mqtt_state s CROSS JOIN mqextended.head h
+                 WHERE s.applied=greatest(h.pos,(SELECT max(pos) FROM mqextended.journal_lanes))
+                   AND s.applied_count=h.written+(SELECT sum(written) FROM mqextended.journal_lanes)''',
     ]))
 
 
@@ -193,15 +196,24 @@ def schema_lifecycle(root):
                 session.stdin.close()
                 session.wait(timeout=5)
 
+    def join_peer():
+        with server(root, 3, mode='manual') as (mqtt, _), connect(mqtt, b'joiner', clean=True) as peer:
+            ping(peer)
+
     def independent_progress(mqtt):
-        with connect(mqtt, b'lock-test', clean=True) as pub:
+        with connect(mqtt, b'lock-test', clean=True) as pub, ThreadPoolExecutor(max_workers=1) as pool:
             with hold('SELECT 1 FROM mqextended.mqtt_state FOR UPDATE'):
                 publish(pub, b'locked', b'before')
                 eventually("""EXISTS (SELECT FROM pg_stat_activity WHERE application_name='mqextended'
                               AND wait_event_type='Lock' AND query LIKE '%mqtt_state%FOR UPDATE%')""")
-                # A blocked row writer must not hold up journal commits.
+                # Neither a blocked projection nor a joining broker waiting for
+                # that projection may freeze the live broker's journal writes.
+                joining = pool.submit(join_peer)
+                eventually("""EXISTS (SELECT FROM pg_stat_activity WHERE application_name='mqextended'
+                              AND wait_event_type='Lock' AND query LIKE '%runtime_data%FOR UPDATE%')""")
                 publish(pub, b'locked', b'after')
                 assert sql('SELECT applied < (SELECT max(pos) FROM mqextended.journal_lanes) FROM mqextended.mqtt_state') == 't'
+            joining.result()
             with hold('SELECT 1 FROM mqextended.head FOR UPDATE'):
                 # MQTT data writes no longer take the control row's lock.
                 publish(pub, b'locked', b'parallel')
@@ -378,7 +390,21 @@ def schema_lifecycle(root):
         with server(root, 1, mode='manual') as (a, first), server(root, 2, mode='manual') as (b, _):
             parallel_writers(a, b)
             assert first.wait(timeout=6) != 0
-        print('postgresql: DBA install, parallel commits, rollback, independent renewal, incremental MQTT rows, QoS 2 restart and cleanup passed')
+        # Lose a committed but unprojected command. A rejected restart must
+        # not reserve a new node ID, add a lane or retire any other broker.
+        with server(root, 4, mode='manual') as (mqtt, writer), connect(mqtt, b'gap', clean=True) as pub:
+            with hold('SELECT 1 FROM mqextended.mqtt_state FOR UPDATE'):
+                publish(pub, b'gap', b'unprojected-command')
+                writer.kill()
+                writer.wait(timeout=5)
+        assert sql("""DELETE FROM mqextended.journal
+                      WHERE position(convert_to('unprojected-command','UTF8') IN data)>0 RETURNING 1""") == '1'
+        members = sql('SELECT id,token FROM mqextended.nodes ORDER BY id')
+        with server(root, 7, mode='manual', error=b'gap in shared database journal'):
+            pass
+        assert sql('SELECT id,token FROM mqextended.nodes ORDER BY id') == members
+        assert sql('SELECT count(*) FROM mqextended.journal_lanes WHERE lane=7') == '0'
+        print('postgresql: DBA install, parallel commits, rollback, concurrent startup, gap rejection, incremental MQTT rows, QoS 2 restart and cleanup passed')
 
 def exercise(root):
     if ENGINE != 'postgresql':

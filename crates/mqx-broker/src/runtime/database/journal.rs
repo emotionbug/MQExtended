@@ -5,9 +5,9 @@
 //! the next round. A reader waits for writers already inside that step, then
 //! samples all tails in one snapshot. Later writers must pick a higher round.
 //! No write lock or database transaction survives into replay or socket I/O.
-use super::{Data, Driver, Error, Int, ResultDb, Worker, driver::Row};
+use super::{Data, Driver, Error, Int, ResultDb, Token, Worker, driver::Row};
 use tokio_postgres::{
-    Client,
+    Client, Statement,
     types::{ToSql, Type},
 };
 
@@ -87,20 +87,34 @@ impl Worker {
         self.tip().await
     }
 
+    async fn postgres(&self) -> ResultDb<Option<(&Client, &PgQueries)>> {
+        let Driver::Postgres(client) = &self.client else {
+            return Ok(None);
+        };
+        let queries = self
+            .pg_queries
+            .get_or_try_init(|| PgQueries::prepare(client))
+            .await?;
+        Ok(Some((client, queries)))
+    }
+
     async fn tip(&mut self) -> ResultDb<Cut> {
-        if let Driver::Postgres(client) = &self.client {
-            return Ok(pg_tip(client).await?);
+        if let Some((client, queries)) = self.postgres().await? {
+            return Ok(queries.tip(client).await?);
         }
-        let rows = self.client.query("SELECT pos,written FROM {db}head UNION ALL SELECT pos,written FROM {db}journal_lanes", vec![]).await?;
-        let mut cut = Cut::default();
-        for row in rows {
-            cut.pos = cut.pos.max(row.number(0)?);
-            cut.written = cut
-                .written
-                .checked_add(row.number(1)?)
-                .ok_or(Error::BadRow)?;
-        }
-        Ok(cut)
+        let row = self
+            .client
+            .one(
+                "SELECT MAX(pos),SUM(written) FROM (
+                SELECT pos,written FROM {db}head UNION ALL SELECT pos,written FROM {db}journal_lanes
+             ) tails",
+                vec![],
+            )
+            .await?;
+        Ok(Cut {
+            pos: row.number(0)?,
+            written: row.number(1)?,
+        })
     }
 
     pub(super) async fn sealed(&mut self) -> ResultDb<Cut> {
@@ -110,8 +124,12 @@ impl Worker {
         if tip.pos == self.applied {
             return Ok(tip);
         }
-        if let Driver::Postgres(client) = &self.client {
-            return Ok(pg_cut(client, false).await?);
+        self.seal_changed().await
+    }
+
+    async fn seal_changed(&mut self) -> ResultDb<Cut> {
+        if let Some((client, queries)) = self.postgres().await? {
+            return Ok(queries.cut(client, false).await?);
         }
         self.client.begin().await?;
         // Pin membership before scanning lanes: a reader that waited on a
@@ -135,18 +153,10 @@ impl Worker {
     }
 
     pub(super) async fn peer_page(&mut self, end: i64, base: i64, last: i64) -> ResultDb<Vec<Row>> {
-        if let Driver::Postgres(client) = &self.client {
-            // The replay bounds are known integers. Avoid preparing a fresh
-            // statement and making a second network trip for every page.
-            let args: &[(&(dyn ToSql + Sync), Type)] = &[
-                (&self.applied, Type::INT8),
-                (&end, Type::INT8),
-                (&base, Type::INT8),
-                (&last, Type::INT8),
-            ];
-            let rows = client.query_typed(
-                "SELECT pos,data FROM mqextended.journal WHERE pos>$1 AND pos<=$2 AND (pos<=$3 OR pos>$4) ORDER BY pos LIMIT 64", args
-            ).await?;
+        if let Some((client, queries)) = self.postgres().await? {
+            let rows = client
+                .query(&queries.page, &[&self.applied, &end, &base, &last])
+                .await?;
             return Ok(rows.into_iter().map(Row::Postgres).collect());
         }
         let sql = if matches!(self.client, Driver::Oracle(_)) {
@@ -159,6 +169,39 @@ impl Worker {
             .await
     }
 
+    // MySQL and Oracle must take the lane lock in a separate statement,
+    // before the snapshot used to check the lease and choose a position.
+    async fn reserve_lane(&mut self, lane: i64, count: i64) -> ResultDb<i64> {
+        self.client.begin().await?;
+        self.client
+            .one(
+                "SELECT pos FROM {db}journal_lanes WHERE lane=? FOR UPDATE",
+                vec![Int(lane)],
+            )
+            .await?;
+        let tip = self
+            .client
+            .query(
+                "SELECT GREATEST(pos,(SELECT MAX(pos) FROM {db}journal_lanes)) FROM {db}head
+             WHERE EXISTS (SELECT 1 FROM {db}nodes WHERE id=? AND token=? AND expires>{now})",
+                vec![Int(self.id), Token(self.token)],
+            )
+            .await?;
+        let pos = tip.first().ok_or(Error::Fenced)?.number(0)?;
+        let base = (pos / ROUND + 1)
+            .checked_mul(ROUND)
+            .and_then(|round| round.checked_add(lane * WIDTH))
+            .ok_or(Error::BadRow)?;
+        let end = base.checked_add(count).ok_or(Error::BadRow)?;
+        self.client
+            .exec(
+                "UPDATE {db}journal_lanes SET pos=?,written=written+? WHERE lane=?",
+                vec![Int(end), Int(count), Int(lane)],
+            )
+            .await?;
+        Ok(base)
+    }
+
     pub(super) async fn write_batch(
         &mut self,
         encoded: Vec<Vec<u8>>,
@@ -168,32 +211,13 @@ impl Worker {
         let count = encoded.len() as i64;
         let (base, cut) = if parallel {
             let lane = self.lane();
-            if let Driver::Postgres(client) = &self.client {
-                return pg_write(client, self.id, &self.token, lane, &encoded)
+            if let Some((client, queries)) = self.postgres().await? {
+                return queries
+                    .write(client, self.id, &self.token, lane, &encoded)
                     .await
                     .map(Some);
             }
-            self.client.begin().await?;
-            self.client
-                .one(
-                    "SELECT pos FROM {db}journal_lanes WHERE lane=? FOR UPDATE",
-                    vec![Int(lane)],
-                )
-                .await?;
-            self.check_owner(false).await?;
-            let tip = self.tip().await?;
-            let base = (tip.pos / ROUND + 1)
-                .checked_mul(ROUND)
-                .and_then(|round| round.checked_add(lane * WIDTH))
-                .ok_or(Error::BadRow)?;
-            let end = base.checked_add(count).ok_or(Error::BadRow)?;
-            self.client
-                .exec(
-                    "UPDATE {db}journal_lanes SET pos=?,written=written+? WHERE lane=?",
-                    vec![Int(end), Int(count), Int(lane)],
-                )
-                .await?;
-            (base, None)
+            (self.reserve_lane(lane, count).await?, None)
         } else {
             let mut cut = self.lock().await?;
             if !self.check_owner(coordinator).await? {
@@ -225,74 +249,100 @@ impl Worker {
         self.client.finish(true).await?;
         let cut = match cut {
             Some(cut) => cut,
-            None => self.sealed().await?,
+            // Our commit necessarily advanced the tip; skip the idle poll.
+            None => self.seal_changed().await?,
         };
         Ok(Some((base, cut)))
     }
 }
 
-async fn pg_tip(client: &Client) -> Result<Cut, tokio_postgres::Error> {
-    let rows = client.query_typed("SELECT max(pos),sum(written)::bigint FROM (
-            SELECT pos,written FROM mqextended.head UNION ALL SELECT pos,written FROM mqextended.journal_lanes
-        ) AS tails", &[]).await?;
-    Ok(Cut {
-        pos: rows[0].try_get(0)?,
-        written: rows[0].try_get(1)?,
-    })
+// Prepared once on the journal connection, after the schema is installed.
+pub(super) struct PgQueries {
+    tip: Statement,
+    page: Statement,
+    lock_lane: Statement,
+    append: Statement,
 }
 
-// ROW EXCLUSIVE locks are compatible with each other. SHARE readers can
-// overlap one another, and wait only for the ongoing writes. Both take a
-// fresh READ COMMITTED snapshot *after* their lock statement returns.
-async fn pg_cut(client: &Client, notify: bool) -> Result<Cut, tokio_postgres::Error> {
-    let finish = if notify {
-        "COMMIT; SELECT pg_notify('mqextended_changed',current_setting('mqx.node_id'))"
-    } else {
-        "COMMIT"
-    };
-    let ((), cut, ()) = tokio::try_join!(biased;
-        client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; LOCK TABLE mqextended.journal_lanes IN SHARE MODE"),
-        pg_tip(client),
-        client.batch_execute(finish),
-    )?;
-    Ok(cut)
-}
+impl PgQueries {
+    async fn prepare(client: &Client) -> Result<Self, tokio_postgres::Error> {
+        let types = [
+            Type::INT8,
+            Type::BYTEA,
+            Type::BYTEA_ARRAY,
+            Type::INT8,
+            Type::INT8,
+            Type::INT8,
+        ];
+        let (tip, page, lock_lane, append) = tokio::try_join!(
+            client.prepare("SELECT max(pos),sum(written)::bigint FROM (
+                SELECT pos,written FROM mqextended.head UNION ALL SELECT pos,written FROM mqextended.journal_lanes
+            ) AS tails"),
+            client.prepare("SELECT pos,data FROM mqextended.journal WHERE pos>$1 AND pos<=$2 AND (pos<=$3 OR pos>$4) ORDER BY pos LIMIT 64"),
+            client.prepare("SELECT lane FROM mqextended.journal_lanes WHERE lane=$1 FOR UPDATE"),
+            client.prepare_typed("WITH tip AS (
+                SELECT greatest(pos, (SELECT max(pos) FROM mqextended.journal_lanes)) AS last_pos FROM mqextended.head
+            ), advanced AS (
+                UPDATE mqextended.journal_lanes SET pos=(last_pos / $5 + 1)*$5 + $4*$6 + cardinality($3),
+                    written=written+cardinality($3) FROM tip
+                WHERE lane=$4 AND EXISTS (SELECT 1 FROM mqextended.nodes WHERE id=$1 AND token=$2 AND expires>clock_timestamp())
+                RETURNING pos-cardinality($3) AS base
+            ), written AS (
+                INSERT INTO mqextended.journal (pos,data)
+                SELECT base+n,data FROM advanced,unnest($3) WITH ORDINALITY AS batch(data,n)
+            ) SELECT base FROM advanced", &types),
+        )?;
+        Ok(Self {
+            tip,
+            page,
+            lock_lane,
+            append,
+        })
+    }
 
-async fn pg_write(
-    client: &Client,
-    id: i64,
-    token: &[u8; 16],
-    lane: i64,
-    encoded: &[Vec<u8>],
-) -> ResultDb<(i64, Cut)> {
-    let params: &[(&(dyn ToSql + Sync), Type)] = &[
-        (&id, Type::INT8),
-        (token, Type::BYTEA),
-        (&encoded, Type::BYTEA_ARRAY),
-        (&lane, Type::INT8),
-        (&ROUND, Type::INT8),
-        (&WIDTH, Type::INT8),
-    ];
-    // tokio-postgres sends these commands in first-poll order. Pipeline the
-    // barrier *after* COMMIT, never upgrade a writer's lock to a reader lock.
-    let lane_param: &[(&(dyn ToSql + Sync), Type)] = &[(&lane, Type::INT8)];
-    let ((), _, rows, (), cut) = tokio::try_join!(biased;
-        client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; LOCK TABLE mqextended.journal_lanes IN ROW EXCLUSIVE MODE"),
-        client.query_typed("SELECT lane FROM mqextended.journal_lanes WHERE lane=$1 FOR UPDATE", lane_param),
-        client.query_typed("WITH tip AS (
-            SELECT greatest(pos, (SELECT max(pos) FROM mqextended.journal_lanes)) AS last_pos FROM mqextended.head
-        ), advanced AS (
-            UPDATE mqextended.journal_lanes SET pos=(last_pos / $5 + 1)*$5 + $4*$6 + cardinality($3),
-                written=written+cardinality($3) FROM tip
-            WHERE lane=$4 AND EXISTS (SELECT 1 FROM mqextended.nodes WHERE id=$1 AND token=$2 AND expires>clock_timestamp())
-            RETURNING pos-cardinality($3) AS base
-        ), written AS (
-            INSERT INTO mqextended.journal (pos,data)
-            SELECT base+n,data FROM advanced,unnest($3) WITH ORDINALITY AS batch(data,n)
-        ) SELECT base FROM advanced",params),
-        client.batch_execute("COMMIT"),
-        pg_cut(client,true),
-    )?;
-    let base = rows.first().ok_or(Error::Fenced)?.try_get(0)?;
-    Ok((base, cut))
+    async fn tip(&self, client: &Client) -> Result<Cut, tokio_postgres::Error> {
+        let row = client.query_one(&self.tip, &[]).await?;
+        Ok(Cut {
+            pos: row.try_get(0)?,
+            written: row.try_get(1)?,
+        })
+    }
+
+    // SHARE readers can overlap each other. Wait for the writers, then
+    // sample all lanes in a fresh READ COMMITTED statement.
+    async fn cut(&self, client: &Client, notify: bool) -> Result<Cut, tokio_postgres::Error> {
+        let finish = if notify {
+            "COMMIT; SELECT pg_notify('mqextended_changed',current_setting('mqx.node_id'))"
+        } else {
+            "COMMIT"
+        };
+        let ((), cut, ()) = tokio::try_join!(biased;
+            client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; LOCK TABLE mqextended.journal_lanes IN SHARE MODE"),
+            self.tip(client),
+            client.batch_execute(finish),
+        )?;
+        Ok(cut)
+    }
+
+    async fn write(
+        &self,
+        client: &Client,
+        id: i64,
+        token: &[u8; 16],
+        lane: i64,
+        encoded: &[Vec<u8>],
+    ) -> ResultDb<(i64, Cut)> {
+        let params: &[&(dyn ToSql + Sync)] = &[&id, token, &encoded, &lane, &ROUND, &WIDTH];
+        let lane_param: &[&(dyn ToSql + Sync)] = &[&lane];
+        // First-poll order matters. Acquire the reader barrier after COMMIT,
+        // never by upgrading the writer's lock.
+        let ((), _, row, (), cut) = tokio::try_join!(biased;
+            client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; LOCK TABLE mqextended.journal_lanes IN ROW EXCLUSIVE MODE"),
+            client.query_one(&self.lock_lane, lane_param),
+            client.query_opt(&self.append, params),
+            client.batch_execute("COMMIT"),
+            self.cut(client, true),
+        )?;
+        Ok((row.ok_or(Error::Fenced)?.try_get(0)?, cut))
+    }
 }

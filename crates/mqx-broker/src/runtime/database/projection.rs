@@ -688,33 +688,37 @@ impl Driver {
         )?;
         Ok(state)
     }
+
+    pub(super) async fn load_checkpoint(&mut self) -> ResultDb<Option<(State, i64)>> {
+        let meta = self.one("SELECT applied,runtime_data,security_data,telemetry_data,iot_data,applied_count FROM {db}mqtt_state WHERE singleton=1 FOR UPDATE", vec![]).await?;
+        let position = meta.number(0)?;
+        let count = meta.number(5)?;
+        if !(0..=position).contains(&count) || (count == 0) != (position == 0) {
+            return Err(Error::BadRow);
+        }
+        // Check both ends in one snapshot: a concurrent writer commits its
+        // counter and rows together. This is not a replay barrier. Reject gaps
+        // before committing a new lease or retiring an expired peer.
+        let valid = self.one(
+            "SELECT COUNT(*) FROM (
+                SELECT COALESCE(MAX(pos),0) AS pos, COALESCE(SUM(written),0) AS written
+                FROM (SELECT pos,written FROM {db}head UNION ALL SELECT pos,written FROM {db}journal_lanes) tails
+             ) t CROSS JOIN (
+                SELECT MAX(pos) AS pos, COUNT(*) AS entries FROM {db}journal WHERE pos>?
+             ) j WHERE t.pos=COALESCE(j.pos,?) AND t.written=j.entries+?",
+            vec![Int(position), Int(position), Int(count)],
+        ).await?;
+        if valid.number(0)? != 1 {
+            return Err(Error::Gap(position));
+        }
+        if position == 0 {
+            return Ok(None);
+        }
+        Ok(Some((self.load_rows(position as u64, meta).await?, count)))
+    }
 }
 
 impl Worker {
-    // All writers are fenced until the new reader is registered. The state
-    // cursor protects all child tables from a concurrent projection commit.
-    pub(super) async fn restore_rows(&mut self, head: super::Cut) -> ResultDb<()> {
-        let meta = self.client.one("SELECT applied,runtime_data,security_data,telemetry_data,iot_data,applied_count FROM {db}mqtt_state WHERE singleton=1 FOR UPDATE", vec![]).await?;
-        let position = meta.number(0)?;
-        let count = meta.number(5)?;
-        if !(0..=head.pos).contains(&position)
-            || !(0..=head.written).contains(&count)
-            || (count == 0) != (position == 0)
-            || count > position
-        {
-            return Err(Error::BadRow);
-        }
-        if position > 0 {
-            let state = self.client.load_rows(position as u64, meta).await?;
-            self.view.machine.write().unwrap().install(state)?;
-            self.applied = position;
-            self.view
-                .applied_count
-                .store(count, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
     // At shutdown the last broker owns the final loss record. A new broker
     // could already have advanced the durable cursor while we were stopping.
     pub(super) async fn drain_rows(&mut self, end: super::Cut) -> ResultDb<()> {

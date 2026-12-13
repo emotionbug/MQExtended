@@ -60,6 +60,22 @@ enum Entry {
     Lost { node: u64, now: Duration },
 }
 
+impl Entry {
+    fn parallel(&self) -> bool {
+        matches!(self, Self::Command(cmd) if matches!(**cmd, Command::EagerBatch(_)))
+    }
+
+    fn encode(&self) -> ResultDb<Vec<u8>> {
+        // The data path has fixed fields. Keep named maps for control and
+        // extension types that can omit fields during serialization.
+        Ok(if self.parallel() {
+            rmp_serde::to_vec(self)?
+        } else {
+            rmp_serde::to_vec_named(self)?
+        })
+    }
+}
+
 enum Request {
     Append(Box<Command>, bool, oneshot::Sender<Option<Applied>>),
     Refresh(oneshot::Sender<()>),
@@ -162,6 +178,7 @@ impl Database {
         let (sender, rx) = mpsc::channel(128);
         let mut worker = Worker {
             client,
+            pg_queries: Default::default(),
             id: owner.node as i64,
             token: owner.incarnation,
             view: view.clone(),
@@ -381,6 +398,7 @@ struct LocalBatch {
 
 struct Worker {
     client: Driver,
+    pg_queries: tokio::sync::OnceCell<journal::PgQueries>,
     id: i64,
     token: [u8; 16],
     view: Arc<View>,
@@ -390,7 +408,7 @@ struct Worker {
 
 impl Worker {
     async fn append(&mut self, pos: i64, entry: &Entry) -> ResultDb<()> {
-        let bytes = rmp_serde::to_vec_named(entry)?;
+        let bytes = entry.encode()?;
         if let Driver::Postgres(client) = &self.client {
             client
                 .execute(
@@ -418,7 +436,7 @@ impl Worker {
     }
     // Called under the head lock. No new incarnation can register between
     // removing a lease and committing its ordered will and disconnect effects.
-    async fn retire(&mut self, mut pos: Cut, leaving: i64, now: Duration) -> ResultDb<Cut> {
+    async fn retire(&mut self, mut cut: Cut, leaving: i64, now: Duration) -> ResultDb<Cut> {
         let expired = self
             .client
             .query(
@@ -431,9 +449,9 @@ impl Worker {
             self.client
                 .exec("DELETE FROM {db}nodes WHERE id=?", vec![Int(id)])
                 .await?;
-            pos.advance(1)?;
+            cut.advance(1)?;
             self.append(
-                pos.pos,
+                cut.pos,
                 &Entry::Lost {
                     node: id as u64,
                     now,
@@ -441,10 +459,13 @@ impl Worker {
             )
             .await?;
         }
-        Ok(pos)
+        Ok(cut)
     }
     async fn initialize(&mut self) -> ResultDb<()> {
+        // Pin the MQTT rows and prevent pruning before taking any writer
+        // locks. Normal traffic can continue throughout the database load.
         self.client.begin().await?;
+        let checkpoint = self.client.load_checkpoint().await?;
         let config = self.view.machine.read().unwrap().config.startup().clone();
         let limits = config.reloadable_limits();
         let settings = rmp_serde::to_vec(&(
@@ -497,17 +518,21 @@ impl Worker {
             .into());
         }
         drop(head);
-        let mut pos = self.register_lane().await?;
-        self.restore_rows(pos).await?;
-        if pos.pos == 0 {
-            pos.advance(1)?;
+        if let Some((state, count)) = checkpoint {
+            self.applied = state.applied as i64;
+            self.view.machine.write().unwrap().install(state)?;
+            self.view.applied_count.store(count, Ordering::Relaxed);
+        }
+        let mut cut = self.register_lane().await?;
+        if cut.pos == 0 {
+            cut.advance(1)?;
             self.append(
-                pos.pos,
+                cut.pos,
                 &Entry::Command(Box::new(Command::ReloadLimits(limits))),
             )
             .await?;
         }
-        self.retire(pos, 0, wall_now()).await?;
+        self.retire(cut, 0, wall_now()).await?;
         if self
             .client
             .one(
@@ -665,7 +690,7 @@ impl Worker {
             return Ok(None);
         }
         let first = Entry::Command(command);
-        let data = rmp_serde::to_vec_named(&first)?;
+        let data = first.encode()?;
         let mut size = data.len();
         let mut encoded = vec![data];
         let mut entries = vec![(first, reply)];
@@ -682,7 +707,7 @@ impl Worker {
                         continue;
                     }
                     let entry = Entry::Command(cmd);
-                    let data = rmp_serde::to_vec_named(&entry)?;
+                    let data = entry.encode()?;
                     size += data.len();
                     encoded.push(data);
                     entries.push((entry, tx));
@@ -693,9 +718,7 @@ impl Worker {
                 }
             }
         }
-        let parallel = !coordinator && entries.iter().all(|(entry,_)| {
-            matches!(entry, Entry::Command(cmd) if matches!(**cmd, Command::EagerBatch(_)))
-        });
+        let parallel = !coordinator && entries.iter().all(|(entry, _)| entry.parallel());
         if let Some((base, cut)) = self.write_batch(encoded, parallel, coordinator).await? {
             self.catch_up(cut, Some(LocalBatch { base, entries }))
                 .await?;

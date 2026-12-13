@@ -8,6 +8,8 @@ Create a separate database for each deployment (a user schema on Oracle). By def
 
 Allow three database connections per broker: one for the journal, one for lease renewal and one for MQTT rows. Allow extra connections for rolling upgrades and `--check-schema`.
 
+On PostgreSQL, the journal connection reuses query plans and uses LZ4 compression for large records when the server supports it. Explicit `plan_cache_mode` and `default_toast_compression` settings take precedence. The broker does not change database-wide defaults.
+
 Put the connection details in a file readable only by the broker. For `/etc/mqextended/database.conf`, choose **one** line:
 
 | `engine` | File contents |
