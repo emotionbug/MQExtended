@@ -64,7 +64,7 @@ Use arrays for [listeners](#listeners), [plugins](#plugins) and [bridges](#bridg
 | `global_max_connections`, `max_inflight_bytes`, `max_queued_messages`, `max_queued_bytes` | Integer limits. The queue defaults to 1,000 messages and 16 MiB per client. |
 | `max_subscriptions_per_client`, `global_max_subscriptions` | 1,024 filters per session and 1,000,000 in total. Replacing an existing filter does not use a new slot. Shared filters count for each member. |
 | `global_max_retained_messages`, `global_max_retained_bytes` | 100,000 topics and 256 MiB of retained payloads. To clear a topic even at the limit, publish an empty retained payload to it. |
-| `global_max_queued_messages`, `global_max_queued_bytes` | 1,000,000 deliveries and 1 GiB of payloads across session inboxes, including in-flight, incoming QoS 2 and pending ACL deliveries. A copy for each subscriber counts separately. |
+| `global_max_queued_messages`, `global_max_queued_bytes` | 1,000,000 messages and 1 GiB of payloads across session inboxes and wills waiting for an ACL decision. Includes in-flight deliveries, incoming QoS 2 and deliveries waiting for ACL checks. Each subscriber’s copy counts separately. |
 | `max_journal_bytes` | SQL only. Pause admission at 256 MiB of committed journal data and resume below 75% of the threshold. Checked every second, not a hard disk quota. |
 | `memory_high_watermark` | Linux only. Process RSS in bytes at which the broker refuses new MQTT work. Default `0` (off). Requires a restart. |
 | `max_inflight_messages`, `max_keepalive` | Integers; `max_inflight_messages` accepts up to 65535, and 65535 or a nonpositive value means unlimited. `max_keepalive` is 0–65535 seconds. |

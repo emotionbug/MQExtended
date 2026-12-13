@@ -363,7 +363,7 @@ fn draining_acl_deliveries_and_wills_releases_burst_capacity() {
     assert!(state.sessions[&subscriber.id].pending.capacity() <= 4);
     resolve_for(&mut state, VerdictTarget::Will, allowed_wills);
     assert_eq!(state.retained.count(), count as i64);
-    assert!(state.pending_wills.capacity() <= 4);
+    assert_eq!(state.storage_metrics().queued_messages, 0);
 }
 
 #[test]
@@ -884,7 +884,7 @@ fn parked_wills_and_delivery_survive_database_snapshot_but_not_standalone_persis
         NOW,
     );
     assert!(resolve(&mut state, vec![second]).effects.is_empty());
-    assert_eq!(state.pending_wills.len(), 2);
+    assert_eq!(state.pending_wills.ordered.len(), 2);
     assert!(state.sessions[&subscriber.id].pending.front().is_some());
 
     let persistent = state.persistent_snapshot(NOW);
@@ -901,16 +901,67 @@ fn parked_wills_and_delivery_survive_database_snapshot_but_not_standalone_persis
 
     let snapshot = state.snapshot();
     state.restore(&snapshot).unwrap();
-    assert_eq!(state.pending_wills.len(), 2);
+    assert_eq!(state.pending_wills.ordered.len(), 2);
     resolve_for(&mut state, VerdictTarget::Will, vec![first]);
-    assert!(state.pending_wills.is_empty());
+    assert!(state.pending_wills.front().is_none());
     assert_eq!(state.retained.count(), 1);
 
     state.restore(&snapshot).unwrap();
     let deadline = NOW + crate::inbox::MAX_MESSAGE_AGE;
     state.apply(Command::Expire(deadline));
-    assert!(state.pending_wills.is_empty());
+    assert!(state.pending_wills.front().is_none());
     assert_eq!(state.retained.count(), 0);
+}
+
+#[test]
+fn pending_wills_share_queue_limits_and_expire_out_of_order_after_restore() {
+    let mut state = state(BrokerConfig {
+        storage: crate::StorageLimits {
+            global_max_queued_messages: 2,
+            global_max_queued_bytes: 7,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let queue = |state: &mut State, topic: &str, payload: &'static [u8], expiry| {
+        state.publish_will(
+            PendingWill {
+                source: claim("publisher", true, true).publisher,
+                packet: LastWill {
+                    topic: topic.into(),
+                    payload: Bytes::from_static(payload),
+                    qos: QoS::AtLeastOnce,
+                    retain: true,
+                },
+                properties: vec![],
+                expiry,
+                internal_bridge: false,
+                published_at: NOW,
+            },
+            NOW,
+            &mut Vec::new(),
+        );
+    };
+    queue(&mut state, "first", b"first", 0);
+    queue(&mut state, "oversize", b"big", 0);
+    queue(&mut state, "short", b"ok", 2);
+    queue(&mut state, "full", b"", 0);
+    assert_eq!(state.sys_counters.get(Metric::Dropped), 2);
+    let snapshot = state.snapshot();
+    state.restore(&snapshot).unwrap();
+    assert_eq!(state.storage_metrics().queued_messages, 2);
+    assert_eq!(state.storage_metrics().queued_bytes, 7);
+    state.apply(Command::Expire(NOW + Duration::from_secs(3)));
+    assert_eq!(state.storage_metrics().queued_bytes, 5);
+    assert_eq!(state.storage_metrics().queued_messages, 1);
+    queue(&mut state, "last", b"ok", 0);
+    let allowed = ["first", "last"]
+        .map(|topic| check("publisher", topic, AclAccess::Write, Verdict::Allow, NOW));
+    resolve_for(&mut state, VerdictTarget::Will, allowed.into());
+    assert!(state.retained.get("first").is_some());
+    assert!(state.retained.get("last").is_some());
+    assert_eq!(state.storage_metrics().queued_messages, 0);
+    assert_eq!(state.storage_metrics().queued_bytes, 0);
 }
 
 #[test]

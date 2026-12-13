@@ -529,9 +529,7 @@ pub(crate) struct State {
     dynamic_security: Option<DynamicPolicy>,
     limits: Option<ReloadableLimits>,
     verdicts: VerdictCache,
-    pending_wills: VecDeque<PendingWill>,
-    #[serde(skip)]
-    pending_will_expiry: Option<Duration>,
+    pending_wills: PendingWills,
     #[serde(skip)]
     pending_sessions: PendingSessions,
     #[serde(skip)]
@@ -568,6 +566,18 @@ struct QueueExpiry {
 }
 
 impl QueueExpiry {
+    fn with_wills(wills: &PendingWills) -> Self {
+        Self {
+            messages: wills.ordered.len(),
+            bytes: wills
+                .ordered
+                .values()
+                .map(|will| will.packet.payload.len() as u64)
+                .sum(),
+            ..Self::default()
+        }
+    }
+
     fn accepts(&self, config: &BrokerConfig, size: usize) -> bool {
         Self::fits(config.storage, self.messages, self.bytes, size)
     }
@@ -1003,7 +1013,7 @@ impl State {
             self.wills.first_key_value().map(|(&(time, _), _)| time),
             self.retain_sweep,
             self.queue_expiry.at,
-            self.pending_will_expiry,
+            self.pending_wills.next_expiry(),
             self.verdicts.next_expiry(),
             self.pending_import.as_ref().map(PendingImport::deadline),
             self.iot_connections
@@ -1270,13 +1280,8 @@ impl State {
         restored.startup_config = self.startup_config.clone();
         restored.external_plugins = self.external_plugins.clone();
         restored.verdicts.rebuild_deadlines();
-        restored.pending_will_expiry = restored
-            .pending_wills
-            .iter()
-            .map(PendingWill::deadline)
-            .min();
         let saved_tick = restored.queue_expiry.at;
-        restored.queue_expiry = QueueExpiry::default();
+        restored.queue_expiry = QueueExpiry::with_wills(&restored.pending_wills);
         for (id, session) in restored.sessions.iter_mut() {
             restored.queue_expiry.restore(session);
             if let Some(bridge) = &session.internal_bridge {
@@ -1670,7 +1675,7 @@ impl State {
         if self.queue_expiry.at.is_some_and(|at| at <= now) {
             self.expire_queues(now, effects);
         }
-        if self.pending_will_expiry.is_some_and(|at| at <= now) {
+        if self.pending_wills.next_expiry().is_some_and(|at| at <= now) {
             self.expire_parked_wills(now, effects);
         }
         // will_delay.c: will_delay__check publishes even when the session
@@ -1715,7 +1720,7 @@ impl State {
     }
 
     fn rebuild_queue_expiry(&mut self) {
-        let mut expiry = QueueExpiry::default();
+        let mut expiry = QueueExpiry::with_wills(&self.pending_wills);
         for session in self.sessions.values_mut() {
             expiry.restore(session);
         }
@@ -2996,19 +3001,31 @@ impl State {
                 self.publish(will.into_message(), now, effects);
             }
             AclDecision::Missing(key) => {
-                if self.pending_wills.is_empty() {
+                let size = will.packet.payload.len();
+                if !self.queue_expiry.accepts(&self.config, size) {
+                    self.sys_counters.add(Metric::Dropped, 1);
+                    return;
+                }
+                if self.pending_wills.ordered.is_empty() {
                     effects.push(Effect::NeedVerdicts {
                         target: VerdictTarget::Will,
                         keys: vec![key],
                     });
                 }
-                let at = will.deadline();
-                self.pending_will_expiry =
-                    Some(self.pending_will_expiry.map_or(at, |old| old.min(at)));
-                self.pending_wills.push_back(will);
+                self.queue_expiry.messages += 1;
+                self.queue_expiry.bytes += size as u64;
+                self.pending_wills.push(will);
             }
             AclDecision::Deny | AclDecision::Error => {}
         }
+    }
+
+    fn remove_pending_will(&mut self, id: u64) -> PendingWill {
+        let will = self.pending_wills.ordered.remove(&id).unwrap();
+        self.pending_wills.deadlines.remove(&(will.deadline(), id));
+        self.queue_expiry.messages -= 1;
+        self.queue_expiry.bytes -= will.packet.payload.len() as u64;
+        will
     }
 
     fn publish(&mut self, message: Arc<Message>, now: Duration, effects: &mut Vec<Effect>) -> bool {
@@ -3098,6 +3115,61 @@ impl State {
             self.store_retained(&message, context.now);
         }
         matched
+    }
+}
+
+// A later will can expire before the ACL callback for the first one.
+#[derive(Debug, Default)]
+struct PendingWills {
+    ordered: BTreeMap<u64, PendingWill>,
+    deadlines: BTreeSet<(Duration, u64)>,
+}
+
+impl PendingWills {
+    fn push(&mut self, will: PendingWill) {
+        let id = self.ordered.last_key_value().map_or(0, |(&id, _)| id + 1);
+        self.deadlines.insert((will.deadline(), id));
+        self.ordered.insert(id, will);
+    }
+
+    fn front(&self) -> Option<&PendingWill> {
+        self.ordered.first_key_value().map(|(_, will)| will)
+    }
+
+    fn next_expiry(&self) -> Option<Duration> {
+        self.deadlines.first().map(|&(at, _)| at)
+    }
+}
+
+// Persist just the original FIFO sequence. Rebuild both indexes while decoding.
+impl Serialize for PendingWills {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.ordered.values())
+    }
+}
+
+impl<'de> Deserialize<'de> for PendingWills {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Wills;
+        impl<'de> serde::de::Visitor<'de> for Wills {
+            type Value = PendingWills;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("pending wills in delivery order")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut wills = PendingWills::default();
+                while let Some(will) = seq.next_element()? {
+                    wills.push(will);
+                }
+                Ok(wills)
+            }
+        }
+        deserializer.deserialize_seq(Wills)
     }
 }
 

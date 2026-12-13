@@ -867,9 +867,12 @@ impl State {
             .pending_wills
             .front()
             .is_some_and(|will| will.expired(now));
-        self.pending_wills.retain(|will| !will.expired(now));
-        trim_queue(&mut self.pending_wills);
-        self.pending_will_expiry = self.pending_wills.iter().map(PendingWill::deadline).min();
+        while let Some(&(deadline, id)) = self.pending_wills.deadlines.first() {
+            if deadline > now {
+                break;
+            }
+            self.remove_pending_will(id);
+        }
         if advance && let Some(next) = self.pending_wills.front() {
             effects.push(Effect::NeedVerdicts {
                 target: VerdictTarget::Will,
@@ -1068,7 +1071,7 @@ impl State {
             self.pending_sessions.remove(&id);
         }
         let mut advanced = false;
-        while let Some(will) = self.pending_wills.front() {
+        while let Some((&id, will)) = self.pending_wills.ordered.first_key_value() {
             let decision =
                 will.check(self.acl_at(context.with_pins(&pinned, target == VerdictTarget::Will)));
             if let AclDecision::Missing(key) = decision {
@@ -1080,7 +1083,7 @@ impl State {
                 }
                 break;
             }
-            let will = self.pending_wills.pop_front().unwrap();
+            let will = self.remove_pending_will(id);
             advanced = true;
             if decision == AclDecision::Allow {
                 self.publish_with_verdicts(
@@ -1089,10 +1092,6 @@ impl State {
                     effects,
                 );
             }
-        }
-        trim_queue(&mut self.pending_wills);
-        if self.pending_wills.is_empty() {
-            self.pending_will_expiry = None;
         }
     }
 }
