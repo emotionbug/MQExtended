@@ -10,7 +10,7 @@ aws iot describe-event-configurations \
   --endpoint-url https://127.0.0.1:8843 --ca-bundle ca.pem
 ```
 
-`PATCH /event-configurations` changes only the options you specify. Use the exact key `Enabled`. `GET /event-configurations` reports all AWS event types; the creation and last-modified timestamps appear after the first change. Configuration belongs to the same account and region as the IoT endpoint and survives snapshots and replay.
+`PATCH /event-configurations` changes only the options you specify. Use the exact key `Enabled`. `GET /event-configurations` reports the event types; the creation and last-modified timestamps appear after the first change. Settings belong to the endpoint's account and region. They survive restart in SQL mode or in a saved standalone store, not in memory-only mode.
 
 | Option | Topic below `$aws/events/` |
 | --- | --- |

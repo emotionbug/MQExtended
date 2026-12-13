@@ -4,7 +4,9 @@ Use the AWS SDK `iot` client with the configured MQExtended HTTPS endpoint, regi
 
 ## Fixed CloudWatch Logs binding
 
-V2 logging is opt-in. In the `aws_iot_config` JSON file, set `connectors.logging` to a role and log group that select exactly one existing `cloudwatchLogs` connector. For example, the following excerpt shows the required relationship (add the connector's `credentials` as described in [Rule actions](rule-actions.md#supported-bindings)):
+Logging is off by default. In `iot.json`, set `connectors.logging` to the role and log group of exactly one `cloudwatchLogs` binding. If you already have [rule bindings](rule-actions.md#supported-bindings), keep them and add the entry to the existing `bindings` array.
+
+The example uses made-up credentials. Before enabling delivery, replace them with a dedicated key allowed to write only to the selected stream. Restrict access to `iot.json`.
 
 ```json
 {
@@ -19,13 +21,19 @@ V2 logging is opt-in. In the `aws_iot_config` JSON file, set `connectors.logging
       "region": "us-east-1",
       "role_arn": "arn:aws:iam::123456789012:role/IoTLogging",
       "resource": "AWSIotLogsV2",
-      "log_stream": "message-broker"
+      "log_stream": "message-broker",
+      "credentials": {
+        "access_key_id": "MQXLOGSFIXTURE",
+        "secret_access_key": "fixture-only-not-an-aws-key"
+      }
     }]
   }
 }
 ```
 
-Use the same binding and scope on every replica. The group and stream must already exist, and the configured connector credentials must be authorized for `logs:PutLogEvents` on that stream. The connector uses those credentials directly; MQExtended does not assume a new role on behalf of an SDK caller, create resources, or discover cloud credentials. Requests cannot choose a different role, stream or destination. Operations that require the binding return `ServiceUnavailableException` (HTTP 503) if it is missing or the endpoint is not on the coordinator. Retry on the coordinator. Reads, removal of overrides and a `{"disableAllLogs":true}`-only update work without a local binding on any serving cluster node.
+Create the group and stream first. Use the same binding on every broker. The connector calls `logs:PutLogEvents` with the supplied credentials. It does not assume the named role or discover credentials.
+
+If a request needs the binding and returns `ServiceUnavailableException` (HTTP 503), check that the binding is installed and send the request to the coordinator. Any serving broker can read settings, remove overrides or apply `{"disableAllLogs":true}` on its own.
 
 After enabling the binding, call `SetV2LoggingOptions` with its `roleArn` and a `defaultLogLevel`. Change individual options using partial updates; if the binding changes, supply its role again to approve the new binding. `GetV2LoggingOptions` and `ListV2LoggingLevels` return `NotConfiguredException` before setup. The list includes a `DEFAULT` entry and supports `targetType`, `maxResults` (1–250) and `nextToken`; change the default through `SetV2LoggingOptions`, not the resource-specific mutations. `eventConfigurations` and `verbose=true` are rejected. V1 logging is not implemented.
 

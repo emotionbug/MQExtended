@@ -6,29 +6,39 @@ A domain configuration activates an operator-installed TLS listener. The AWS IoT
 
 Each binding names one `configuration_name`, an exact DNS hostname, and the local ACM-shaped server certificate ARN. The ARN is an operator-assigned label for the certificate and key files; MQExtended does not resolve it through AWS. The installed leaf must be currently valid, have `serverAuth` extended key usage, and cover the hostname in its SAN. Use a certificate trusted by your clients. All nodes serving the domain need equivalent bindings and TLS material.
 
-For HTTPS with SigV4, add `https_domains` to `iot.json`. This is an additional TCP socket for the IoT Data API (`iotdata`), not a control-plane, credentials-provider, or custom-authorizer endpoint. Relative paths resolve against `iot.json`.
+### HTTPS
+
+For HTTPS with SigV4, merge this object into `iot.json`. It adds a separate socket for the IoT Data API (`iotdata`), not the control plane, credentials provider or custom authorizers. Relative paths resolve against `iot.json`.
 
 ```json
-"https_domains": [
-  {
-    "configuration_name": "data",
-    "bind": "127.0.0.1:9443",
-    "authority": "data.example.test:9443",
-    "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/data-cert",
-    "certfile": "data.pem",
-    "keyfile": "data.key"
-  }
-]
+{
+  "https_domains": [
+    {
+      "configuration_name": "data",
+      "bind": "127.0.0.1:9443",
+      "authority": "data.example.test:9443",
+      "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/data-cert",
+      "certfile": "data.pem",
+      "keyfile": "data.key"
+    }
+  ]
+}
 ```
 
-For WSS with SigV4, add the domain object to a [dedicated WSS device listener](websocket-sigv4.md) in the main broker JSON. The signed `aws_iot_websocket` authority must have the same hostname as `domain_name`, including the port if clients sign a nondefault port. For raw MQTT with X.509, add the same object to a TCP MQTT listener with `require_certificate: true` and `aws_iot_certificate: true`; configure the device CA and use a registered device certificate. Bootstrap certificates are not accepted on that domain.
+### MQTT and WebSocket
+
+Merge the following settings into a [dedicated WSS listener](websocket-sigv4.md) in the **broker JSON**, not `iot.json`. The hostname in `aws_iot_websocket` must match `domain_name`. Include a nondefault port in the signed authority, not in `domain_name`.
+
+For MQTT with X.509, merge the same settings into a TCP MQTT listener with `require_certificate: true` and `aws_iot_certificate: true`. Configure the device CA and use a registered device certificate. Bootstrap certificates are not accepted on that domain.
 
 ```json
-"tls_version": "tlsv1.3",
-"aws_iot_domain": {
-  "configuration_name": "devices",
-  "domain_name": "devices.example.test",
-  "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/devices-cert"
+{
+  "tls_version": "tlsv1.3",
+  "aws_iot_domain": {
+    "configuration_name": "devices",
+    "domain_name": "devices.example.test",
+    "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/devices-cert"
+  }
 }
 ```
 

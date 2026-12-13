@@ -12,28 +12,32 @@ Creating an alias or changing its `roleArn` also requires a separate `iam:PassRo
 
 To enable the exchange, add `credentials_provider` to `iot.json`. Use a separate port with a certificate for the advertised authority and a CA file dedicated to verifying device certificates. The listener requires direct mTLS; it does not accept certificate or host forwarding, SigV4, or caller-supplied upstream destinations. Devices registered in `SNI_ONLY` mode must send the endpoint DNS name as TLS SNI; use a DNS name, not an IP address, in `endpoint_address` for these devices.
 
+Merge this object into the [endpoint configuration](endpoint.md#try-it-locally). Keep the existing HTTPS settings.
+
 ```json
-"credentials_provider": {
-  "bind": "127.0.0.1:9444",
-  "endpoint_address": "localhost:9444",
-  "certfile": "credential-server.pem",
-  "keyfile": "credential-server.key",
-  "client_ca_file": "device-ca.pem",
-  "sts": {
-    "origin": "https://127.0.0.1:9445",
-    "region": "us-east-1",
-    "ca_file": "sts-fixture-ca.pem",
-    "credentials": {
-      "access_key_id_env": "MQX_STS_ACCESS_KEY_ID",
-      "secret_access_key_env": "MQX_STS_SECRET_ACCESS_KEY"
-    },
-    "roles": [
-      {
-        "role_alias": "device-role",
-        "role_arn": "arn:aws:iam::111111111111:role/MqxDevice",
-        "durations_seconds": [900]
-      }
-    ]
+{
+  "credentials_provider": {
+    "bind": "127.0.0.1:9444",
+    "endpoint_address": "localhost:9444",
+    "certfile": "credential-server.pem",
+    "keyfile": "credential-server.key",
+    "client_ca_file": "device-ca.pem",
+    "sts": {
+      "origin": "https://127.0.0.1:9445",
+      "region": "us-east-1",
+      "ca_file": "sts-fixture-ca.pem",
+      "credentials": {
+        "access_key_id_env": "MQX_STS_ACCESS_KEY_ID",
+        "secret_access_key_env": "MQX_STS_SECRET_ACCESS_KEY"
+      },
+      "roles": [
+        {
+          "role_alias": "device-role",
+          "role_arn": "arn:aws:iam::111111111111:role/MqxDevice",
+          "durations_seconds": [900]
+        }
+      ]
+    }
   }
 }
 ```

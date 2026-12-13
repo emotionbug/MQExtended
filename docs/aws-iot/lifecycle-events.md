@@ -1,6 +1,6 @@
 # MQTT lifecycle events
 
-When the AWS IoT extension is enabled on every broker replica, enrolled devices authenticated by a dedicated IoT listener emit lifecycle events. Ordinary MQTT listeners, certificate-to-username mappings, and provisioning claim sessions do not. Custom-authorizer sessions do not currently emit lifecycle events.
+Use these events to track connections and subscriptions on dedicated [AWS IoT listeners](README.md). Enable the extension on every broker serving enrolled devices. Ordinary MQTT listeners, certificate-to-username mappings, provisioning claim sessions and custom-authorizer sessions do not emit lifecycle events.
 
 Subscribe with an enrolled certificate and grant it `iot:Subscribe` on the topic filter and `iot:Receive` on the event topics. `$aws/events` is reserved when the extension is enabled. Clients and REST publishers cannot forge events, and ordinary MQTT listeners cannot receive them even if a local ACL grants access to the topic. With the extension disabled, these are ordinary MQTT topics.
 

@@ -33,29 +33,31 @@ The retired `iotAnalytics` and `iotEvents` actions, legacy `elasticsearch`, `inf
 
 Use `aws_local` from the [loopback HTTPS example](endpoint.md#try-it-locally) to submit the test rule.
 
-For a local test, run an HTTPS webhook accepting `POST /events` on port 9444 and an SQS-compatible HTTPS fixture on port 9445. Add this member to `iot.json` and restart:
+For a local test, run an HTTPS webhook accepting `POST /events` on port 9444 and an SQS-compatible HTTPS fixture on port 9445. Merge this object into `iot.json` and restart:
 
 ```json
-"connectors": {
-  "bindings": [
-    {
-      "service": "http",
-      "url": "https://127.0.0.1:9444/events",
-      "ca_file": "/path/to/webhook-ca.pem"
-    },
-    {
-      "service": "sqs",
-      "role_arn": "arn:aws:iam::123456789012:role/MqxRule",
-      "region": "us-east-1",
-      "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/demo",
-      "credentials": {
-        "access_key_id": "MQXSQSFIXTURE",
-        "secret_access_key": "local-sqs-fixture-only-secret"
+{
+  "connectors": {
+    "bindings": [
+      {
+        "service": "http",
+        "url": "https://127.0.0.1:9444/events",
+        "ca_file": "/path/to/webhook-ca.pem"
       },
-      "connect_loopback": "127.0.0.1:9445",
-      "ca_file": "/path/to/sqs-fixture-ca.pem"
-    }
-  ]
+      {
+        "service": "sqs",
+        "role_arn": "arn:aws:iam::123456789012:role/MqxRule",
+        "region": "us-east-1",
+        "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/demo",
+        "credentials": {
+          "access_key_id": "MQXSQSFIXTURE",
+          "secret_access_key": "local-sqs-fixture-only-secret"
+        },
+        "connect_loopback": "127.0.0.1:9445",
+        "ca_file": "/path/to/sqs-fixture-ca.pem"
+      }
+    ]
+  }
 }
 ```
 

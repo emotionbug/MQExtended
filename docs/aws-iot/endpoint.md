@@ -97,24 +97,34 @@ Billing groups are local registry records, not AWS Cost Explorer or billing expo
 
 To issue device certificates, configure the optional `"ca": {"certfile": "device-ca.pem", "keyfile": "device-ca.key"}`. Keep that signer separate from the HTTPS server keypair. `CreateKeysAndCertificate` returns the private key once over authenticated HTTPS; save the response securely. The generated private key is not part of the broker state. The endpoint runs or queues at most four certificate operations at a time; another one receives HTTP 429.
 
-The example leaves outbound integrations and the [X.509 credentials provider](credentials-provider.md) unset, so it makes no calls to AWS or other services. Optional service adapters in `providers` bind a fixed TLS origin and region, separate outbound credentials, explicit operations, and account grants. The local key also needs the exact provider action and `"resource": "*"`. If you point a provider or [rule action binding](rule-actions.md) at a real service, its normal authorization, data handling, and billing apply.
+The local example makes no outbound calls. If you enable a service adapter, [rule action](rule-actions.md) or [X.509 credentials provider](credentials-provider.md) against a real service, its permissions and charges apply.
 
-For example, the following `iot.json` member lets the local account list wireless devices through one TLS fixture. The inbound key still needs `{"action":"iotwireless:ListWirelessDevices","resource":"*"}`. The fixture credential is separate from that key:
+## Forward a request to IoT Wireless
+
+To test with a local HTTPS service on port 9446:
+
+1. Add `{"action":"iotwireless:ListWirelessDevices","resource":"*"}` to the inbound key's `allow` array.
+2. Save the service's CA as `wireless-fixture-ca.pem` beside `iot.json`. Its server certificate must cover `127.0.0.1`.
+3. Merge the object below into `iot.json`. Both `operations` and `account_grants` require the full action name, including `iotwireless:`. The credentials below are for the test service, not the inbound key.
 
 ```json
-"providers": {
-  "wireless": {
-    "origin": "https://127.0.0.1:9446",
-    "region": "us-east-1",
-    "ca_file": "wireless-fixture-ca.pem",
-    "credentials": {"access_key_id": "FIXTUREONLY", "secret_access_key": "fixture-only-not-an-aws-key"},
-    "operations": ["ListWirelessDevices"],
-    "account_grants": {"123456789012": ["ListWirelessDevices"]}
+{
+  "providers": {
+    "wireless": {
+      "origin": "https://127.0.0.1:9446",
+      "region": "us-east-1",
+      "ca_file": "wireless-fixture-ca.pem",
+      "credentials": {"access_key_id": "FIXTUREONLY", "secret_access_key": "fixture-only-not-an-aws-key"},
+      "operations": ["iotwireless:ListWirelessDevices"],
+      "account_grants": {"123456789012": ["iotwireless:ListWirelessDevices"]}
+    }
   }
 }
 ```
 
-Use `device_advisor` and inbound `iotdeviceadvisor:` grants for Device Advisor. The upstream owns the radio network, test suites and their data; MQExtended does not create a LoRaWAN network or run AWS certification tests locally. Keep `iot.json` private: provider credentials are read from this file. Only enable write operations when the upstream credential should be allowed to change real resources.
+Run `mqextended --test-config -c broker.json` before restarting. With the local test service running, call `aws_local iotwireless list-wireless-devices`. Keep `iot.json` private: the broker reads outbound credentials directly from it.
+
+For Device Advisor, use `device_advisor` and `iotdeviceadvisor:` actions instead. The upstream service owns the radio network or certification tests and their data.
 
 ## Compatibility limits
 
@@ -126,6 +136,6 @@ Only implemented API operations are accepted. This is not AWS IAM or a general A
 
 With botocore 1.44.13, the native router matches the HTTP method, path, operation and signing service for **136 of 272** `iot` operations, **11 of 11** `iot-data` operations, and **4 of 5** `iot-jobs-data` operations. The unmatched Jobs Data operation is `StartCommandExecution`. These are route counts, not end-to-end compatibility percentages: a matched operation can still reject unsupported fields. The `iot` denominator includes Device Management and Device Defender. The endpoint supports billing-group membership and [JITP](certificate-authorities.md#automatic-provisioning-jitp); it does not transfer certificate ownership across accounts or change storage encryption keys through the IoT control plane.
 
-Operators can configure [KMS encryption for broker storage](../operate/storage-encryption.md) in the broker's JSON configuration, independently of these routes.
+For standalone persistence, configure [KMS encryption](../operate/storage-encryption.md) in the broker JSON, not `iot.json`. For SQL, configure encryption on the database service.
 
 Use the [AWS IoT Core guide](https://docs.aws.amazon.com/iot/latest/developerguide/what-is-aws-iot.html) for the service boundary, the [IoT API reference](https://docs.aws.amazon.com/iot/latest/apireference/Welcome.html) for request shapes, and the [service authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_iot.html) for action/resource pairs. The `iot` SDK also includes APIs for other products. Device Defender audits, fleet indexing, software package catalogs and OTA management are not provided by this endpoint. Nor does it manage AWS accounts, ACM certificates, VPC interfaces or DNS. A compatible operation must work with the SDK and enforce its documented local limits; a matching method or topic name alone does not establish compatibility.
