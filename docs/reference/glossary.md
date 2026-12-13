@@ -5,11 +5,10 @@ Use these terms in code, comments, docs and commit messages. No synonyms.
 ## Cluster
 
 - **Node** — One MQExtended process. Nodes of a cluster are equals; any of them accepts any client.
-- **Cluster** — The set of nodes sharing one replicated log.
-- **Replicated log** — The ordered, majority-committed command log every node applies to the same state machine. Implemented with Raft; single-node mode is a one-member log.
-- **Mesh** — Ordered (FIFO per peer), authenticated node-to-node messaging offered by `mqx-cluster`, not replicated. The publish fast path delivers clean-session traffic over it.
-- **Fast path / replicated path** — The two ways a PUBLISH reaches subscribers; see [architecture](../internals/architecture.md#request-flows).
-- **Node lease** — Replicated proof that a node is alive. Expiry triggers node removal, will publication and orphaning of its sessions.
+- **Cluster** — Brokers using one shared database. Each broker has its own node ID.
+- **Journal** — The ordered list of committed broker changes since the last compacted checkpoint.
+- **Node lease** — A time-limited claim to a node ID. It prevents two active brokers from using the same ID.
+- **Coordinator** — The active broker with the lowest ID. It handles periodic tasks. Every broker can accept writes.
 
 ## Sessions
 

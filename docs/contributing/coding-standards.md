@@ -18,8 +18,8 @@ For testing rules, see [testing](testing.md).
 
 ## State versions
 
-- Everything persisted or replicated is written in the cluster's active [state version](../operate/upgrades.md#state-versions), never in the newest one the build knows. A version mismatch is an explicit error that keeps the data; only damaged bytes may reach automatic recovery.
-- After the first release, bump `mqx_broker::STATE_VERSION` for any change to a persisted or replicated format or to how a committed command applies. Keep `OLDEST_STATE_VERSION` at the previous release line's version, and cover the upgrade with a test that rolls members from the old range to the new one.
+- Use the stored [state version](../operate/upgrades.md#state-versions). A version mismatch is an explicit error, never a reason to discard data.
+- After the first release, bump `mqx_broker::STATE_VERSION` when the persisted format or application of a committed command changes. Test upgrades from the preceding release.
 
 ## Errors
 

@@ -10,6 +10,7 @@ For example, if Mosquitto serves MQTT over TLS on port 8883 with global password
 
 ```json
 {
+  "standalone": true,
   "password_file": "/etc/mosquitto/passwd",
   "acl_file": "/etc/mosquitto/acl",
   "listeners": [
@@ -66,7 +67,7 @@ Then restart Mosquitto once in a quiet period and watch two things:
 
 ## 4. Run MQExtended in place of `mosquitto`
 
-`mqextended` retains the command-line flags (`-c`, `-d`, `-p`, `-v`, `--test-config`). Update your service unit or container entrypoint to use the `mqextended` binary **and** pass the validated JSON path. For example, the [bundled systemd installation](linux.md#install-a-standalone-linux-service) uses:
+`mqextended` retains the command-line flags (`-c`, `-d`, `-p`, `-v`, `--test-config`). Update your service unit or container entrypoint to use the `mqextended` binary **and** pass the validated JSON path. For example, the [bundled systemd installation](linux.md#install-a-linux-service) uses:
 
 ```ini
 ExecStart=/opt/mqextended/current/bin/mqextended -c /etc/mqextended/mqextended.json
@@ -74,8 +75,8 @@ ExecStart=/opt/mqextended/current/bin/mqextended -c /etc/mqextended/mqextended.j
 
 After changing a systemd unit, run `systemctl daemon-reload` before starting the service. Check the supervisor settings:
 
-- For `Type=notify` units, the broker sends `READY=1` when its listeners are open. With a watchdog timeout of at least two seconds, it checks [local broker liveness](../operate/monitoring.md#http-api) every quarter of the timeout, rounded down to whole seconds with a one-second minimum. It sends `WATCHDOG=1` only when the broker runtime and, where applicable, local Raft core respond. The shipped unit sets `WatchdogSec=5min` (a 75-second check period) and `TimeoutStartSec=30min`.
-- A [panic anywhere in the broker process](../operate/cluster.md#automatic-recovery) is fatal. Use a supervisor that restarts it on failure; the shipped systemd unit sets `Restart=on-failure`. Committed cluster state and the last completed standalone snapshot do not require a clean shutdown to recover.
+- For `Type=notify` units, the broker sends `READY=1` when its listeners are open. With a watchdog timeout of at least two seconds, it checks [local broker liveness](../operate/monitoring.md#http-api) every quarter of the timeout, rounded down to whole seconds with a one-second minimum. It sends `WATCHDOG=1` only when the broker runtime responds. The shipped unit sets `WatchdogSec=5min` (a 75-second check period) and `TimeoutStartSec=30min`.
+- A panic is fatal. Use a supervisor that restarts the service.
 - On Unix the broker raises its soft `RLIMIT_NOFILE` to the inherited hard limit at startup. The shipped unit sets `LimitNOFILE=1048576`. For a finite descriptor limit, the broker reserves space for storage, peers and logs and budgets HTTP API connections separately. When the descriptor budget is full, new connections wait in the listen backlog instead of consuming those reserved descriptors. A listener logs `Listener accept failed: …` once per streak of consecutive accept errors and retries with backoff from 100 milliseconds to five seconds.
 - Started as root, it drops to `user` (default `mosquitto`) right after reading the config, before opening certificates, credential files or listeners, honouring `PUID`/`PGID` as Mosquitto does. Ports below 1024 then need the same capability setup as for Mosquitto.
 - If you use the shipped systemd unit instead of running the broker as root, its sandbox makes paths outside the managed state directory read-only, and prevents access to home directories. Give the service access to its TLS keys and credentials without making them world-readable.
@@ -88,18 +89,18 @@ After changing a systemd unit, run `systemctl daemon-reload` before starting the
 
 ## 5. Carry state over
 
-With `"persistence": true`, MQExtended reads Mosquitto's own `mosquitto.db` on its first start and imports retained messages, persistent sessions with their subscriptions, and queued and in-flight messages. It never writes that file: its own state goes to the same path with `.mqx` appended, and from then on that file wins.
+Stop Mosquitto and copy `mosquitto.db`. The broker imports retained messages, persistent sessions, subscriptions, and queued and in-flight messages. It never writes to the source file.
 
 Mosquitto does not store publication time. On import, MQExtended starts each message's 90-day lifetime at the import time. An existing earlier MQTT expiry still wins. The native snapshot records the deadline so restarting does not grant another 90 days.
 
-- **Standalone:** stop Mosquitto so it can save the database. Put a copy of the saved database in the MQExtended service's writable state directory. Set `persistence_location` and `persistence_file` to locate that copy and start MQExtended with the new JSON file. With the shipped systemd unit, use `/var/lib/mqextended` for the location; an existing custom unit may also set `MOSQUITTO_PERSISTENCE_LOCATION`, which overrides the JSON location.
-- **Cluster:** enable `persistence` and set `persistence_location` and `persistence_file` to locate the Mosquitto database on only the node with the lowest id, on its first start. It imports through the replicated log before it accepts clients, so every node gets the same state. No imported records are visible until the last part is applied. After one hour without progress, the cluster abandons the incomplete import and admits clients again. On other nodes, and after bootstrap, the `persistence` setting changes nothing; cluster state is always durable. The same node imports `dynamic-security.json` if you use [dynamic security](../security/dynamic-security.md#in-a-cluster).
+- **Standalone:** set both `standalone` and `persistence` to `true`. Put a copy of the saved database in the MQExtended service's writable state directory. Set `persistence_location` and `persistence_file` to locate that copy and start MQExtended with the new JSON file. With the shipped systemd unit, use `/var/lib/mqextended` for the location; an existing custom unit may also set `MOSQUITTO_PERSISTENCE_LOCATION`, which overrides the JSON location.
+- **Shared database:** remove `standalone` and `persistence`. Configure an empty [database](../operate/cluster.md), set `shared_database.import_mosquitto` to `true` and point `persistence_file` and `persistence_location` to the copy. Start node 1 alone, check the import log, then disable import and start the other nodes.
 
 For standalone brokers, a failed autosave retries without waiting for new traffic. The delay starts at one second and doubles up to 60 seconds; pending changes remain pending. A reload resets the delay. Manual and shutdown saves do not wait for it, and a failed final save exits nonzero. Restart to load an existing snapshot when changing the persistence destination; reload will not overwrite a file the broker never loaded. With `auto_recover` enabled a damaged, recognizable plaintext native image can be moved aside. An unknown format or failed encrypted-store authentication stops startup instead of discarding data. With `auto_recover` disabled even a recognized corrupt plaintext image stops startup.
 
 For a standalone cold backup, stop the broker successfully, then back up its native `.mqx` file, config and referenced credentials together. Restore them with their original permissions on an isolated broker using the same release before reconnecting clients. Leaving out the `.mqx` file may reimport an older `mosquitto.db`. One exception: after automatic recovery, a `.mqx.discarded` file tells the broker not to repeat that import, even if it crashed before its first fresh save. For replicated state, follow the [cluster restore procedure](../operate/backup-and-restore.md#cold-backup-and-restore) instead.
 
-For a KMS-protected store, also back up each node's wrapped data-key envelope. Restore the file to the same absolute path and retain decrypt permission for its original KMS key. Plaintext Mosquitto migration and automatic Raft reseeding are deliberately unavailable in this mode. See [customer-managed storage encryption](../operate/storage-encryption.md).
+For an encrypted standalone store, also back up the wrapped data key. Importing an unencrypted Mosquitto database directly into that store is not supported.
 
 Without a persistence file, copy retained messages instead, right before switching: subscribe to `#` on Mosquitto with a user that may read everything, collect every message delivered with the retain flag, and publish each one with retain to MQExtended. Copying after the switch would overwrite values that clients already updated. Persistent sessions then start empty.
 

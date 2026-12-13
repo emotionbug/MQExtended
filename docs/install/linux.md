@@ -48,18 +48,11 @@ tar -xzf mqextended-x86_64-linux-static.tar.gz
 bundle=$(cd mqextended-x86_64-linux-static && pwd)
 (cd "$bundle" && sha256sum -c SHA256SUMS)
 "$bundle/bin/mqextended" --version
-"$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
 ```
 
-To start the broker without systemd, use a writable directory for its data. The sample listens only on `127.0.0.1:1883`; connect a local MQTT client to check publish and subscribe. Stop it with Ctrl-C. You can use the same foreground command with your device's service manager.
+The bundled configuration uses the [shared database](../operate/cluster.md) and listens on `127.0.0.1:1883`. Prepare `database.conf` before starting. Use the native build with Oracle Client for Oracle; musl builds cannot load it.
 
-```sh
-mkdir -p -m 0700 "$HOME/mqextended-state"
-cd "$HOME/mqextended-state"
-"$bundle/bin/mqextended" -c "$bundle/etc/mqextended.json"
-```
-
-## Install a standalone Linux service
+## Install a Linux service
 
 These steps make a **new** installation. Stop if any of these already exist, even as symlinks: `mqextended.service`, the `mqextended` user or group, `/opt/mqextended`, `/etc/mqextended`, `/var/lib/mqextended` or `/var/lib/private/mqextended`. Make sure the port in the sample configuration is free.
 
@@ -82,7 +75,9 @@ Set `bundle` to the path of the bundle and `release` to a name for this release 
 )
 ```
 
-Then start the service:
+Install `database.conf` as a secret. With `DynamicUser=yes`, create a dedicated system group, give it read access to the file (`root:mqx-db`, mode `0640`), and add `SupplementaryGroups=mqx-db` in a `[Service]` drop-in. On AWS, use an [IAM role](../operate/cluster.md#aws) and a password-free file. Set a different `shared_database.node_id` on each server.
+
+Run `sudo /opt/mqextended/current/bin/mqextended --test-config -c /etc/mqextended/mqextended.json`. This checks the files, not the login. Then start the service:
 
 1. Run `sudo systemctl daemon-reload`.
 2. Run `sudo systemctl start mqextended.service`.

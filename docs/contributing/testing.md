@@ -11,7 +11,7 @@ Test the behaviour a client or operator observes. For MQExtended that almost alw
 | Unit tests | One parity rule or edge case at its owner | ACL check order, `strtok` quirks |
 | Property tests | Invariants over generated input: round trips, no panics, agreement with a reference model | codec encode→decode, topic matcher vs. level-based model |
 | Differential tests | The real Mosquitto binary and MQExtended agree on a live scenario | `mosquitto_pub` against the codec; `mqx-difftest` broker scenarios |
-| Cluster fault tests | MQTT guarantees hold when nodes die, restart or lose leadership | `mqx-difftest` failover tests, `mqx-cluster` integration tests |
+| Database fault tests | Brokers fail closed when the DB stops; surviving brokers keep sessions after a node crash | `mqx-difftest` failover cases, `scripts/test-shared-database.py` |
 | Process and transport tests | The binary and its sockets enforce operational limits | `mqx-server` tests for systemd watchdog notifications, the inherited file-descriptor limit and TCP keepalive |
 
 Every test names the failure a client would see if it regressed. Do not assert defaults, echoes or wording.
@@ -50,11 +50,9 @@ Only generated client ids and clock-dependent expiry values are normalized, afte
 
 For a deliberate difference, assert what each broker sends rather than ignoring the differing packets. The retained-expiry scenario waits for the full one-minute sweep, then checks replay order, `$root/#`, and an exact subscription to `$root` against real Mosquitto and both MQExtended modes.
 
-Each differential test binary runs at most two live Raft clusters at a time because their WALs share the test disk. Standalone and Mosquitto tests still run in parallel. Protocol comparisons use the production election and lease timers; only tests that measure failure detection shorten the lease. A refused CONNECT, unexpected EOF, or missing packet during a scenario fails the test without a retry.
+Database tests run disposable PostgreSQL instances on private Unix sockets. Run as a non-root user with PostgreSQL server tools in `pg_config --bindir` or set `MOSQUITTO_AUTH_PLUG_POSTGRES` to their directory.
 
-Failover tests have no Mosquitto counterpart; they assert MQTT's guarantees directly while killing (SIGKILL) and restarting nodes: persistent queues and DUP resends survive, a lost node's wills are published once, retained messages and subscriptions survive, takeover works across nodes, publishing resumes after leader loss.
-
-Use tests without reference binaries for behaviour outside the parity contract. The cluster tests check that local Raft health does not depend on a leader, and `mqx-extauth`'s `backend_liveness` test checks that a connected but silent back-end cannot hang an operation.
+`python3 scripts/test-shared-database.py` runs two real broker processes. It checks concurrent ordering, duplicate node IDs, takeover, will delivery, QoS 2, offline replay, checkpoints, database loss and restart. For MySQL, MariaDB or Oracle, set `MQX_TEST_ENGINE` and `MQX_TEST_CONNECTION_FILE` to the engine name and a [connection file](../operate/cluster.md#configuration) for a **fresh disposable schema**. The script writes data there. Server shutdown and PostgreSQL-specific checkpoint queries only run against the PostgreSQL fixture.
 
 The `auth_plug` and `go_auth` scenarios run Mosquitto with the real `auth-plug.so` or `go-auth.so` against MQExtended's [ports](../security/auth-plugins.md), backed by real back-end servers. Besides the transcripts, they compare every HTTP and JWT request the back-ends receive, duplicates included, and the PostgreSQL, MariaDB and Redis operation counts: with caching off the plugin asks once per check, so the number of requests is part of the contract. The comparison reads the requests as soon as the script ends. End a scenario on an observable result of every check it starts, such as a delivery, not on silence. The `mqx-extauth` reference tests compare individual back-ends, gRPC included, below the broker. Build the references first ([development](development.md#legacy-mosquitto-auth-plug)).
 
@@ -97,7 +95,7 @@ To also read back state with the AWS CLI, set `AWS_CLI` to its absolute executab
 
 `test-iot-sdk.py` also exercises billing-group membership, resource-scoped grants and restart persistence. The JITR/JITP test distinguishes pending registration from MQTT authorization and checks that a CA-bound template can enroll a new device but cannot claim things outside the provisioning role's allowed prefix. Neither test contacts AWS.
 
-`test-storage-kms.py` uses a loopback HTTPS KMS fixture and checks the broker's outbound SigV4 signatures independently with botocore. It publishes a private MQTT message, checks standalone and Raft storage bytes, restarts to read the retained payload, and verifies that denied or missing keys and a plaintext downgrade cannot overwrite the store.
+`test-storage-kms.py` uses a loopback HTTPS KMS fixture and checks the broker's outbound SigV4 signatures independently with botocore. It publishes a private MQTT message, checks standalone snapshot bytes, restarts to read the retained payload, and verifies that denied or missing keys and a plaintext downgrade cannot overwrite the store.
 
 ## Root process smoke
 

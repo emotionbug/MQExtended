@@ -45,7 +45,7 @@ aws_local iot create-authorizer --authorizer-name device-tokens \
 aws_local iot set-default-authorizer --authorizer-name device-tokens
 ```
 
-Use an RSA SPKI `PUBLIC KEY` PEM (2048–4096 bits); the broker accepts up to two named keys for rotation. Compute the signature over the token's exact bytes using RSA PKCS#1 v1.5 and SHA-256, then base64-encode it. Keep the signing private key out of the broker configuration. Test a callback with `aws_local iot test-invoke-authorizer --authorizer-name device-tokens --token ... --token-signature ...`; the SDK also accepts HTTP, MQTT, and TLS context. Treat test payloads and shell history as credentials. `TestInvokeAuthorizer` sends the explicit test context from the API body, checks the same binding and token verification as device ingress, and returns AWS-style policy document strings without committing the test data to Raft.
+Use an RSA SPKI `PUBLIC KEY` PEM (2048–4096 bits); the broker accepts up to two named keys for rotation. Compute the signature over the token's exact bytes using RSA PKCS#1 v1.5 and SHA-256, then base64-encode it. Keep the signing private key out of the broker configuration. Test a callback with `aws_local iot test-invoke-authorizer --authorizer-name device-tokens --token ... --token-signature ...`; the SDK also accepts HTTP, MQTT, and TLS context. Treat test payloads and shell history as credentials. `TestInvokeAuthorizer` sends the explicit test context from the API body, checks the same binding and token verification as device ingress, and returns AWS-style policy document strings without committing the test data to the database.
 
 ## Connect devices
 

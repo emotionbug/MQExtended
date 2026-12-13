@@ -51,7 +51,7 @@ Save `iot.json` in that directory:
 Create the main broker configuration and start the broker:
 
 ```sh
-printf '{"aws_iot_config":"%s/iot.json"}\n' "$PWD" > broker.json
+printf '{"standalone":true,"aws_iot_config":"%s/iot.json"}\n' "$PWD" > broker.json
 mqextended -c broker.json
 ```
 
@@ -87,7 +87,7 @@ The endpoint accepts the signed host with or without an explicit HTTPS port `443
 
 Configure [MQTT over WebSocket with SigV4](websocket-sigv4.md) on a dedicated device listener, not on this REST listener.
 
-Use dedicated local keys, not existing AWS keys, for inbound authentication. Keep the IoT JSON and private keys readable only by the broker operator and runtime user. To require a session token for a key, add `"session_token": "..."` to its credential and set `AWS_SESSION_TOKEN` in the client. Use a synchronized system clock on broker and clients. Credential, certificate, and listener changes require a restart; SIGHUP does not reread `iot.json`. In a cluster, configure the same region and account on every node; use explicit protected MQTT listeners and protect the Raft state as well.
+Use dedicated local keys, not existing AWS keys, for inbound authentication. Keep the IoT JSON and private keys readable only by the broker operator and runtime user. To require a session token for a key, add `"session_token": "..."` to its credential and set `AWS_SESSION_TOKEN` in the client. Use a synchronized system clock on broker and clients. Credential, certificate, and listener changes require a restart; SIGHUP does not reread `iot.json`. In a cluster, configure the same region and account on every node; use explicit protected MQTT listeners and protect the shared database as well.
 
 A grant is an exact, case-sensitive action and an exact local ARN, or `"*"` for every resource under that **one** action. `*` inside an ARN is literal, not a pattern. Collection requests without a modeled resource require `"resource": "*"`. For `AddThingToBillingGroup`, `RemoveThingFromBillingGroup` and `CreateThing` with `billingGroupName`, the action must be allowed on **both** the thing and billing group; a grant on the thing alone is insufficient. For a credential that also needs locally managed IoT policies, set `policy_target` to the exact local certificate or thing group ARN to which those policies are attached. Both the static grant and the attached policy must allow the request. Keep policy administration and rule creation on separate tightly scoped credentials: rules can read other MQTT topics and publish results independently of the caller's direct topic grants.
 

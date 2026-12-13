@@ -14,6 +14,7 @@ For a local development listener:
 
 ```json
 {
+  "standalone": true,
   "listeners": [
     {"port": 1883, "host": "127.0.0.1", "listener_allow_anonymous": true}
   ],
@@ -35,10 +36,7 @@ between explicit listeners and the local-only defaults, or to change
 
 ## Root settings
 
-Use `listeners`, `plugins`, and `bridges` for arrays of declarations. Use a
-`cluster` object for Raft or [shared_database](cluster.md#shared-postgresql-database)
-for PostgreSQL, never both. The AWS IoT endpoint configuration, if
-used, is a separate file selected by the `aws_iot_config` path string.
+Use `listeners`, `plugins`, and `bridges` for arrays of declarations. The default is [shared SQL storage](cluster.md). The AWS IoT endpoint has a separate file selected by `aws_iot_config`.
 
 | Keys | JSON value and meaning |
 | --- | --- |
@@ -55,12 +53,13 @@ used, is a separate file selected by the `aws_iot_config` path string.
 | `queue_qos0_messages`, `retain_available`, `upgrade_outgoing_qos`, `allow_duplicate_messages`, `check_retain_source`, `set_tcp_nodelay`, `enable_control_api` | Booleans. `allow_duplicate_messages` is deprecated. |
 | `clientid_prefixes` | String; deprecated. |
 | `packet_buffer_size`, `websockets_headers_size` | Aliases; integer bytes in 0–65535. Set at most one. |
-| `shared_database` | PostgreSQL settings: `node_id` (unique positive signed 64-bit integer), `connection_file` (path to a PostgreSQL connection string) and optional `cafile` (CA path). Requires a restart. |
-| `persistence`, `retained_persistence` | Aliases; boolean, default `false`. Set at most one. Cluster mode stores durable state in Raft instead. |
+| `shared_database` | [Database settings](#database). Defaults to PostgreSQL, node 1 and `/etc/mqextended/database.conf`. |
+| `standalone` | Boolean, default `false`. Set to `true` to run without a database. Cannot be combined with `shared_database`. |
+| `persistence`, `retained_persistence` | Boolean aliases, default `false`. Enable local snapshots in standalone mode. |
 | `persistence_file`, `persistence_location` | Filename (default `mosquitto.db`) and directory path strings. |
 | `storage_kms` | Optional object for [storage encryption with AWS KMS](storage-encryption.md). |
 | `autosave_interval`, `autosave_on_changes` | Integer interval in seconds (default 1800) and boolean to count changes instead (default `false`). |
-| `auto_recover`, `auto_recover_timeout` | Boolean and positive integer timeout in milliseconds; a timeout requires recovery to be enabled. Recovery is on by default in standalone mode, and in cluster mode for a node listed in its own `cluster.peers`. |
+| `auto_recover` | Standalone only. Allow recovery after local snapshot corruption. |
 | `log_dest` | Array of `"stderr"`, `"stdout"`, `"syslog"`, `"topic"`, `"dlt"`, `"none"`, or `{"file":"/path/to/broker.log"}`. At most one file can be configured. Defaults to `stderr` and `dlt`. |
 | `log_type` | Array with any of `"error"`, `"warning"`, `"notice"`, `"information"`, `"debug"`, `"subscribe"`, `"unsubscribe"`, `"internal"`, `"websockets"`, `"all"`, or `"none"`. Defaults to the first four. |
 | `log_facility`, `log_file_max_size` | Integers. `log_facility` is 0–7 for syslog `local0`–`local7` (omitting it uses `daemon`). `log_file_max_size` is the rotation threshold in bytes (default 64 MiB); 0 disables broker-managed rotation. |
@@ -91,13 +90,11 @@ includes cannot be nested. The main file and every included file must be
 regular files and together may total up to 64 MiB. Listener, plugin, and
 bridge arrays append across files. Most root scalars can be overridden by a
 later file; `aws_iot_config`,
-`storage_kms`, `auto_recover`, `auto_recover_timeout`, root `auto_id_prefix`,
+`storage_kms`, `auto_recover`, `shared_database`, `standalone`, root `auto_id_prefix`,
 `log_timestamp_format`, `pid_file`, `persistence_file`, and `persistence_location`
 can each be set only once. Setting `per_listener_settings` to `true` in any
 file enables it for the entire configuration. Log declarations accumulate in
-file order after the first occurrence replaces the defaults. Cluster fields
-can be spread across files, but any field other than `peers` can be set only
-once and each peer ID/address must be unique.
+file order after the first occurrence replaces the defaults.
 
 ## Listeners
 
@@ -173,46 +170,18 @@ options and attachments are startup-only. The broker rejects combinations
 whose authentication or ACL callbacks cannot be represented safely. See
 [authentication plugins](../security/auth-plugins.md) for plugin-specific settings.
 
-## Cluster
+## Database
 
-Fields have no `cluster_` prefix inside `cluster`.
+Set these fields under `shared_database`. An explicit object needs `node_id` (a positive integer unique to this broker) and `connection_file` (a path). See [examples and file formats](cluster.md#configuration).
 
-```json
-{
-  "listeners": [{"port": 1883, "host": "127.0.0.1"}],
-  "cluster": {
-    "node_id": 1,
-    "bind": "127.0.0.1:1884",
-    "peers": {"1": "127.0.0.1:1884"},
-    "data_dir": "/var/lib/mqextended/raft",
-    "election_timeout": [600, 1200],
-    "insecure_plaintext": true
-  }
-}
-```
-
-Plaintext in this example is for an isolated local setup, not a shared
-network. Use `cafile`, `certfile`, and `keyfile` together (path strings) for
-mutual TLS between nodes. `insecure_plaintext` (boolean) cannot coexist with
-those TLS paths and does not allow a wildcard bind address.
-
-- `node_id` is a positive integer; `bind` is an `IP:port` string (bracket IPv6
-  literals). `data_dir` is a path string. Each entry in `peers` maps the
-  decimal string of a positive node ID to a routable `IP:port` string.
-- `heartbeat_interval`, `lease_interval`, `lease_timeout`, and
-  `request_timeout` are positive integer milliseconds. `election_timeout` is
-  `[minimum, maximum]` in positive integer milliseconds; the minimum must
-  exceed the heartbeat interval and be lower than the maximum. The lease
-  timeout must exceed the lease interval.
-- `join` is a boolean. `membership_generation` is a nonnegative integer.
-- `max_snapshot_size` and `storage_reserve` are integer byte counts.
-- `kubernetes_rollout` is an array of unique StatefulSet names in ascending
-  voter-ID order, with one name per configured voter including this node.
-
-See [cluster operations](cluster.md) for membership and peer TLS, and the
-[Kubernetes guide](../install/kubernetes.md#restart-and-upgrade) for rollout
-instructions.
-
+| Field | Value |
+| --- | --- |
+| `engine` | `postgresql` (default), `mysql`, `mariadb` or `oracle` |
+| `auth` | `password` (default), `iam` for supported RDS engines, or `secrets_manager` |
+| `cafile` | Optional CA bundle path. Oracle uses Oracle Net settings instead. |
+| `region` | AWS region for IAM or Secrets Manager; otherwise use the SDK region. |
+| `secret_id` | Required only for Secrets Manager. [AWS setup](cluster.md#aws). |
+| `import_mosquitto` | Boolean, default `false`. Enable on the first broker only for a [one-time import](../install/migrate-from-mosquitto.md#5-carry-state-over). |
 ## Bridges
 
 Each object in `bridges` has a unique `name` and nonempty `addresses` and
