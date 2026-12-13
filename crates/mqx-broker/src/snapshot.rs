@@ -1,4 +1,4 @@
-//! Broker snapshot message references. A MessagePack array defines a base
+//! State round-trip tests preserve shared messages. An array defines a
 //! publication; a nonnegative integer refers to an earlier definition.
 
 use std::{cell::RefCell, collections::HashMap, fmt, sync::Arc, thread::LocalKey};
@@ -45,7 +45,6 @@ fn scoped<T: 'static, R>(
     f()
 }
 
-#[cfg(test)]
 pub(crate) fn encode(state: &State) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(MAGIC);
@@ -84,7 +83,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<State, ClusterError> {
         .map_err(|e| ClusterError::Restore(e.to_string()))
 }
 
-#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

@@ -181,17 +181,17 @@ def schema_lifecycle(root):
         if expected:
             assert result.returncode and expected in result.stderr, result
         else:
-            assert result.returncode == 0 and b'version 2' in result.stdout, result
+            current = sql('SELECT max(version) FROM mqextended.schema_migrations')
+            assert result.returncode == 0 and f'version {current}'.encode() in result.stdout, result
 
     with postgres(root):
-        check(b'required version 2')
-        with server(root, 1, mode='manual', error=b'required version 2'):
+        check(b'required version ')
+        with server(root, 1, mode='manual', error=b'required version '):
             pass
         assert sql("SELECT count(*) FROM pg_namespace WHERE nspname='mqextended'") == '0'
         ddl = subprocess.check_output([BINARY, '--print-schema', 'postgresql'], text=True)
         sql(ddl)
-        sql(ddl)
-        assert sql('SELECT version FROM mqextended.schema_migrations ORDER BY version') == '1\n2'
+        version = int(sql('SELECT max(version) FROM mqextended.schema_migrations'))
         sql('''CREATE ROLE broker LOGIN;
                GRANT USAGE ON SCHEMA mqextended TO broker;
                GRANT SELECT, INSERT, UPDATE, DELETE ON mqextended.head, mqextended.journal, mqextended.nodes,
@@ -203,14 +203,15 @@ def schema_lifecycle(root):
         check(b'check SELECT privileges')
         sql('GRANT SELECT ON mqextended.schema_migrations TO broker')
         check()
-        sql('DELETE FROM mqextended.schema_migrations WHERE version=2')
-        with server(root, 1, mode='manual', error=b'required version 2'):
+        sql(f'DELETE FROM mqextended.schema_migrations WHERE version={version}')
+        with server(root, 1, mode='manual', error=b'required version '):
             pass
-        sql('INSERT INTO mqextended.schema_migrations (version) VALUES (2), (3)')
+        sql(ddl)
+        sql(f'INSERT INTO mqextended.schema_migrations (version) VALUES ({version + 1})')
         for mode in ['auto', 'manual']:
             with server(root, 1, mode=mode, error=b'newer than supported'):
                 pass
-        sql('DELETE FROM mqextended.schema_migrations WHERE version=3')
+        sql(f'DELETE FROM mqextended.schema_migrations WHERE version={version + 1}')
         sql('ALTER TABLE mqextended.deliveries RENAME COLUMN packet_id TO unexpected')
         with server(root, 1, mode='manual', error=b'missing or inaccessible'):
             pass
@@ -224,6 +225,8 @@ def schema_lifecycle(root):
                     assert not sub.recv(1)
             with connect(mqtt, b'writer') as pub:
                 publish(pub, b'schema', b'persisted', retain=True)
+                # Equal publications stay distinct; subscribers share each publication.
+                publish(pub, b'devices/1', b'\x00\xff', retain=True)
                 publish(pub, b'devices/1', b'\x00\xff', retain=True)
                 send(pub, 0x34, field(b'devices/2') + b'\x00\x07pending')
                 assert read(pub, 4) == b'\x50\x02\x00\x07'
@@ -234,18 +237,22 @@ def schema_lifecycle(root):
                     time.sleep(.05)
                 assert sql("SELECT count(*) FROM mqextended.subscriptions WHERE topic_filter='devices/#'") == '2'
                 assert sql("SELECT count(*) FROM mqextended.sessions WHERE owner_node=0 AND persistent=1") == '2'
-        assert sql("""SELECT count(*), count(DISTINCT d.message_key), min(encode(m.payload,'hex'))
+        # Reapplying the initial DDL must not reset the cursor or discard pending deliveries.
+        sql(ddl)
+        check()
+        assert sql("SELECT applied=pos AND pos>0 FROM mqextended.mqtt_state CROSS JOIN mqextended.head") == 't'
+        assert sql("""SELECT count(*), count(DISTINCT d.message_key), count(r.topic_key), min(encode(m.payload,'hex'))
                       FROM mqextended.deliveries d JOIN mqextended.messages m USING(message_key)
-                      JOIN mqextended.retained_messages r USING(message_key) WHERE m.topic='devices/1'""") == '2|1|00ff'
+                      LEFT JOIN mqextended.retained_messages r USING(message_key) WHERE m.topic='devices/1'""") == '4|2|2|00ff'
         assert sql("SELECT packet_id FROM mqextended.deliveries WHERE phase='await_pubrel'") == '7'
         assert sql('SELECT count(*) FROM mqextended.journal') == '0'
-        assert sql('SELECT snapshot IS NULL AND snapshot_pos=0 FROM mqextended.head') == 't'
         with server(root, 1, mode='manual') as (mqtt, _):
             with connect(mqtt, b'writer', resume=True) as pub:
                 send(pub, 0x62, b'\x00\x07')
                 assert read(pub, 4) == b'\x70\x02\x00\x07'
             for name in (b'first', b'second'):
                 with connect(mqtt, name, resume=True) as sub:
+                    receive(sub, b'devices/1', b'\x00\xff')
                     receive(sub, b'devices/1', b'\x00\xff')
                     receive(sub, b'devices/2', b'pending')
                     ping(sub)
@@ -260,13 +267,6 @@ def schema_lifecycle(root):
         with server(root, 1, mode='auto') as (mqtt, _), connect(mqtt, b'read', clean=True) as sub:
             subscribe(sub, b'schema')
             receive(sub, b'schema', b'persisted', retained=True)
-        # Simulate an installation made before migration tracking was introduced.
-        connection.write_text(owner)
-        sql('DROP TABLE mqextended.schema_migrations')
-        with server(root, 1, mode='auto') as (mqtt, _), connect(mqtt, b'upgrade', clean=True) as sub:
-            subscribe(sub, b'schema')
-            receive(sub, b'schema', b'persisted', retained=True)
-        check()
         print('postgresql: DBA install, preflight, live MQTT rows, QoS 2 restart, fan-out and cleanup passed')
 
 def exercise(root):

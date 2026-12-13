@@ -134,7 +134,7 @@ struct Branch {
     order: u64,
     #[serde(with = "children")]
     children: Option<Box<ChildMap>>,
-    #[serde(with = "crate::snapshot::optional")]
+    #[cfg_attr(test, serde(with = "crate::snapshot::optional"))]
     message: Option<Arc<Message>>,
 }
 

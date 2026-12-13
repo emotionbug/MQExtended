@@ -213,22 +213,6 @@ impl State {
             .map(|topic| (topic.as_ref(), self.retained.ordered(topic)))
     }
 
-    pub(crate) fn track_legacy_rows(&mut self) {
-        self.track_entry(self.applied as i64);
-        let mut identify = |message: &Arc<Message>| message.identify(&mut self.last_publication);
-        for (id, session) in &self.sessions.entries {
-            self.sessions.changed.mark(id);
-            if let Some(inbox) = &session.inbox {
-                inbox.visit_messages(&mut identify);
-            }
-            for pending in &session.pending {
-                identify(&pending.packet.message);
-            }
-        }
-        self.retained.for_each(identify);
-        self.retained.track_legacy_rows();
-    }
-
     // These are broker-wide counters, policy and extension state, never client
     // inboxes, subscriptions or retained payloads. Preserve shared-group rotation.
     pub(crate) fn metadata(&self) -> Result<Metadata, rmp_serde::encode::Error> {

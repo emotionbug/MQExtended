@@ -151,7 +151,7 @@ impl PublishProperty {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Delivery {
-    #[serde(with = "crate::snapshot")]
+    #[cfg_attr(test, serde(with = "crate::snapshot"))]
     pub(crate) message: Arc<Message>,
     pub(crate) qos: QoS,
     pub(crate) retain: bool,
@@ -471,7 +471,7 @@ pub(crate) struct Inbox {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Incoming {
-    #[serde(with = "crate::snapshot::optional")]
+    #[cfg_attr(test, serde(with = "crate::snapshot::optional"))]
     message: Option<Arc<Message>>,
     repeated: bool,
 }

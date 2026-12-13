@@ -44,26 +44,4 @@ impl Retained {
         }
         Ok(())
     }
-
-    pub(crate) fn track_legacy_rows(&mut self) {
-        fn visit(
-            branch: &mut Branch,
-            last: &mut u64,
-            changed: &mut crate::state::rows::Changes<Box<str>>,
-        ) {
-            if let Some(message) = &branch.message {
-                changed.mark(&message.topic);
-            }
-            if let Some(children) = &mut branch.children {
-                for child in children.values_mut() {
-                    *last += 1;
-                    child.order = *last;
-                    visit(child, last, changed);
-                }
-            }
-        }
-        for root in [&mut self.ordinary, &mut self.dollar] {
-            visit(root, &mut self.last_order, &mut self.changed);
-        }
-    }
 }

@@ -7,6 +7,7 @@ mod iot;
 mod persistence;
 mod retained;
 mod runtime;
+#[cfg(test)]
 mod snapshot;
 mod state;
 mod sys;

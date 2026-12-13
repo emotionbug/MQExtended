@@ -403,9 +403,9 @@ impl Worker {
             }
         }
         let stmt = if matches!(self.client, Driver::Postgres(_)) {
-            "SELECT version::bigint,settings,snapshot_pos,snapshot,pos FROM {db}head FOR UPDATE"
+            "SELECT version::bigint,settings,pos FROM {db}head FOR UPDATE"
         } else {
-            "SELECT version,settings,snapshot_pos,snapshot,pos FROM {db}head FOR UPDATE"
+            "SELECT version,settings,pos FROM {db}head FOR UPDATE"
         };
         let mut head = self.client.one(stmt, vec![]).await?;
         if head.number(0)? != i64::from(STATE_VERSION)
@@ -416,11 +416,9 @@ impl Worker {
             )
             .into());
         }
-        let legacy_position = head.number(2)?;
-        let legacy = head.bytes(3)?;
-        let mut pos = head.number(4)?;
+        let mut pos = head.number(2)?;
         drop(head);
-        self.restore_rows(pos, legacy_position, legacy).await?;
+        self.restore_rows(pos).await?;
         if pos == 0 {
             pos += 1;
             self.append(

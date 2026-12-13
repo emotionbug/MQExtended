@@ -42,13 +42,13 @@ Without `shared_database`, the defaults are PostgreSQL, node ID `1` and `/etc/mq
 Use this on RDS or any installation where the broker must not create tables. The DBA and broker can use different accounts. IAM controls login, not SQL permissions.
 
 1. Set `"schema_mode": "manual"` inside `shared_database` on **every** broker. For Helm, set `database.schemaMode: manual`.
-2. Give the DBA the numbered SQL files from the **target release**. In the repository, open [PostgreSQL](../../sql/postgresql/), [MySQL and MariaDB](../../sql/mysql/) or [Oracle](../../sql/oracle/). The Linux bundle has the same directories under `share/mqextended/sql/` and the image under `/usr/share/mqextended/sql/`. To export the SQL without a login, run:
+2. For a new database, give the DBA the `001_initial.sql` file for [PostgreSQL](../../sql/postgresql/001_initial.sql), [MySQL and MariaDB](../../sql/mysql/001_initial.sql) or [Oracle](../../sql/oracle/001_initial.sql) from the **target release**. The Linux bundle has the same directories under `share/mqextended/sql/` and the image under `/usr/share/mqextended/sql/`. To export the SQL without a login, run:
 
    ```sh
    mqextended --print-schema postgresql > mqextended.sql
    ```
 
-   Use `postgresql`, `mysql`, `mariadb` or `oracle`. On a fresh database, run the full script in a dedicated session. Stop on the first error. For example: `psql -X -v ON_ERROR_STOP=1 -d mqtt -f mqextended.sql`. For Oracle, run each block including its final `/` in SQL*Plus. For an upgrade, [apply only missing files](upgrades.md#before-you-upgrade).
+   Use `postgresql`, `mysql`, `mariadb` or `oracle`. On a fresh database, run the full script in a dedicated session. Stop on the first error. For example: `psql -X -v ON_ERROR_STOP=1 -d mqtt -f mqextended.sql`. For Oracle, run the block including its final `/` in SQL*Plus. For an upgrade, [apply only missing files](upgrades.md#before-you-upgrade).
 
 3. Give the broker read access to the migration history and read/write access to the broker tables. For PostgreSQL, with an existing login `mqx`:
 

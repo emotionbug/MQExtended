@@ -387,46 +387,16 @@ impl Driver {
 impl Worker {
     // Called under the head lock before admitting the new reader. The state
     // cursor protects all child tables from a concurrent projection commit.
-    pub(super) async fn restore_rows(
-        &mut self,
-        head: i64,
-        legacy_position: i64,
-        legacy: Option<Vec<u8>>,
-    ) -> ResultDb<()> {
+    pub(super) async fn restore_rows(&mut self, head: i64) -> ResultDb<()> {
         let meta = self.client.one("SELECT applied,runtime_data,security_data,telemetry_data,iot_data FROM {db}mqtt_state WHERE singleton=1 FOR UPDATE", vec![]).await?;
         let position = meta.number(0)?;
-        if position < 0
-            || position > head
-            || legacy_position > head
-            || (legacy_position != 0) != legacy.is_some()
-        {
+        if !(0..=head).contains(&position) {
             return Err(Error::BadRow);
         }
         if position > 0 {
-            if legacy.is_some() {
-                return Err(Error::BadRow);
-            }
             let state = self.client.load_rows(position as u64, meta).await?;
             self.view.machine.write().unwrap().install(state)?;
             self.applied = position;
-        } else if let Some(bytes) = legacy {
-            // V1 stored a complete broker image in head. Do not clear it until
-            // its rows and the matching position are in the same transaction.
-            let state = crate::snapshot::decode(&bytes)?;
-            if legacy_position <= 0 || state.applied != legacy_position as u64 {
-                return Err(Error::BadRow);
-            }
-            self.applied = legacy_position;
-            {
-                let mut machine = self.view.machine.write().unwrap();
-                machine.install(state)?;
-                machine.state.track_legacy_rows();
-            }
-            self.write_rows(0).await?;
-            self.client
-                .exec("UPDATE {db}head SET snapshot_pos=0,snapshot=NULL", vec![])
-                .await?;
-            self.forget_rows(legacy_position);
         }
         Ok(())
     }

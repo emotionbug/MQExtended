@@ -7,18 +7,13 @@ impl Engine {
     /// Ordered, append-only migration scripts. File 001 installs version 1.
     pub fn schema_migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Postgresql => &[
-                include_str!("../../../../../sql/postgresql/001_initial.sql"),
-                include_str!("../../../../../sql/postgresql/002_mqtt.sql"),
-            ],
-            Self::Mysql | Self::Mariadb => &[
-                include_str!("../../../../../sql/mysql/001_initial.sql"),
-                include_str!("../../../../../sql/mysql/002_mqtt.sql"),
-            ],
-            Self::Oracle => &[
-                include_str!("../../../../../sql/oracle/001_initial.sql"),
-                include_str!("../../../../../sql/oracle/002_mqtt.sql"),
-            ],
+            Self::Postgresql => &[include_str!(
+                "../../../../../sql/postgresql/001_initial.sql"
+            )],
+            Self::Mysql | Self::Mariadb => {
+                &[include_str!("../../../../../sql/mysql/001_initial.sql")]
+            }
+            Self::Oracle => &[include_str!("../../../../../sql/oracle/001_initial.sql")],
         }
     }
 }
@@ -88,7 +83,7 @@ impl Driver {
         }
         // Do not seed the head or register a lease on an incomplete installation.
         self.query(
-            "SELECT h.singleton, h.version, h.settings, h.pos, h.snapshot_pos, h.snapshot,
+            "SELECT h.singleton, h.version, h.settings, h.pos,
                     j.pos, j.data, n.id, n.token, n.applied, n.expires, n.{sample},
                     b.singleton, b.applied, b.runtime_data, b.security_data, b.telemetry_data, b.iot_data,
                     s.client_key, s.client_id, s.epoch, s.owner_node, s.persistent, s.expires_at, s.delivery_count, s.attributes,
@@ -117,7 +112,7 @@ impl Driver {
             != 1
         {
             return Err(Error::Schema(
-                "missing MQTT state row; check migration 002".into(),
+                "missing MQTT state row; check the initial schema".into(),
             ));
         }
         Ok(())
