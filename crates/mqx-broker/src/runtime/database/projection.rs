@@ -28,8 +28,7 @@ struct Publication {
 // delete a live session merely to update it: both child tables cascade.
 const SESSIONS: &str =
     "client_key,epoch,owner_node,persistent,expires_at,delivery_count,attributes,client_id";
-const FILTERS: &str =
-    "client_key,sub_order,topic_filter,qos,bridge,no_local,retain_as_published,identifier";
+const FILTERS: &str = "client_key,sub_order,topic_filter,qos,bridge,no_local,retain_as_published,identifier,rotation_order";
 const PACKETS: &str =
     "client_key,seq_no,queue_kind,packet_id,qos,phase,duplicate_flag,message_key,attributes";
 const RETAINED: &str = "topic_key,message_key,path_order,topic";
@@ -552,6 +551,7 @@ impl Driver {
                         Int(i64::from(f.no_local)),
                         Int(i64::from(f.retain_as_published)),
                         Int(i64::from(f.identifier)),
+                        Int(f.rotation as i64),
                     ]
                 })
                 .collect();

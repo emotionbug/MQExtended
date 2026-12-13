@@ -174,13 +174,21 @@ impl FilterChanges {
         }
     }
 
-    pub(super) fn set(&mut self, id: &Arc<str>, filter: &Arc<str>, order: u64, sub: Subscription) {
+    pub(super) fn set(
+        &mut self,
+        id: &Arc<str>,
+        filter: &Arc<str>,
+        order: u64,
+        rotation: u64,
+        sub: Subscription,
+    ) {
         if self.position == 0 {
             return;
         }
         let row = FilterRow {
             filter: filter.clone(),
             order,
+            rotation,
             qos: sub.qos,
             bridge: sub.bridge,
             no_local: sub.no_local,
@@ -206,6 +214,7 @@ impl FilterChanges {
 pub(crate) struct FilterRow {
     pub filter: Arc<str>,
     pub order: u64,
+    pub rotation: u64,
     pub qos: QoS,
     pub bridge: bool,
     pub no_local: bool,
@@ -644,7 +653,7 @@ impl State {
     }
 
     // These are broker-wide counters, policy and extension state, never client
-    // inboxes, subscriptions or retained payloads. Preserve shared-group rotation.
+    // inboxes, subscriptions or retained payloads. Rotation lives in the filter rows.
     pub(crate) fn metadata(
         &self,
         prior: Option<Revisions>,
@@ -669,7 +678,7 @@ impl State {
             self.last_epoch,
             (self.last_message, self.last_publication),
             self.last_subscription,
-            &self.groups,
+            self.groups.len(),
             self.retain_sweep,
             &self.pending_import,
             &self.limits,
@@ -723,13 +732,18 @@ impl State {
         metadata: Metadata,
     ) -> Result<(), ClusterError> {
         self.applied = pos;
-        let (client_count, subscriptions, retained_count): (usize, [usize; 2], i64);
+        let (client_count, group_count, subscriptions, retained_count): (
+            usize,
+            usize,
+            [usize; 2],
+            i64,
+        );
         (
             self.nodes,
             self.last_epoch,
             (self.last_message, self.last_publication),
             self.last_subscription,
-            self.groups,
+            group_count,
             self.retain_sweep,
             self.pending_import,
             self.limits,
@@ -750,7 +764,33 @@ impl State {
                 inbox.validate_cursor()?;
             }
         }
+        // Rows arrive in client-key order. Only a restart needs to sort;
+        // rotating a live group rewrites just the member moved to its tail.
+        let mut members = 0;
+        let mut ranks = Vec::new();
+        for group in self.groups.values_mut() {
+            members += group.members.len();
+            for (id, entry) in &group.members {
+                if entry.order <= group.order || entry.order > self.last_subscription {
+                    return Err(invalid("invalid shared subscription order"));
+                }
+                if group.members.len() > 1 {
+                    ranks.push((entry.order, id.clone()));
+                }
+            }
+            ranks.sort_unstable_by_key(|(rank, _)| *rank);
+            let mut previous = 0;
+            for (rank, id) in ranks.drain(..) {
+                if rank == previous {
+                    return Err(invalid("duplicate shared subscription order"));
+                }
+                group.members.to_back(&id).unwrap();
+                previous = rank;
+            }
+        }
         if self.sessions.len() != client_count
+            || self.groups.len() != group_count
+            || members != subscriptions[1]
             || self.retained.count() != retained_count
             || filter_count != subscriptions.iter().sum::<usize>()
         {
@@ -845,10 +885,39 @@ impl State {
             retain_as_published: row.retain_as_published,
             identifier: row.identifier,
         };
+        let (name, path) =
+            split_filter(&row.filter).ok_or_else(|| invalid("invalid stored subscription"))?;
+        let filter = if let Some(name) = name {
+            let key = SharedKey {
+                name: name.into(),
+                filter: path.into(),
+            };
+            let group = self.groups.entry(key).or_insert_with(|| SharedGroup {
+                order: row.order,
+                filter: row.filter.clone(),
+                members: SharedMembers::default(),
+            });
+            if row.order != group.order || row.order == 0 {
+                return Err(invalid("inconsistent shared subscription group"));
+            }
+            group.members.replace(
+                session.publisher.id.clone(),
+                IndexedSubscription {
+                    order: row.rotation,
+                    subscription,
+                },
+            );
+            group.filter.clone()
+        } else {
+            if row.rotation != 0 {
+                return Err(invalid("rotation on a non-shared subscription"));
+            }
+            row.filter
+        };
         if session
             .filters
             .insert(
-                row.filter,
+                filter,
                 IndexedSubscription {
                     order: row.order,
                     subscription,

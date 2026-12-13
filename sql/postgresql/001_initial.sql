@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS mqextended.subscriptions (
     no_local bigint NOT NULL,
     retain_as_published bigint NOT NULL,
     identifier bigint NOT NULL,
+    rotation_order bigint NOT NULL CHECK (rotation_order >= 0),
     PRIMARY KEY (client_key, sub_order),
     FOREIGN KEY (client_key) REFERENCES mqextended.sessions(client_key) ON DELETE CASCADE
 );

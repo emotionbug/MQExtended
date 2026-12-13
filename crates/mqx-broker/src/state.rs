@@ -839,13 +839,54 @@ struct SharedKey {
 }
 
 // Hash client IDs for membership, but keep routing and snapshot order deterministic.
-type SharedMembers = LinkedHashMap<Arc<str>, Subscription, RandomState>;
+type SharedMembers = LinkedHashMap<Arc<str>, IndexedSubscription, RandomState>;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SharedGroup {
+    // All members use the group's stable order as their SQL sub_order.
+    // Each member's own order is its current position in the rotation.
     order: u64,
+    filter: Arc<str>,
     #[serde(with = "persistence::shared_members")]
     members: SharedMembers,
+}
+
+fn join_shared(
+    index: &mut SubscriptionIndex<Arc<str>, SharedKey>,
+    groups: &mut BTreeMap<SharedKey, SharedGroup>,
+    sequence: &mut u64,
+    key: SharedKey,
+    filter: &str,
+    id: &Arc<str>,
+    subscription: Subscription,
+) -> (u64, u64, Arc<str>) {
+    let group = groups.entry(key.clone()).or_insert_with(|| {
+        index
+            .insert(&key.filter, key.name.clone(), key.clone())
+            .unwrap();
+        *sequence += 1;
+        SharedGroup {
+            order: *sequence,
+            filter: filter.into(),
+            members: SharedMembers::default(),
+        }
+    });
+    let rotation = if let Some(member) = group.members.get_mut(id) {
+        // Replacing options must never move this subscriber to the back.
+        member.subscription = subscription;
+        member.order
+    } else {
+        *sequence += 1;
+        group.members.replace(
+            id.clone(),
+            IndexedSubscription {
+                order: *sequence,
+                subscription,
+            },
+        );
+        *sequence
+    };
+    (group.order, rotation, group.filter.clone())
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2890,6 +2931,7 @@ impl State {
                 continue;
             }
             let mut retained_complete = true;
+            let mut shared = None;
             if let Some(group) = group {
                 // src/topic_tok.c: sub__topic_tokenise always puts shared
                 // filters under the ordinary root, even for a '$' filter.
@@ -2897,19 +2939,15 @@ impl State {
                     name: group.into(),
                     filter: path.into(),
                 };
-                let members = &mut self
-                    .groups
-                    .entry(key.clone())
-                    .or_insert_with(|| {
-                        self.shared.insert(path, key.name.clone(), key).unwrap();
-                        self.last_subscription += 1;
-                        SharedGroup {
-                            order: self.last_subscription,
-                            members: SharedMembers::default(),
-                        }
-                    })
-                    .members;
-                members.replace(id.clone(), subscription);
+                shared = Some(join_shared(
+                    &mut self.shared,
+                    &mut self.groups,
+                    &mut self.last_subscription,
+                    key,
+                    &filter,
+                    id,
+                    subscription,
+                ));
             } else {
                 if !existed {
                     track_dollar_root(&mut self.dollar_roots, path);
@@ -2975,18 +3013,22 @@ impl State {
                     entry.subscription = subscription;
                     let order = entry.order;
                     let (name, _) = session.filters.get_key_value(filter.as_str()).unwrap();
-                    self.filter_changes.set(id, name, order, subscription);
+                    let rotation = shared.map_or(0, |(_, rank, _)| rank);
+                    self.filter_changes
+                        .set(id, name, order, rotation, subscription);
                 }
             } else {
                 increment_index_count(&mut self.subscriptions[usize::from(group.is_some())]);
-                self.last_subscription += 1;
-                let name = Arc::from(filter);
+                let (order, rotation, name) = shared.unwrap_or_else(|| {
+                    self.last_subscription += 1;
+                    (self.last_subscription, 0, Arc::from(filter))
+                });
                 self.filter_changes
-                    .set(id, &name, self.last_subscription, subscription);
+                    .set(id, &name, order, rotation, subscription);
                 session.filters.insert(
                     name,
                     IndexedSubscription {
-                        order: self.last_subscription,
+                        order,
                         subscription,
                     },
                 );
@@ -3114,14 +3156,23 @@ impl State {
             .for_each_match(topic, |id, sub| router.route(id, *sub, false));
         if !self.groups.is_empty() && !topic.starts_with('$') {
             let _ = self.shared.for_each_match(topic, |_, key| {
-                let members = &mut self.groups.get_mut(key).unwrap().members;
+                let group = self.groups.get_mut(key).unwrap();
                 // subs.c: subs__shared_process rotates even for an offline
                 // subscriber or one denied by ACL; it never tries a fallback.
-                let (id, sub) = members.front().unwrap();
-                router.route(id, *sub, true);
-                if members.len() > 1 {
+                let (id, member) = group.members.front().unwrap();
+                router.route(id, member.subscription, true);
+                if group.members.len() > 1 {
                     let id = id.clone();
-                    members.to_back(&id).unwrap();
+                    let member = group.members.to_back(&id).unwrap();
+                    self.last_subscription += 1;
+                    member.order = self.last_subscription;
+                    self.filter_changes.set(
+                        &id,
+                        &group.filter,
+                        group.order,
+                        member.order,
+                        member.subscription,
+                    );
                 }
             });
         }
@@ -4813,7 +4864,7 @@ mod tests {
                 .keys()
                 .eq([&live.id, &offline.id, &denied.id])
         );
-        assert_eq!(decoded.members[&live.id].identifier, 7);
+        assert_eq!(decoded.members[&live.id].subscription.identifier, 7);
 
         let mut restored = State::new(config);
         restored.restore(&state.snapshot()).unwrap();
@@ -4895,7 +4946,7 @@ mod tests {
             group
                 .members
                 .iter()
-                .map(|(id, sub)| (id.as_ref(), sub.identifier))
+                .map(|(id, sub)| (id.as_ref(), sub.subscription.identifier))
                 .eq([("z", 3), ("a", 2)])
         );
     }

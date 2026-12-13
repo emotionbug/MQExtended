@@ -66,6 +66,7 @@ BEGIN
             no_local NUMBER(19) NOT NULL,
             retain_as_published NUMBER(19) NOT NULL,
             identifier NUMBER(19) NOT NULL,
+            rotation_order NUMBER(19) NOT NULL CHECK (rotation_order >= 0),
             PRIMARY KEY (client_key, sub_order),
             FOREIGN KEY (client_key) REFERENCES mqextended_sessions(client_key) ON DELETE CASCADE
         )

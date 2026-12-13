@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS mqextended_subscriptions (
     no_local BIGINT NOT NULL,
     retain_as_published BIGINT NOT NULL,
     identifier BIGINT NOT NULL,
+    rotation_order BIGINT NOT NULL CHECK (rotation_order >= 0),
     PRIMARY KEY (client_key, sub_order),
     FOREIGN KEY (client_key) REFERENCES mqextended_sessions(client_key) ON DELETE CASCADE
 ) ENGINE=InnoDB;

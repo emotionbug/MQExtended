@@ -87,7 +87,7 @@ impl Driver {
                     j.pos, j.data, n.id, n.token, n.applied, n.expires, n.{sample},
                     b.singleton, b.applied, b.applied_count, b.runtime_data, b.security_data, b.telemetry_data, b.iot_data,
                     s.client_key, s.client_id, s.epoch, s.owner_node, s.persistent, s.expires_at, s.delivery_count, s.attributes,
-                    f.client_key, f.topic_filter, f.sub_order, f.qos, f.bridge, f.no_local, f.retain_as_published, f.identifier,
+                    f.client_key, f.topic_filter, f.sub_order, f.qos, f.bridge, f.no_local, f.retain_as_published, f.identifier, f.rotation_order,
                     m.message_key, m.topic, m.qos, m.retain_flag, m.payload, m.attributes,
                     r.topic_key, r.topic, r.message_key, r.path_order,
                     d.client_key, d.seq_no, d.queue_kind, d.packet_id, d.qos, d.phase, d.duplicate_flag, d.message_key, d.attributes

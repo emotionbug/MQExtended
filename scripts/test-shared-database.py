@@ -338,7 +338,8 @@ def schema_lifecycle(root):
             with server(root, 1, mode=mode, error=b'newer than supported'):
                 pass
         sql(f'DELETE FROM mqextended.schema_migrations WHERE version={version + 1}')
-        for table, column in [('deliveries', 'packet_id'), ('head', 'written'), ('mqtt_state', 'applied_count')]:
+        for table, column in [('deliveries', 'packet_id'), ('head', 'written'), ('mqtt_state', 'applied_count'),
+                              ('subscriptions', 'rotation_order')]:
             sql(f'ALTER TABLE mqextended.{table} RENAME COLUMN {column} TO unexpected')
             with server(root, 1, mode='manual', error=b'missing or inaccessible'):
                 pass
@@ -627,6 +628,18 @@ def exercise(root):
             # Exercise CLOB and BLOB binds beyond Oracle 19c's standard
             # VARCHAR2/RAW limits, including a binary retained value.
             topics.append(b'page/' + b'x' * 4096)
+            # Join a third member after rotating the first one. Neither
+            # client-key order nor original join order gives the right queue.
+            group = b'$share/work/jobs'
+            with connect(a, b'worker-a') as x, connect(b, b'worker-b') as y, connect(a, b'jobs', clean=True) as pub:
+                subscribe(x, group)
+                subscribe(y, group)
+                publish(pub, b'jobs', b'first')
+                receive(x, b'jobs', b'first')
+                ping(x)
+                with connect(a, b'worker-c') as z:
+                    subscribe(z, group)
+                    subscribe(y, group, 0)
             with connect(a, b'edits') as edits:
                 subscribe(edits, b'edit/stable')
                 subscribe(edits, b'edit/replace')
@@ -668,6 +681,16 @@ def exercise(root):
                 assert time.monotonic() < deadline, 'offline append was not materialized'
                 time.sleep(.05)
             assert metric(current, 'mqx_db_demand_rows_total') == reads
+            with connect(a, b'worker-b', resume=True) as y, connect(a, b'worker-c', resume=True) as z:
+                publish(fresh, b'jobs', b'second')
+                receive(y, b'jobs', b'second', qos=0)
+                # A selected offline member must rotate too.
+                publish(fresh, b'jobs', b'third')
+                publish(fresh, b'jobs', b'fourth')
+                receive(z, b'jobs', b'fourth')
+                ping(z)
+                unsubscribe(y, group)
+                subscribe(y, group)
             with connect(a, b'edits', resume=True) as edits:
                 subscribe(edits, b'edit/replace', 0)
                 unsubscribe(edits, b'edit/drop')
@@ -687,6 +710,14 @@ def exercise(root):
             subscribe(fresh, b'retained')
             receive(fresh, b'retained', b'committed', retained=True)
         with server(root, 1) as (a, current), connect(a, b'fresh', clean=True) as fresh:
+            with connect(a, b'worker-a', resume=True) as x, connect(a, b'worker-c', resume=True) as z:
+                receive(x, b'jobs', b'third')
+                publish(fresh, b'jobs', b'fifth')
+                receive(x, b'jobs', b'fifth')
+                publish(fresh, b'jobs', b'sixth')
+                receive(z, b'jobs', b'sixth')
+                ping(x)
+                ping(z)
             with connect(a, b'edits', resume=True) as edits:
                 for name in (b'drop', b'rejoin', b'replace', b'stable'):
                     publish(fresh, b'edit/' + name, name)

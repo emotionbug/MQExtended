@@ -311,43 +311,40 @@ impl State {
         };
         // persist_read.c: persist__restore_sub installs the routing leaf,
         // without ACL checks, retained replay or packet-ID consumption.
-        if let Some(group) = group {
-            let key = SharedKey {
-                name: group.into(),
-                filter: path.into(),
-            };
-            let members = &mut self
-                .groups
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    self.shared.insert(path, key.name.clone(), key).unwrap();
-                    self.last_subscription += 1;
-                    SharedGroup {
-                        order: self.last_subscription,
-                        members: SharedMembers::default(),
-                    }
-                })
-                .members;
-            members.replace(id.clone(), subscription);
+        let (order, rotation, filter) = if let Some(group) = group {
+            join_shared(
+                &mut self.shared,
+                &mut self.groups,
+                &mut self.last_subscription,
+                SharedKey {
+                    name: group.into(),
+                    filter: path.into(),
+                },
+                &entry.filter,
+                &id,
+                subscription,
+            )
         } else {
             if !session.filters.contains_key(&entry.filter) {
                 track_dollar_root(&mut self.dollar_roots, path);
             }
             self.normal.insert(path, id.clone(), subscription).unwrap();
-        }
-        if !session.filters.contains_key(&entry.filter) {
-            increment_index_count(&mut self.subscriptions[usize::from(group.is_some())]);
-        }
-        self.last_subscription += 1;
-        if let Some(old) = session.filters.get(&entry.filter) {
-            self.filter_changes.remove(&id, old.order);
+            self.last_subscription += 1;
+            (self.last_subscription, 0, entry.filter)
+        };
+        if let Some(old) = session.filters.get(&filter) {
+            if old.order != order {
+                self.filter_changes.remove(&id, old.order);
+            }
+        } else {
+            increment_index_count(&mut self.subscriptions[usize::from(rotation != 0)]);
         }
         self.filter_changes
-            .set(&id, &entry.filter, self.last_subscription, subscription);
+            .set(&id, &filter, order, rotation, subscription);
         session.filters.insert(
-            entry.filter,
+            filter,
             IndexedSubscription {
-                order: self.last_subscription,
+                order,
                 subscription,
             },
         );

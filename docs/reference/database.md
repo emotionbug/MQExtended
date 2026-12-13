@@ -69,7 +69,7 @@ The broker owns all 11 tables. Use read-only queries for inspection. To change s
 | `nodes` | Broker IDs, leases, applied positions and telemetry samples |
 | `mqtt_state` | Position and count covered by the MQTT tables, plus runtime, security, telemetry and AWS IoT data |
 | `sessions` | Client ID, current owner, session generation, expiry and reconnect information |
-| `subscriptions` | Topic filters, order and subscription options for each session |
+| `subscriptions` | Topic filters and options. For a shared filter, `sub_order` identifies the group and the member with the lowest `rotation_order` receives the next match. Other filters have `rotation_order = 0`. |
 | `messages` | Stored publications, including payload and properties. Several rows in other tables can reference the same message. |
 | `retained_messages` | Retained topic, replay order and message reference |
 | `deliveries` | Queued and in-flight messages, incoming QoS 2 state and pending access checks |

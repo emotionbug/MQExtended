@@ -282,7 +282,7 @@ impl Driver {
                 Some(n) => self.after_child("sub_order", first, n, &mut args),
             };
             let sql = format!(
-                "SELECT client_key,topic_filter,sub_order,qos,bridge,no_local,retain_as_published,identifier
+                "SELECT client_key,topic_filter,sub_order,qos,bridge,no_local,retain_as_published,identifier,rotation_order
                  FROM {{db}}subscriptions WHERE client_key<=? {lower} ORDER BY client_key,sub_order {}",
                 self.limit(PAGE)
             );
@@ -297,7 +297,8 @@ impl Driver {
                     client,
                     FilterRow {
                         filter: row.text(1)?.into(),
-                        order: n as u64,
+                        order: n.try_into().map_err(|_| Error::BadRow)?,
+                        rotation: row.number(8)?.try_into().map_err(|_| Error::BadRow)?,
                         qos: qos(row.number(3)?)?,
                         bridge: row.number(4)? != 0,
                         no_local: row.number(5)? != 0,
