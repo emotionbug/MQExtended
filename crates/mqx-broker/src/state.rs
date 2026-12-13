@@ -11,6 +11,7 @@ mod iot_lifecycle;
 mod iot_logging;
 mod iot_provisioning;
 mod persistence;
+pub(crate) mod rows;
 mod telemetry;
 pub(crate) use control::{BrokerControl, ControlResponse};
 pub(crate) use dynamic_security::DynamicControl;
@@ -277,6 +278,7 @@ impl Publication {
 
     pub(crate) fn into_message(self, source: Publisher) -> Arc<Message> {
         Message {
+            publication_id: Default::default(),
             source,
             topic: self.packet.topic.into_boxed_str(),
             payload: self.packet.payload,
@@ -492,7 +494,9 @@ pub(crate) struct State {
     nodes: BTreeMap<u64, NodeIdentity>,
     last_epoch: Epoch,
     last_message: u64,
-    sessions: BTreeMap<Arc<str>, Session>,
+    #[serde(skip)]
+    last_publication: u64,
+    sessions: rows::Sessions,
     #[serde(skip)]
     active_nodes: BTreeMap<u64, BTreeSet<Arc<str>>>,
     #[serde(skip)]
@@ -876,7 +880,7 @@ impl State {
         normal.branch("$SYS", 1);
         // src/topic_tok.c: sub__topic_tokenise duplicates a leading dollar
         // component as a root and child; ordinary and shared roots are empty.
-        for (client, session) in &self.sessions {
+        for (client, session) in self.sessions.iter() {
             for (filter, entry) in &session.filters {
                 if let Some((None, path)) = split_filter(filter) {
                     let root = if path.starts_with('$') {
@@ -1153,22 +1157,25 @@ impl State {
             .is_some_and(Inbox::has_reserved)
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<u8> {
         crate::snapshot::encode(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(&mut self, bytes: &[u8]) -> Result<Self, crate::ClusterError> {
+        self.install(crate::snapshot::decode(bytes)?)
+    }
+
+    pub(crate) fn install(&mut self, mut restored: Self) -> Result<Self, crate::ClusterError> {
         fn invalid(error: impl std::fmt::Display) -> crate::ClusterError {
             crate::ClusterError::Restore(error.to_string())
         }
-        let mut restored = crate::snapshot::decode(bytes)?;
         if !aws::compatible_namespace(restored.iot.as_deref(), self.startup_config.iot.as_ref()) {
-            return Err(invalid(
-                "AWS IoT snapshot belongs to another region or account",
-            ));
+            return Err(invalid("AWS IoT data belongs to another region or account"));
         }
         if restored.clock < self.clock {
-            return Err(invalid("broker snapshot rewinds the cluster clock"));
+            return Err(invalid("broker data rewinds the cluster clock"));
         }
         restored.startup_config = self.startup_config.clone();
         restored.external_plugins = self.external_plugins.clone();
@@ -1178,7 +1185,7 @@ impl State {
             .iter()
             .map(PendingWill::deadline)
             .min();
-        for (id, session) in &mut restored.sessions {
+        for (id, session) in restored.sessions.iter_mut() {
             if let Some(owner) = session.owner {
                 Self::index_owner(
                     &mut restored.active_nodes,
@@ -1213,10 +1220,10 @@ impl State {
         // Sort by original insertion order, not by the current owner or
         // shared rotation. Replacements must not reorder matching leaves.
         let mut normal = Vec::new();
-        for (id, session) in &restored.sessions {
+        for (id, session) in restored.sessions.iter() {
             for (filter, entry) in &session.filters {
-                let (group, path) = split_filter(filter)
-                    .ok_or_else(|| invalid("invalid subscription in snapshot"))?;
+                let (group, path) =
+                    split_filter(filter).ok_or_else(|| invalid("invalid stored subscription"))?;
                 if group.is_none() {
                     normal.push((entry.order, path, id, entry.subscription));
                 }
@@ -1718,6 +1725,9 @@ impl State {
     }
 
     fn store_retained(&mut self, message: &Arc<Message>, now: Duration) {
+        if self.retained.changed.position != 0 {
+            message.identify(&mut self.last_publication);
+        }
         self.retained.store(message);
         if self.retained.has_messages() {
             if self.retain_sweep.is_none() {
@@ -2441,6 +2451,9 @@ impl State {
                             break 'publish Reply::ReceiveLocal(Some(message), R::SUCCESS.0);
                         };
                         if qos == QoS::ExactlyOnce {
+                            if self.retained.changed.position != 0 {
+                                message.identify(&mut self.last_publication);
+                            }
                             break 'publish match inbox.receive(id, message, &self.config) {
                                 Receive::Accepted => Reply::NoChange,
                                 Receive::Quota => {
@@ -2883,6 +2896,9 @@ impl State {
         }
         let topic = &message.topic;
         let storage_pressure = !self.storage_pressure.is_empty();
+        if self.retained.changed.position != 0 {
+            message.identify(&mut self.last_publication);
+        }
         self.last_message += 1;
         let mut router = Router {
             sessions: &mut self.sessions,
@@ -2974,6 +2990,7 @@ impl PendingWill {
     fn into_message(self) -> Arc<Message> {
         let now = self.published_at;
         Message {
+            publication_id: Default::default(),
             source: self.source,
             topic: self.packet.topic.into_boxed_str(),
             payload: self.packet.payload,
@@ -3005,7 +3022,7 @@ fn track_dollar_root(roots: &mut BTreeMap<Arc<str>, usize>, filter: &str) {
 }
 
 struct Router<'a> {
-    sessions: &'a mut BTreeMap<Arc<str>, Session>,
+    sessions: &'a mut rows::Sessions,
     acl: Acls<'a>,
     message: &'a Arc<Message>,
     shadow_thing: Option<&'a str>,
@@ -4100,6 +4117,87 @@ mod tests {
         assert_eq!(restored.queue_expiry.at, Some(hours(3)));
     }
 
+    #[tokio::test]
+    async fn version_one_database_moves_live_data_to_rows_only_after_successful_decode() {
+        let db = crate::test_database::Postgres::new();
+        let start = || crate::Broker::shared_database(BrokerConfig::default(), db.config(1), &[]);
+        start().await.unwrap().shutdown_cluster().await.unwrap();
+        let url = std::fs::read_to_string(db.connection_file()).unwrap();
+        let (sql, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let pos: i64 = sql
+            .query_one("SELECT pos FROM mqextended.head", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let mut old = State::new(Arc::new(BrokerConfig::default()));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        for id in ["first", "second"] {
+            let Reply::Claimed { lease, .. } = old.apply(claim(id.into(), false)).reply else {
+                panic!("claim failed");
+            };
+            let sub = SubscriptionRequest::legacy(("events/#".into(), QoS::AtLeastOnce));
+            old.apply(Command::Act(lease, Operation::Subscribe(vec![sub], now)));
+        }
+        old.node_event(pos as u64, 0, true, Some(now));
+        for _ in 0..2 {
+            old.publish_system(
+                "events/1",
+                Bytes::from_static(b"hello"),
+                now,
+                None,
+                &mut vec![],
+            );
+        }
+        let image = old.snapshot();
+        sql.batch_execute(
+            "TRUNCATE mqextended.sessions, mqextended.messages CASCADE;
+            DELETE FROM mqextended.mqtt_state;
+            DELETE FROM mqextended.schema_migrations WHERE version=2;
+            UPDATE mqextended.head SET snapshot_pos=pos, snapshot='bad'",
+        )
+        .await
+        .unwrap();
+        assert!(start().await.is_err());
+        let original: Vec<u8> = sql
+            .query_one("SELECT snapshot FROM mqextended.head", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(original, b"bad");
+        sql.execute("UPDATE mqextended.head SET snapshot=$1", &[&image])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let broker = start().await.unwrap();
+            broker.shutdown_cluster().await.unwrap();
+            let row = sql.query_one("SELECT COUNT(*), COUNT(DISTINCT d.message_key), COUNT(r.topic_key)
+                FROM mqextended.deliveries d JOIN mqextended.messages m USING (message_key)
+                LEFT JOIN mqextended.retained_messages r USING (message_key) WHERE m.topic='events/1'", &[]).await.unwrap();
+            assert_eq!(
+                (
+                    row.get::<_, i64>(0),
+                    row.get::<_, i64>(1),
+                    row.get::<_, i64>(2)
+                ),
+                (4, 2, 2)
+            );
+            let cleared: bool = sql
+                .query_one(
+                    "SELECT snapshot IS NULL AND snapshot_pos=0 FROM mqextended.head",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(cleared);
+        }
+    }
+
     #[test]
     fn database_snapshot_preserves_base_publications_across_fanout() {
         const FANOUT: usize = 16;
@@ -4324,6 +4422,7 @@ mod tests {
             let mut effects = Vec::new();
             assert!(state.publish(
                 Arc::new(Message {
+                    publication_id: Default::default(),
                     source: source.clone(),
                     topic: "topic".into(),
                     payload: Bytes::from_static(b"payload"),
@@ -4553,6 +4652,7 @@ mod tests {
             let mut effects = Vec::new();
             state.publish(
                 Arc::new(Message {
+                    publication_id: Default::default(),
                     source: source.clone(),
                     topic: "topic".into(),
                     payload: Bytes::from_static(payload),
@@ -4702,6 +4802,7 @@ mod tests {
             },
         ));
         let packet = Arc::new(Message {
+            publication_id: Default::default(),
             source: state.sessions[&id].publisher.clone(),
             topic: "queue".into(),
             payload: Bytes::from_static(b"offline"),
@@ -4766,6 +4867,7 @@ mod tests {
 
     fn retained_test_message(topic: &str, expires: Option<Duration>) -> Message {
         Message {
+            publication_id: Default::default(),
             source: Publisher {
                 id: "publisher".into(),
                 username: None,
@@ -5113,6 +5215,7 @@ mod tests {
         let first = PacketId::new(1).unwrap();
         let queued = PacketId::new(2).unwrap();
         let message = Arc::new(Message {
+            publication_id: Default::default(),
             source: Publisher {
                 id: Arc::from("publisher"),
                 username: None,

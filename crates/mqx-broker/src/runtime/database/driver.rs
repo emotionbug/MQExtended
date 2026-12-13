@@ -57,6 +57,9 @@ pub(super) enum Param {
     Int(i64),
     Token([u8; 16]),
     Data(Option<Vec<u8>>),
+    Key(Option<[u8; 32]>),
+    Text(String),
+    Label(&'static str),
 }
 impl Param {
     fn postgres(&self) -> &(dyn ToSql + Sync) {
@@ -64,6 +67,9 @@ impl Param {
             Self::Int(n) => n,
             Self::Token(bytes) => bytes,
             Self::Data(bytes) => bytes,
+            Self::Key(key) => key,
+            Self::Text(text) => text,
+            Self::Label(label) => label,
         }
     }
     fn mysql(self) -> mysql_async::Value {
@@ -71,6 +77,9 @@ impl Param {
             Self::Int(n) => n.into(),
             Self::Token(bytes) => bytes.to_vec().into(),
             Self::Data(bytes) => bytes.into(),
+            Self::Key(key) => key.map(|k| k.to_vec()).into(),
+            Self::Text(text) => text.into(),
+            Self::Label(label) => label.into(),
         }
     }
 }
@@ -87,6 +96,19 @@ impl Row {
             Self::Mysql(row) => row.get_opt(n).and_then(Result::ok).ok_or(Error::BadRow),
             Self::Oracle(row) => Ok(row.get(n)?),
         }
+    }
+    pub(super) fn text(&mut self, n: usize) -> ResultDb<String> {
+        match self {
+            Self::Postgres(row) => Ok(row.try_get(n)?),
+            Self::Mysql(row) => row.take_opt(n).and_then(Result::ok).ok_or(Error::BadRow),
+            Self::Oracle(row) => Ok(row.get(n)?),
+        }
+    }
+    pub(super) fn data(&mut self, n: usize) -> ResultDb<Vec<u8>> {
+        self.bytes(n)?.ok_or(Error::BadRow)
+    }
+    pub(super) fn key(&mut self, n: usize) -> ResultDb<[u8; 32]> {
+        self.data(n)?.try_into().map_err(|_| Error::BadRow)
     }
     pub(super) fn bytes(&mut self, n: usize) -> ResultDb<Option<Vec<u8>>> {
         match self {
@@ -349,6 +371,14 @@ async fn oracle_call<T: Send + 'static>(
             args.push(match value {
                 Param::Int(n) => Box::new(n),
                 Param::Token(t) => Box::new(t.to_vec()),
+                Param::Key(key) => Box::new(key.map(|k| k.to_vec())),
+                Param::Label(value) => Box::new(value),
+                Param::Text(value) => {
+                    let mut lob = oracle::sql_type::Clob::new(&connection)?;
+                    lob.write_all(value.as_bytes())
+                        .map_err(|err| ClusterError::Io(io::Error::other(err)))?;
+                    Box::new(lob)
+                }
                 Param::Data(None) => Box::new(None::<Blob>),
                 Param::Data(Some(bytes)) => {
                     let mut lob = Blob::new(&connection)?;

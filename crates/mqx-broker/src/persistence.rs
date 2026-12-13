@@ -454,6 +454,7 @@ mod tests {
         let payload = Bytes::from(MARKER.repeat(6000));
         let state = PersistentState {
             messages: vec![Arc::new(Message {
+                publication_id: Default::default(),
                 source: Publisher {
                     id: "publisher".into(),
                     username: None,
@@ -543,6 +544,7 @@ mod tests {
         };
         let message = |topic: &str, expires, broker_expires| {
             Arc::new(Message {
+                publication_id: Default::default(),
                 source: publisher("source"),
                 topic: topic.into(),
                 payload: Bytes::from_static(b"payload"),

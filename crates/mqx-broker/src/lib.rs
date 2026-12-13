@@ -38,7 +38,7 @@ pub enum ClusterError {
     WriteUncertain(String),
     #[error("database broker is shut down")]
     Shutdown,
-    #[error("cannot restore database checkpoint: {0}")]
+    #[error("cannot restore database state: {0}")]
     Restore(String),
 }
 

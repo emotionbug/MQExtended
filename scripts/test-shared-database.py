@@ -158,10 +158,10 @@ def server(root, node, *, mode=SCHEMA_MODE, error=None):
                 proc.wait()
 
 
-def checkpoint(root):
+def materialized(root):
     return int(subprocess.check_output([
         binaries() / 'psql', '-h', root, '-U', 'mqx', '-d', 'postgres', '-XAt',
-        '-c', 'SELECT snapshot_pos FROM mqextended.head WHERE snapshot IS NOT NULL',
+        '-c', 'SELECT applied FROM mqextended.mqtt_state WHERE applied=(SELECT pos FROM mqextended.head)',
     ]))
 
 
@@ -181,41 +181,81 @@ def schema_lifecycle(root):
         if expected:
             assert result.returncode and expected in result.stderr, result
         else:
-            assert result.returncode == 0 and b'version 1' in result.stdout, result
+            assert result.returncode == 0 and b'version 2' in result.stdout, result
 
     with postgres(root):
-        check(b'required version 1')
-        with server(root, 1, mode='manual', error=b'required version 1'):
+        check(b'required version 2')
+        with server(root, 1, mode='manual', error=b'required version 2'):
             pass
         assert sql("SELECT count(*) FROM pg_namespace WHERE nspname='mqextended'") == '0'
         ddl = subprocess.check_output([BINARY, '--print-schema', 'postgresql'], text=True)
         sql(ddl)
         sql(ddl)
-        assert sql('SELECT version FROM mqextended.schema_migrations') == '1'
+        assert sql('SELECT version FROM mqextended.schema_migrations ORDER BY version') == '1\n2'
         sql('''CREATE ROLE broker LOGIN;
                GRANT USAGE ON SCHEMA mqextended TO broker;
-               GRANT SELECT, INSERT, UPDATE, DELETE ON mqextended.head, mqextended.journal, mqextended.nodes TO broker;''')
+               GRANT SELECT, INSERT, UPDATE, DELETE ON mqextended.head, mqextended.journal, mqextended.nodes,
+                   mqextended.sessions, mqextended.messages, mqextended.subscriptions, mqextended.deliveries,
+                   mqextended.mqtt_state, mqextended.retained_messages TO broker;''')
         connection = root / 'database.conf'
         owner = connection.read_text()
         connection.write_text(owner.replace('user=mqx ', 'user=broker '))
         check(b'check SELECT privileges')
         sql('GRANT SELECT ON mqextended.schema_migrations TO broker')
         check()
-        sql('DELETE FROM mqextended.schema_migrations')
-        with server(root, 1, mode='manual', error=b'required version 1'):
+        sql('DELETE FROM mqextended.schema_migrations WHERE version=2')
+        with server(root, 1, mode='manual', error=b'required version 2'):
             pass
-        sql('INSERT INTO mqextended.schema_migrations (version) VALUES (1), (2)')
+        sql('INSERT INTO mqextended.schema_migrations (version) VALUES (2), (3)')
         for mode in ['auto', 'manual']:
             with server(root, 1, mode=mode, error=b'newer than supported'):
                 pass
-        sql('DELETE FROM mqextended.schema_migrations WHERE version=2')
-        sql('ALTER TABLE mqextended.journal RENAME COLUMN data TO unexpected')
+        sql('DELETE FROM mqextended.schema_migrations WHERE version=3')
+        sql('ALTER TABLE mqextended.deliveries RENAME COLUMN packet_id TO unexpected')
         with server(root, 1, mode='manual', error=b'missing or inaccessible'):
             pass
-        sql('ALTER TABLE mqextended.journal RENAME COLUMN unexpected TO data')
+        sql('ALTER TABLE mqextended.deliveries RENAME COLUMN unexpected TO packet_id')
         assert sql('SELECT (SELECT count(*) FROM mqextended.head) + (SELECT count(*) FROM mqextended.nodes)') == '0'
-        with server(root, 1, mode='manual') as (mqtt, _), connect(mqtt, b'writer') as pub:
-            publish(pub, b'schema', b'persisted', retain=True)
+        with server(root, 1, mode='manual') as (mqtt, _):
+            for name in (b'first', b'second'):
+                with connect(mqtt, name) as sub:
+                    subscribe(sub, b'devices/#')
+                    send(sub, 0xe0)
+                    assert not sub.recv(1)
+            with connect(mqtt, b'writer') as pub:
+                publish(pub, b'schema', b'persisted', retain=True)
+                publish(pub, b'devices/1', b'\x00\xff', retain=True)
+                send(pub, 0x34, field(b'devices/2') + b'\x00\x07pending')
+                assert read(pub, 4) == b'\x50\x02\x00\x07'
+                # The broker stays online while the coordinator materializes the rows.
+                deadline = time.monotonic() + 8
+                while sql("SELECT count(*) FROM mqextended.retained_messages WHERE topic='devices/1'") != '1':
+                    assert time.monotonic() < deadline, 'retained row not visible while serving'
+                    time.sleep(.05)
+                assert sql("SELECT count(*) FROM mqextended.subscriptions WHERE topic_filter='devices/#'") == '2'
+                assert sql("SELECT count(*) FROM mqextended.sessions WHERE owner_node=0 AND persistent=1") == '2'
+        assert sql("""SELECT count(*), count(DISTINCT d.message_key), min(encode(m.payload,'hex'))
+                      FROM mqextended.deliveries d JOIN mqextended.messages m USING(message_key)
+                      JOIN mqextended.retained_messages r USING(message_key) WHERE m.topic='devices/1'""") == '2|1|00ff'
+        assert sql("SELECT packet_id FROM mqextended.deliveries WHERE phase='await_pubrel'") == '7'
+        assert sql('SELECT count(*) FROM mqextended.journal') == '0'
+        assert sql('SELECT snapshot IS NULL AND snapshot_pos=0 FROM mqextended.head') == 't'
+        with server(root, 1, mode='manual') as (mqtt, _):
+            with connect(mqtt, b'writer', resume=True) as pub:
+                send(pub, 0x62, b'\x00\x07')
+                assert read(pub, 4) == b'\x70\x02\x00\x07'
+            for name in (b'first', b'second'):
+                with connect(mqtt, name, resume=True) as sub:
+                    receive(sub, b'devices/1', b'\x00\xff')
+                    receive(sub, b'devices/2', b'pending')
+                    ping(sub)
+                with connect(mqtt, name, clean=True) as fresh:
+                    ping(fresh)
+            with connect(mqtt, b'cleanup', clean=True) as pub:
+                publish(pub, b'devices/1', b'', retain=True)
+        assert sql("SELECT count(*) FROM mqextended.messages WHERE topic LIKE 'devices/%'") == '0'
+        assert sql("SELECT count(*) FROM mqextended.subscriptions WHERE topic_filter='devices/#'") == '0'
+        assert sql("SELECT count(*) FROM mqextended.sessions WHERE client_id IN ('first','second')") == '0'
         # A current schema does not require CREATE privileges even in auto mode.
         with server(root, 1, mode='auto') as (mqtt, _), connect(mqtt, b'read', clean=True) as sub:
             subscribe(sub, b'schema')
@@ -227,7 +267,8 @@ def schema_lifecycle(root):
             subscribe(sub, b'schema')
             receive(sub, b'schema', b'persisted', retained=True)
         check()
-        print('postgresql: DBA install, read-only preflight, version and column checks, unversioned upgrade passed')
+        print('postgresql: DBA install, preflight, live MQTT rows, QoS 2 restart, fan-out and cleanup passed')
+
 def exercise(root):
     if ENGINE != 'postgresql':
         (root / 'database.conf').write_bytes(Path(os.environ['MQX_TEST_CONNECTION_FILE']).read_bytes())
@@ -267,13 +308,13 @@ def exercise(root):
                 receive(watch, b'loss', b'offline')
                 ping(watch)
         if pg:
-            saved = checkpoint(root)
+            saved = materialized(root)
             assert saved > 0
         with server(root, 1) as (a, _), server(root, 2) as (b, _):
             concurrent_writers(a, b)
         if pg:
-            assert checkpoint(root) > saved, 'last broker did not checkpoint on shutdown'
-        # Reopen the checkpoint and the committed tail in a new process.
+            assert materialized(root) > saved, 'last broker did not persist MQTT rows on shutdown'
+        # Reopen from MQTT rows, then recover any committed journal tail.
         with server(root, 1) as (a, current), connect(a, b'fresh', clean=True) as fresh:
             subscribe(fresh, b'retained')
             receive(fresh, b'retained', b'committed', retained=True)
@@ -294,4 +335,4 @@ if __name__ == '__main__':
             schema_lifecycle(Path(directory))
     with tempfile.TemporaryDirectory(prefix='mqxdb-', dir='/tmp') as directory:
         exercise(Path(directory))
-    print(f'{ENGINE}: write order, takeover, offline replay, QoS 2, will, checkpoint and restart passed')
+    print(f'{ENGINE}: write order, takeover, offline replay, QoS 2, will, MQTT rows and restart passed')

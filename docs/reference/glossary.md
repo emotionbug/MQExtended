@@ -6,7 +6,7 @@ Use these terms in code, comments, docs and commit messages. No synonyms.
 
 - **Node** — One MQExtended process. Nodes of a cluster are equals; any of them accepts any client.
 - **Cluster** — Brokers using one shared database. Each broker has its own node ID.
-- **Journal** — The ordered list of committed broker changes since the last compacted checkpoint.
+- **Journal** — Committed changes in order, kept until the MQTT tables and every live broker have applied them.
 - **Node lease** — A time-limited claim to a node ID. It prevents two active brokers from using the same ID.
 - **Coordinator** — The active broker with the lowest ID. It handles periodic tasks. Every broker can accept writes.
 

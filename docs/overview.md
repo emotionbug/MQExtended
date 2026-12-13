@@ -22,4 +22,4 @@ You have devices or services that connect to Mosquitto. You cannot change them: 
 
 ## How it works
 
-Brokers commit changes to [one SQL database](operate/cluster.md) and read them in the same order. A new broker loads a checkpoint and catches up before accepting clients. An explicit standalone mode is available for local use.
+Brokers commit changes to [one SQL database](operate/cluster.md) and read them in the same order. A new broker reads the MQTT tables and catches up from the journal before accepting clients. An explicit standalone mode is available for local use.

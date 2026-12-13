@@ -7,13 +7,18 @@ impl Engine {
     /// Ordered, append-only migration scripts. File 001 installs version 1.
     pub fn schema_migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Postgresql => &[include_str!(
-                "../../../../../sql/postgresql/001_initial.sql"
-            )],
-            Self::Mysql | Self::Mariadb => {
-                &[include_str!("../../../../../sql/mysql/001_initial.sql")]
-            }
-            Self::Oracle => &[include_str!("../../../../../sql/oracle/001_initial.sql")],
+            Self::Postgresql => &[
+                include_str!("../../../../../sql/postgresql/001_initial.sql"),
+                include_str!("../../../../../sql/postgresql/002_mqtt.sql"),
+            ],
+            Self::Mysql | Self::Mariadb => &[
+                include_str!("../../../../../sql/mysql/001_initial.sql"),
+                include_str!("../../../../../sql/mysql/002_mqtt.sql"),
+            ],
+            Self::Oracle => &[
+                include_str!("../../../../../sql/oracle/001_initial.sql"),
+                include_str!("../../../../../sql/oracle/002_mqtt.sql"),
+            ],
         }
     }
 }
@@ -84,8 +89,16 @@ impl Driver {
         // Do not seed the head or register a lease on an incomplete installation.
         self.query(
             "SELECT h.singleton, h.version, h.settings, h.pos, h.snapshot_pos, h.snapshot,
-                    j.pos, j.data, n.id, n.token, n.applied, n.expires, n.{sample}
-             FROM {db}head h CROSS JOIN {db}journal j CROSS JOIN {db}nodes n WHERE 1=0",
+                    j.pos, j.data, n.id, n.token, n.applied, n.expires, n.{sample},
+                    b.singleton, b.applied, b.runtime_data, b.security_data, b.telemetry_data, b.iot_data,
+                    s.client_key, s.client_id, s.epoch, s.owner_node, s.persistent, s.expires_at, s.delivery_count, s.attributes,
+                    f.client_key, f.topic_filter, f.sub_order, f.qos, f.bridge, f.no_local, f.retain_as_published, f.identifier,
+                    m.message_key, m.topic, m.qos, m.retain_flag, m.payload, m.attributes,
+                    r.topic_key, r.topic, r.message_key, r.path_order,
+                    d.client_key, d.seq_no, d.queue_kind, d.packet_id, d.qos, d.phase, d.duplicate_flag, d.message_key, d.attributes
+             FROM {db}head h CROSS JOIN {db}journal j CROSS JOIN {db}nodes n CROSS JOIN {db}mqtt_state b
+                CROSS JOIN {db}sessions s CROSS JOIN {db}subscriptions f CROSS JOIN {db}messages m
+                CROSS JOIN {db}retained_messages r CROSS JOIN {db}deliveries d WHERE 1=0",
             vec![],
         )
         .await
@@ -94,6 +107,19 @@ impl Driver {
                 "version {required} has missing or inaccessible tables or columns: {err}"
             ))
         })?;
+        if self
+            .one(
+                "SELECT COUNT(*) FROM {db}mqtt_state WHERE singleton=1",
+                vec![],
+            )
+            .await?
+            .number(0)?
+            != 1
+        {
+            return Err(Error::Schema(
+                "missing MQTT state row; check migration 002".into(),
+            ));
+        }
         Ok(())
     }
 }

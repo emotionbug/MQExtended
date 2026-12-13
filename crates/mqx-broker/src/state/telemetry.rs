@@ -203,6 +203,7 @@ impl State {
     ) {
         self.publish(
             Message {
+                publication_id: Default::default(),
                 source: Publisher {
                     id: Arc::from(""),
                     username: None,

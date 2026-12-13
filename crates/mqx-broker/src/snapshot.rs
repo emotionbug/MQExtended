@@ -45,6 +45,7 @@ fn scoped<T: 'static, R>(
     f()
 }
 
+#[cfg(test)]
 pub(crate) fn encode(state: &State) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(MAGIC);

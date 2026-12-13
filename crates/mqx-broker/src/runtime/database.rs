@@ -2,6 +2,7 @@
 //! same journal. Notifications only reduce latency, never determine correctness.
 mod auth;
 mod driver;
+mod projection;
 mod schema;
 mod settings;
 use super::*;
@@ -18,8 +19,6 @@ const HEARTBEAT: Duration = Duration::from_secs(1);
 // Stop locally before PostgreSQL can replace the owner (six seconds).
 const LOCAL_LEASE: Duration = Duration::from_secs(4);
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
-const SNAPSHOT_ENTRIES: i64 = 8192;
-const SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -107,10 +106,19 @@ impl SharedDatabaseConfig {
                     )
                 })?
                 .map_err(io::Error::other)?;
-        timeout(TIMEOUT, client.ensure_schema(engine, mode))
+        // No lease exists yet. A cold MySQL install can spend several seconds
+        // committing individual CREATE TABLEs before the first broker registers.
+        let schema_timeout = match mode {
+            SchemaMode::Auto => Duration::from_secs(60),
+            SchemaMode::Manual => TIMEOUT,
+        };
+        timeout(schema_timeout, client.ensure_schema(engine, mode))
             .await
             .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "database schema check timed out")
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "database schema setup or validation timed out",
+                )
             })?
             .map_err(io::Error::other)?;
         Ok((client, wake))
@@ -135,8 +143,6 @@ impl Database {
             token: owner.incarnation,
             view: view.clone(),
             applied: 0,
-            snapshot_at: 0,
-            bytes: 0,
             renew,
         };
         match timeout(TIMEOUT, worker.initialize()).await {
@@ -293,8 +299,6 @@ struct Worker {
     token: [u8; 16],
     view: Arc<View>,
     applied: i64,
-    snapshot_at: i64,
-    bytes: usize,
     renew: watch::Sender<Option<Instant>>,
 }
 
@@ -308,9 +312,8 @@ impl Worker {
             .await?
             .number(0)
     }
-    async fn append(&mut self, pos: i64, entry: &Entry) -> ResultDb<usize> {
+    async fn append(&mut self, pos: i64, entry: &Entry) -> ResultDb<()> {
         let bytes = rmp_serde::to_vec_named(entry)?;
-        let size = bytes.len();
         if let Driver::Postgres(client) = &self.client {
             client
                 .execute(
@@ -331,11 +334,11 @@ impl Worker {
                 )
                 .await?;
         }
-        Ok(size)
+        Ok(())
     }
     // Called under the head lock. No new incarnation can register between
     // removing a lease and committing its ordered will and disconnect effects.
-    async fn retire(&mut self, mut pos: i64, leaving: i64, now: Duration) -> ResultDb<()> {
+    async fn retire(&mut self, mut pos: i64, leaving: i64, now: Duration) -> ResultDb<i64> {
         let expired = self
             .client
             .query(
@@ -358,7 +361,7 @@ impl Worker {
             )
             .await?;
         }
-        Ok(())
+        Ok(pos)
     }
     async fn initialize(&mut self) -> ResultDb<()> {
         self.client.begin().await?;
@@ -413,11 +416,11 @@ impl Worker {
             )
             .into());
         }
-        self.applied = head.number(2)?;
-        self.snapshot_at = self.applied;
-        let snapshot = head.bytes(3)?;
+        let legacy_position = head.number(2)?;
+        let legacy = head.bytes(3)?;
         let mut pos = head.number(4)?;
         drop(head);
+        self.restore_rows(pos, legacy_position, legacy).await?;
         if pos == 0 {
             pos += 1;
             self.append(
@@ -450,9 +453,6 @@ impl Worker {
             )
             .await?;
         self.client.finish(true).await?;
-        if let Some(snapshot) = snapshot {
-            self.view.machine.write().unwrap().restore(&snapshot)?;
-        }
         self.refresh().await?;
         self.members().await?;
         if Instant::now() >= deadline {
@@ -521,10 +521,10 @@ impl Worker {
                     let _ = reply.send(None);
                     return Ok(true);
                 }
-                let size = self.append(pos + 1, &entry).await?;
+                self.append(pos + 1, &entry).await?;
                 self.client.finish(true).await?;
                 self.catch_up(pos).await?;
-                let result = self.apply(pos + 1, entry, size)?;
+                let result = self.apply(pos + 1, entry)?;
                 let _ = reply.send(result);
             }
             Some(Request::Refresh(reply)) => {
@@ -539,7 +539,7 @@ impl Worker {
                 let now = self.now();
                 let pos = self.lock().await?;
                 self.check_owner(false).await?;
-                self.retire(pos, self.id, now).await?;
+                let end = self.retire(pos, self.id, now).await?;
                 let last = self
                     .client
                     .one("SELECT COUNT(*) FROM {db}nodes", vec![])
@@ -548,7 +548,7 @@ impl Worker {
                     == 0;
                 self.client.finish(true).await?;
                 if last {
-                    self.checkpoint().await?;
+                    self.materialize(Some(end)).await?;
                 }
                 if let Some(Request::Stop(tx)) = stop {
                     let _ = tx.send(());
@@ -575,7 +575,7 @@ impl Worker {
             .number(0)?;
         self.catch_up(end).await
     }
-    async fn catch_up(&mut self, end: i64) -> ResultDb<()> {
+    async fn replay(&mut self, end: i64) -> ResultDb<bool> {
         if end < self.applied {
             return Err(Error::Gap(self.applied));
         }
@@ -593,13 +593,17 @@ impl Worker {
                 let data = row.bytes(1)?.ok_or(Error::BadRow)?;
                 let entry = rmp_serde::from_slice(&data)?;
                 fence |= matches!(&entry,Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
-                let applied = self.apply(row.number(0)?, entry, data.len())?;
+                let applied = self.apply(row.number(0)?, entry)?;
                 fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());
             }
             if self.applied != until {
                 return Err(Error::Gap(self.applied));
             }
         }
+        Ok(fence)
+    }
+    async fn catch_up(&mut self, end: i64) -> ResultDb<()> {
+        let fence = self.replay(end).await?;
         // Only visibility fences need an immediate acknowledgement. Ordinary
         // progress is saved by the heartbeat before journal truncation.
         if fence {
@@ -613,11 +617,12 @@ impl Worker {
         }
         Ok(())
     }
-    fn apply(&mut self, index: i64, entry: Entry, size: usize) -> ResultDb<Option<Applied>> {
+    fn apply(&mut self, index: i64, entry: Entry) -> ResultDb<Option<Applied>> {
         if index != self.applied + 1 {
             return Err(Error::Gap(self.applied));
         }
         let mut machine = self.view.machine.write().unwrap();
+        machine.state.track_entry(index);
         let reply = match entry {
             Entry::Command(command) => Some(machine.apply(index as u64, *command)),
             Entry::Lost { node, now } => {
@@ -632,7 +637,6 @@ impl Worker {
             }
         };
         self.applied = index;
-        self.bytes = self.bytes.saturating_add(size);
         Ok(reply)
     }
 
@@ -657,31 +661,10 @@ impl Worker {
         self.members().await?;
         self.refresh().await?;
         if self.view.members.read().unwrap().coordinator == Some(self.id as u64) {
-            self.compact().await?;
+            self.materialize(None).await?;
+        } else {
+            self.follow_materialization().await?;
         }
-        Ok(())
-    }
-
-    async fn checkpoint(&mut self) -> ResultDb<()> {
-        let snapshot = self.view.machine.read().unwrap().snapshot();
-        self.client
-            .exec(
-                "UPDATE {db}head SET snapshot=?,snapshot_pos=? WHERE snapshot_pos<?",
-                vec![Data(Some(snapshot)), Int(self.applied), Int(self.applied)],
-            )
-            .await?;
-        self.client.flush_oracle().await?;
-        self.snapshot_at = self.applied;
-        self.bytes = 0;
-        Ok(())
-    }
-    async fn compact(&mut self) -> ResultDb<()> {
-        if self.applied - self.snapshot_at >= SNAPSHOT_ENTRIES || self.bytes >= SNAPSHOT_BYTES {
-            self.checkpoint().await?;
-        }
-        // Never skip active delivery or takeover effects on a lagging broker.
-        self.client.exec("DELETE FROM {db}journal WHERE pos <= (SELECT LEAST(snapshot_pos,(SELECT MIN(applied) FROM {db}nodes)) FROM {db}head)",vec![]).await?;
-        self.client.flush_oracle().await?;
         Ok(())
     }
 }

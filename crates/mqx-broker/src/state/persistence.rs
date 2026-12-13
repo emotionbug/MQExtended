@@ -205,6 +205,11 @@ impl State {
             iot,
             last_iot_epoch,
         } = input;
+        if self.retained.changed.position != 0 {
+            for message in &messages {
+                message.identify(&mut self.last_publication);
+            }
+        }
         self.iot = iot;
         self.last_iot_epoch = last_iot_epoch;
         self.last_epoch = self.last_epoch.max(last_iot_epoch);

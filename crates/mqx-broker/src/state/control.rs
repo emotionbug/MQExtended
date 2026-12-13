@@ -101,6 +101,7 @@ impl State {
 
         let message = |topic: Box<str>, payload| {
             Message {
+                publication_id: Default::default(),
                 source: Publisher {
                     id: Arc::from(""),
                     username: None,

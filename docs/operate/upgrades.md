@@ -12,6 +12,8 @@ For a [DBA-managed database](cluster.md#apply-the-sql-yourself), check the targe
 
 If your database predates the history table, `001_initial.sql` registers the existing tables without clearing messages. `auto` mode does this on startup. SQL schema versions are separate from the broker state format. If the new schema is incompatible with the old brokers, stop all brokers before applying it. To roll back an incompatible change, restore the whole database backup.
 
+**SQL schema 1 to 2:** Stop all brokers and take a backup. Do not mix these versions. For manual mode, apply `002_mqtt.sql` and [grant access to the new tables](cluster.md#apply-the-sql-yourself). In auto mode, start one broker with permission to create the tables. On first start the broker converts the previous snapshot into MQTT rows and clears it in the same transaction. The journal keeps changes newer than that snapshot. Check [the rows](cluster.md#inspect-mqtt-data) and a persistent session before starting the other brokers. To go back to schema 1, restore the backup.
+
 [State versions](#state-versions) explains the rules behind these points.
 
 ## Standalone broker

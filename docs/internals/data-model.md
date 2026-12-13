@@ -20,16 +20,18 @@ A message to a persistent session is reserved for sending in the same commit tha
 - **Wills are replicated at CONNECT.** A node that dies cannot publish its clients' wills; the node that removes it does.
 - **Bridge ownership is a claim.** A bridge runs on the node holding the claim on its local client id. A node stops its bridges as soon as it can no longer prove a fresh lease renewal, so it always steps down before a peer can take the bridge over.
 - **Security and `$SYS` state are replicated.** Dynamic-security changes and each `$SYS` sample are log commands, so every node enforces the same rules and serves the same retained `$SYS` tree.
-- **Third-party plugin verdicts are replicated, never computed in apply.** Reusable ACL verdicts from [auth plugins](../security/auth-plugins.md), and the deliveries and wills waiting for a verdict, are state that commands write and database checkpoints include ([architecture](architecture.md#request-flows)). A standalone `.mqx` file leaves both out: a restart drops the waiting deliveries and asks the plugin again.
+- **Third-party plugin verdicts are replicated, never computed in apply.** Reusable ACL verdicts from [auth plugins](../security/auth-plugins.md), and the deliveries and wills waiting for a verdict, survive a database restart ([architecture](architecture.md#request-flows)). A standalone `.mqx` file leaves both out: a restart drops the waiting deliveries and asks the plugin again.
 - **Limits bound state by default.** Queue length 1000 (`max_queued_messages`) and 16 MiB (`max_queued_bytes`), in-flight window 20 (`max_inflight_messages`), 30-day offline session expiry, and QoS 0 not queued for offline sessions (`queue_qos0_messages` off). The [message lifetime](../reference/mosquitto-compatibility.md#defaults) bounds individual deliveries independently of the session. Reloadable limits are replicated state in a cluster: SIGHUP commits them as one log command, so no node routes, queues or expires with a different value ([cluster](../operate/cluster.md#configuration)).
 
 Deliveries held for an external ACL verdict use a separate waiting queue per session. The broker stops adding to it when its message count reaches `max_queued_messages` or its payload bytes reach `max_queued_bytes`. Later deliveries waiting behind the verdict count towards those limits too.
 
 ## Database layout
 
-PostgreSQL uses the `mqextended` schema; the other engines use an `mqextended_` table prefix. The head row holds the format version, settings, last position and checkpoint. Taking its write lock orders journal appends across brokers. A committed position identifies exactly one entry. Nodes track their applied positions and leases in the nodes table.
+`sessions` records the client ID, epoch, owner, expiry and reconnect settings. `subscriptions` holds filters and their options. Each publication has one `messages` row. `retained_messages` and `deliveries` can both point to it. Deliveries include queued, in-flight, incoming QoS 2 and pending ACL work. [Example queries](../operate/cluster.md#inspect-mqtt-data).
 
-PostgreSQL notifications wake other brokers. With other engines, brokers poll for new positions. A checkpoint replaces the older journal prefix only once it is safe for readers. Do not truncate individual tables. Use a [consistent database backup](../operate/backup-and-restore.md).
+The `head` row orders journal commits. PostgreSQL notifications wake other brokers; other engines poll. `nodes` tracks leases and how far each broker has read. The coordinator writes changed clients and retained topics in the same transaction as `mqtt_state.applied`, the last journal position those rows include. `mqtt_state` also keeps routing order, counters, security and IoT state. The broker removes a journal entry only after the MQTT tables and all live brokers have applied it.
+
+A restarting broker rebuilds its routing and queue indexes from those rows, then reads the remaining journal entries in order. Always take a [consistent database backup](../operate/backup-and-restore.md) of all tables together.
 
 ## Standalone storage
 

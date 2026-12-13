@@ -48,18 +48,20 @@ Use this on RDS or any installation where the broker must not create tables. The
    mqextended --print-schema postgresql > mqextended.sql
    ```
 
-   Use `postgresql`, `mysql`, `mariadb` or `oracle`. On a fresh database, run the full script in a dedicated session. Stop on the first error. For example: `psql -X -v ON_ERROR_STOP=1 -d mqtt -f mqextended.sql`. For Oracle, run the block including the final `/` in SQL*Plus. For an upgrade, [apply only missing files](upgrades.md#before-you-upgrade).
+   Use `postgresql`, `mysql`, `mariadb` or `oracle`. On a fresh database, run the full script in a dedicated session. Stop on the first error. For example: `psql -X -v ON_ERROR_STOP=1 -d mqtt -f mqextended.sql`. For Oracle, run each block including its final `/` in SQL*Plus. For an upgrade, [apply only missing files](upgrades.md#before-you-upgrade).
 
-3. Grant the broker login access to the database, read access to the migration history, and read/write access to the three data tables. For PostgreSQL, with an existing login `mqx`:
+3. Give the broker read access to the migration history and read/write access to the broker tables. For PostgreSQL, with an existing login `mqx`:
 
    ```sql
    GRANT USAGE ON SCHEMA mqextended TO mqx;
    GRANT SELECT ON mqextended.schema_migrations TO mqx;
    GRANT SELECT, INSERT, UPDATE, DELETE ON
-       mqextended.head, mqextended.journal, mqextended.nodes TO mqx;
+       mqextended.head, mqextended.journal, mqextended.nodes, mqextended.mqtt_state,
+       mqextended.sessions, mqextended.subscriptions, mqextended.messages,
+       mqextended.retained_messages, mqextended.deliveries TO mqx;
    ```
 
-   MySQL, MariaDB and Oracle use `mqextended_schema_migrations`, `mqextended_head`, `mqextended_journal` and `mqextended_nodes`. Use the same table grants. For Oracle, make all four names resolve in the broker session, for example with private synonyms pointing to the owner's tables. The broker needs no `CREATE`, `ALTER` or `DROP` grants in manual mode.
+   MySQL, MariaDB and Oracle use `mqextended_` instead of `mqextended.`. Grant the same privileges. On Oracle, make the table names resolve in the broker session, for example with private synonyms. The broker needs no `CREATE`, `ALTER` or `DROP` grants in manual mode.
 
 4. Run the check with the broker's credentials before starting it:
 
@@ -68,6 +70,31 @@ Use this on RDS or any installation where the broker must not create tables. The
    ```
 
    This connects and checks the migration history and required columns without changing the database, even in `auto` mode. It does not test write permissions. Missing SQL, an unsupported version or inaccessible tables stop startup before the broker registers a node or writes messages.
+
+## Inspect MQTT data
+
+Use read-only queries. The coordinator updates these tables on its heartbeat, so the newest commits may still be in the journal. Compare `mqtt_state.applied` with `head.pos` to see how far the rows have caught up.
+
+PostgreSQL examples:
+
+```sql
+SELECT s.client_id, s.owner_node, f.topic_filter, f.qos
+FROM mqextended.sessions s
+LEFT JOIN mqextended.subscriptions f USING (client_key)
+ORDER BY s.client_id, f.sub_order;
+
+SELECT r.topic, m.qos, octet_length(m.payload) AS payload_bytes
+FROM mqextended.retained_messages r
+JOIN mqextended.messages m USING (message_key);
+
+SELECT s.client_id, d.queue_kind, d.packet_id, d.qos, d.phase, m.topic
+FROM mqextended.deliveries d
+JOIN mqextended.sessions s USING (client_key)
+LEFT JOIN mqextended.messages m USING (message_key)
+ORDER BY s.client_id, d.seq_no;
+```
+
+`owner_node = 0` means the client is offline. A delivery can keep its packet ID after the payload expires. Do not edit rows or truncate the journal to clear messages. Use MQTT operations instead.
 
 ## AWS
 
@@ -104,6 +131,6 @@ Use the [RDS CA bundle](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/U
 
 A broker must keep its database lease to accept work. Another broker can take over a session after a client reconnects. The database orders writes from all brokers. The active broker with the lowest ID coordinates periodic work such as `$SYS` updates. One broker can continue alone while the database is available.
 
-If database access is lost, the broker stops serving rather than writing to a separate local copy. Run it under a supervisor. After restart it loads the last checkpoint and applies the later journal entries. Protect the database, including backups, as you would the MQTT payloads and security records stored in it. Size it for the write rate and the largest checkpoint; on MySQL and MariaDB set `max_allowed_packet` accordingly. Every broker keeps a working copy of the shared state in memory.
+If database access is lost, the broker stops serving. After restart it reads the MQTT tables and replays newer journal entries. Each broker keeps a working copy in memory. Protect the database and backups as you would MQTT payloads and credentials. On MySQL and MariaDB, size `max_allowed_packet` for the largest message, command batch or extension record.
 
 For existing Mosquitto state see [import](../install/migrate-from-mosquitto.md#5-carry-state-over). An older cluster data directory is not a database backup and cannot be opened by this mode.

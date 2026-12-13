@@ -315,6 +315,7 @@ impl State {
             return;
         }
         let message = Message {
+            publication_id: Default::default(),
             source: aws::source(aws::SERVICE_SOURCE),
             topic: topic.into_boxed_str(),
             payload: payload.into(),
@@ -474,6 +475,7 @@ impl State {
                 continue;
             }
             let message = Message {
+                publication_id: Default::default(),
                 source: aws::source(if service { aws::SERVICE_SOURCE } else { "" }),
                 topic: event.topic.into_boxed_str(),
                 payload: event.payload.into(),
@@ -527,6 +529,7 @@ mod tests {
         let context = VerdictContext::new(Duration::ZERO);
         let mut publish = |topic: &str, retain| {
             let message = Message {
+                publication_id: Default::default(),
                 source: aws::source("ordinary"),
                 topic: topic.into(),
                 payload: Bytes::from_static(b"x"),
@@ -586,6 +589,7 @@ mod tests {
             br#"{"sql":"SELECT * FROM 'matched'","actions":[{"http":{"url":"https://example.com/ingest"}}]}"#,
         );
         let mut message = Message {
+            publication_id: Default::default(),
             source: aws::source("publisher"),
             topic: "matched".into(),
             payload: Bytes::from_static(br#"{"value":7}"#),

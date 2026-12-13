@@ -284,6 +284,7 @@ impl State {
         };
         self.publish_iot_alert(
             Message {
+                publication_id: Default::default(),
                 source: aws::source(aws::SERVICE_SOURCE),
                 topic: topic.into_boxed_str(),
                 payload,

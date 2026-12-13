@@ -4,7 +4,7 @@ Brokers handle MQTT connections locally and agree on state through transactions 
 
 ```text
 clients ── L4 address (owned by the network) ──┬── node A ─┐
-                                               ├── node B ─┼── SQL database: journal, checkpoints, leases
+                                               ├── node B ─┼── SQL database: MQTT rows, journal, leases
                                                └── node C ─┘
 each node:
   mqx-server   JSON broker config, listeners: TCP / TLS / WebSocket (mqx-ws), PROXY protocol (mqx-proxy)
@@ -37,4 +37,4 @@ Lower crates never depend on higher ones. `mqx-codec`, `mqx-topic`, `mqx-auth` a
 - **CONNECT:** authenticate locally, then commit the client ID claim. The previous connection can no longer act for the new session epoch.
 - **PUBLISH:** order the command in the shared journal. Every broker applies the same change. Only the broker with the current session sends a message to that client's socket.
 - **Node loss:** the database clock determines lease expiry. A live broker records the loss, which releases ownership and triggers the appropriate wills. Other brokers do not wait for a majority.
-- **Restart:** load the checkpoint, then replay the remaining entries in order. See [data model](data-model.md) for what is saved.
+- **Restart:** load MQTT sessions, subscriptions and messages, then replay newer journal entries. See [data model](data-model.md) for what is saved.

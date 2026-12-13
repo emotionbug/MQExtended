@@ -2229,12 +2229,18 @@ impl Machine {
         }
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> Vec<u8> {
         self.state.snapshot()
     }
 
+    #[cfg(test)]
     fn restore(&mut self, bytes: &[u8]) -> Result<(), ClusterError> {
-        let previous = self.state.restore(bytes)?;
+        self.install(crate::snapshot::decode(bytes)?)
+    }
+
+    fn install(&mut self, state: State) -> Result<(), ClusterError> {
+        let previous = self.state.install(state)?;
         self.refresh_clock(previous.clock);
         if previous.storage_pressure.is_empty() && !self.state.storage_pressure.is_empty() {
             tracing::warn!(nodes = ?self.state.storage_pressure, "Cluster storage pressure is active");

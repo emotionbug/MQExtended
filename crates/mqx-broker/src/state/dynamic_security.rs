@@ -118,6 +118,7 @@ impl State {
         // proposal reply cannot cause the origin to publish it a second time.
         self.publish_with_verdicts(
             Message {
+                publication_id: Default::default(),
                 source: Publisher {
                     id: Arc::from(""),
                     username: None,

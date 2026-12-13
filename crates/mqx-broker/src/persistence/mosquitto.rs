@@ -350,6 +350,7 @@ impl Record {
         Ok((
             id,
             Message {
+                publication_id: Default::default(),
                 source: Publisher {
                     id: source.unwrap_or_default().into(),
                     username: username.map(Into::into),

@@ -2643,6 +2643,7 @@ mod tests {
         Outbound::Publish {
             delivery: Delivery {
                 message: Arc::new(crate::inbox::Message {
+                    publication_id: Default::default(),
                     source: Publisher {
                         id: "source".into(),
                         username: None,

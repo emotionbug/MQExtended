@@ -1,3 +1,5 @@
+pub(crate) mod rows;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
     hash::{BuildHasherDefault, DefaultHasher},
@@ -29,6 +31,10 @@ pub(crate) const MAX_MESSAGE_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Message {
+    // SQL identity distinguishes independent equal publications from fan-out.
+    // It is local to the database, not part of the MQTT or standalone format.
+    #[serde(skip)]
+    pub(crate) publication_id: std::sync::OnceLock<u64>,
     pub(crate) source: Publisher,
     pub(crate) topic: Box<str>,
     pub(crate) payload: Bytes,
@@ -41,6 +47,13 @@ pub(crate) struct Message {
 }
 
 impl Message {
+    pub(crate) fn identify(&self, last: &mut u64) {
+        self.publication_id.get_or_init(|| {
+            *last += 1;
+            *last
+        });
+    }
+
     pub(crate) const CERTIFICATE_PREFIX: &str = "$sparkplug/certificates/";
 
     pub(crate) fn cap_age(&mut self, published_at: Duration) {
@@ -64,6 +77,7 @@ impl Message {
         topic.push_str(Self::CERTIFICATE_PREFIX);
         topic.push_str(&self.topic);
         Arc::new(Self {
+            publication_id: Default::default(),
             source: Publisher {
                 id: Arc::default(),
                 username: None,
@@ -1590,6 +1604,7 @@ mod tests {
     fn delivery(bytes: &'static [u8], qos: QoS) -> Delivery {
         Delivery {
             message: Arc::new(Message {
+                publication_id: Default::default(),
                 source: Publisher {
                     id: Arc::from("source"),
                     username: None,

@@ -267,6 +267,7 @@ pub(crate) fn publish(request: Request) -> Result<Message, Response> {
     };
     let properties = publish_properties(&request)?;
     Ok(Message {
+        publication_id: Default::default(),
         source: source(""),
         topic: topic.into_boxed_str(),
         payload: request.body.into(),
@@ -340,6 +341,7 @@ pub(crate) fn direct_message(
     source.security = epoch;
     source.username = confirmation.map(|_| Arc::from(STANDARD.encode(request.nonce)));
     Ok(Message {
+        publication_id: Default::default(),
         source,
         topic: topic.into_boxed_str(),
         payload: request.body.into(),
@@ -561,6 +563,7 @@ mod tests {
             "$other",
         ] {
             let message = Message {
+                publication_id: Default::default(),
                 source: source("publisher"),
                 topic: topic.into(),
                 payload: bytes::Bytes::from_static(b"x"),
@@ -605,6 +608,7 @@ mod tests {
         assert!(second["nextToken"].is_null());
 
         let remove = Arc::new(Message {
+            publication_id: Default::default(),
             source: source("publisher"),
             topic: "a".into(),
             payload: bytes::Bytes::new(),

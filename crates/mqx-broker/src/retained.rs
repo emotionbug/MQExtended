@@ -1,3 +1,4 @@
+mod rows;
 use std::{
     collections::BTreeSet,
     hash::RandomState,
@@ -23,6 +24,10 @@ pub(crate) struct Retained {
     visible_names: BTreeSet<Box<str>>,
     #[serde(skip)]
     expiry: Expiry,
+    #[serde(skip)]
+    pub(crate) changed: crate::state::rows::Changes<Box<str>>,
+    #[serde(skip)]
+    pub(crate) last_order: u64,
 }
 
 impl PartialEq for Retained {
@@ -125,6 +130,8 @@ impl Totals {
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Branch {
+    #[serde(skip)]
+    order: u64,
     #[serde(with = "children")]
     children: Option<Box<ChildMap>>,
     #[serde(with = "crate::snapshot::optional")]
@@ -237,7 +244,9 @@ impl Retained {
         } else {
             &mut self.ordinary
         };
-        root.store(topic.split('/'), message, &mut self.totals);
+        self.changed.mark(topic);
+        let mut sequence = (self.changed.position != 0).then_some(&mut self.last_order);
+        root.store(topic.split('/'), message, &mut self.totals, &mut sequence);
         if crate::iot::retained_topic_visible(topic) && !self.visible_names.contains(topic.as_ref())
         {
             self.visible_names.insert(topic.clone());
@@ -246,6 +255,7 @@ impl Retained {
 
     pub(crate) fn clear_existing(&mut self, message: &Arc<Message>) {
         debug_assert!(message.payload.is_empty());
+        self.changed.mark(&message.topic);
         self.clear_topic(&message.topic);
     }
 
@@ -272,6 +282,7 @@ impl Retained {
         let mut handle = |branch: &mut Branch| {
             let message = branch.message.as_mut().unwrap();
             if Self::expired(message, now, max_age) {
+                self.changed.mark(&message.topic);
                 if Self::renewable(message, |id| visit(RetainedVisit::SourceExists(id))) {
                     Self::renew(message, now);
                     self.expiry.record(message);
@@ -376,6 +387,7 @@ impl Retained {
         self.expiry = Expiry::default();
         let mut expired = |message: &mut Arc<Message>| {
             if Self::expired(message, now, max_age) {
+                self.changed.mark(&message.topic);
                 if !Self::renewable(message, &mut source_exists) {
                     // Native persistence omits $SYS, but the expiry policy includes it.
                     *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
@@ -419,7 +431,13 @@ impl Branch {
         }
     }
 
-    fn store(&mut self, mut levels: Split<'_, char>, message: &Arc<Message>, totals: &mut Totals) {
+    fn store(
+        &mut self,
+        mut levels: Split<'_, char>,
+        message: &Arc<Message>,
+        totals: &mut Totals,
+        sequence: &mut Option<&mut u64>,
+    ) {
         let Some(level) = levels.next() else {
             if let Some(previous) = self.message.replace(message.clone()) {
                 totals.bytes += message.payload.len() as i64 - previous.payload.len() as i64;
@@ -431,9 +449,16 @@ impl Branch {
         let children = self.children.get_or_insert_with(Box::default);
         let child = match children.raw_entry_mut().from_key(level) {
             RawEntryMut::Occupied(entry) => entry.into_key_value().1,
-            RawEntryMut::Vacant(entry) => entry.insert(level.into(), Self::default()).1,
+            RawEntryMut::Vacant(entry) => {
+                let mut child = Self::default();
+                if let Some(last) = sequence.as_deref_mut() {
+                    *last += 1;
+                    child.order = *last;
+                }
+                entry.insert(level.into(), child).1
+            }
         };
-        child.store(levels, message, totals);
+        child.store(levels, message, totals, sequence);
     }
 
     fn clear(&mut self, mut levels: Split<'_, char>, totals: &mut Totals) {
@@ -575,6 +600,7 @@ mod tests {
 
     fn message(topic: &str, payload: &'static [u8], expires: Option<Duration>) -> Arc<Message> {
         Arc::new(Message {
+            publication_id: Default::default(),
             source: Publisher {
                 id: "source".into(),
                 username: None,
