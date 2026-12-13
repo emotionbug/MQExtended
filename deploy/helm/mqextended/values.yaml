@@ -1,16 +1,15 @@
-# Three workers, one voting broker and PVC per worker. Set 1 for a single worker.
-replicaCount: 3
-additionalVoter:
-  # Valid with replicaCount: 2. Adds a full voter without a client endpoint.
-  enabled: false
-autoRecover:
-  # Keep serving without quorum and rejoin without an operator. Writes that
-  # only reached a discarded branch are lost. Set false to wait for quorum.
-  enabled: true
-rollout:
-  # Roll out a new image or other Pod template change one voter at a time,
-  # followers first and leader last, keeping the existing volumes.
-  automatic: true
+# Replicas share one database. Each StatefulSet ordinal owns one node ID.
+replicaCount: 2
+# Set this to an existing service account for EKS Pod Identity or IRSA.
+serviceAccountName: ""
+database:
+  engine: postgresql
+  # Keys: database.conf and, if useCA is true, ca.crt.
+  existingSecret: ""
+  useCA: false
+  auth: password
+  region: ""
+  secretId: ""
 # Disable Nagle on accepted TCP connections. Small frames may use more packets.
 setTcpNoDelay: false
 # Typed broker JSON overrides (YAML booleans, integers and duration strings).
@@ -22,13 +21,8 @@ image:
   repository: ""
   tag: ""
 
-storage:
-  # Null uses the default StorageClass; "" requests a volume with no class.
-  storageClassName: null
-  size: 10Gi
-
 # Client listeners, each on the client Service and every client-facing Pod.
-# Enable the ones your existing clients use. Ports 7000 and 9883 are reserved.
+# Enable the ones your existing clients use. Port 9883 is reserved.
 listeners:
   mqtt:
     enabled: false

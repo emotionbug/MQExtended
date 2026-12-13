@@ -1,6 +1,7 @@
 [Unit]
-Description=MQExtended standalone MQTT broker
-After=network.target
+Description=MQExtended MQTT broker
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=notify

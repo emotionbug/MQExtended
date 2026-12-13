@@ -44,22 +44,11 @@ jobs:
           YAML
           kubectl taint nodes mqx-chart-control-plane node-role.kubernetes.io/control-plane:NoSchedule-
           kind load docker-image mqextended:chart-test --name mqx-chart
-          manifest="$RUNNER_TEMP/cert-manager.yaml"
-          curl -fsSL https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml -o "$manifest"
-          echo "c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74  $manifest" | sha256sum -c
-          kubectl apply --server-side -f "$manifest"
-          kubectl -n cert-manager wait --for=condition=Available deployments --all --timeout=4m
-          # Deployment availability can precede CA injection for the admission webhook.
-          for attempt in {1..30}; do
-            if kubectl create --dry-run=server -f - <<< '{"apiVersion":"cert-manager.io/v1","kind":"Issuer","metadata":{"name":"admission-check"},"spec":{"selfSigned":{}}}'; then exit 0; fi
-            sleep 2
-          done
-          exit 1
-      - name: Check generated broker JSON, restart, quorum, automatic recovery, and failover
+      - name: Check SQL-backed MQTT, client TLS rotation, rolling updates and scaling
         run: bash scripts/test-kubernetes.sh
       - name: Diagnose a failed deployment
         if: failure()
         run: |
-          kubectl --context kind-mqx-chart get pods,pvc,certificates -A -o wide || true
+          kubectl --context kind-mqx-chart get pods -A -o wide || true
           kubectl --context kind-mqx-chart -n mqx-chart-smoke get events --sort-by=.lastTimestamp | tail -60 || true
           kubectl --context kind-mqx-chart -n mqx-chart-smoke logs -l app.kubernetes.io/name=mqextended --all-containers --prefix --tail=80 || true

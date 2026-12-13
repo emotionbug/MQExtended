@@ -1,4 +1,4 @@
-{{- $voters := include "mqextended.voterCount" . | int -}}
+{{- if gt (int .Values.replicaCount) 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -6,7 +6,8 @@ metadata:
   labels:
     {{- include "mqextended.selectorLabels" . | nindent 4 }}
 spec:
-  minAvailable: {{ add1 (div $voters 2) }}
+  maxUnavailable: 1
   selector:
     matchLabels:
       {{- include "mqextended.selectorLabels" . | nindent 6 }}
+{{- end }}

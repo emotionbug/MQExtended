@@ -13,6 +13,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql libpq-dev
       - uses: actions/checkout@v7
       - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
@@ -47,7 +48,7 @@ jobs:
           key: mosquitto-${{ env.MOSQUITTO_VERSION }}-${{ runner.os }}-v4
       - name: Install build and runtime packages
         # The HTTP API reference links libmicrohttpd dynamically, so it is needed on cache hits too.
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake git patch libssl-dev libmicrohttpd-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake git patch libssl-dev libmicrohttpd-dev postgresql libpq-dev
       - name: Build Mosquitto references
         if: steps.mosquitto-cache.outputs.cache-hit != 'true'
         run: |
@@ -140,7 +141,9 @@ jobs:
           ./scripts/stage-linux.sh "$bundle"
           (cd "$bundle" && sha256sum --check --strict SHA256SUMS)
           "$bundle/bin/mqextended" --version
-          "$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
+          echo 'host=127.0.0.1 user=mqx dbname=mqx' > "$RUNNER_TEMP/database.conf"
+          sed "s|/etc/mqextended/database.conf|$RUNNER_TEMP/database.conf|" "$bundle/etc/mqextended.json" > "$RUNNER_TEMP/sample.json"
+          "$bundle/bin/mqextended" --test-config -c "$RUNNER_TEMP/sample.json"
           sed "s|^ExecStart=.*|ExecStart=\"$bundle/bin/mqextended\" -c \"$bundle/etc/mqextended.json\"|" \
             "$bundle/lib/systemd/system/mqextended.service" > "$RUNNER_TEMP/mqx-check.service"
           systemd-analyze verify "$RUNNER_TEMP/mqx-check.service"
@@ -187,7 +190,9 @@ jobs:
           ./scripts/stage-linux.sh --static "$bundle"
           (cd "$bundle" && sha256sum -c SHA256SUMS)
           "$bundle/bin/mqextended" --version
-          "$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
+          echo 'host=127.0.0.1 user=mqx dbname=mqx' > "$RUNNER_TEMP/database.conf"
+          sed "s|/etc/mqextended/database.conf|$RUNNER_TEMP/database.conf|" "$bundle/etc/mqextended.json" > "$RUNNER_TEMP/sample.json"
+          "$bundle/bin/mqextended" --test-config -c "$RUNNER_TEMP/sample.json"
           tar -C "$RUNNER_TEMP" -czf "$bundle.tar.gz" mqextended-x86_64-linux-static
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push'

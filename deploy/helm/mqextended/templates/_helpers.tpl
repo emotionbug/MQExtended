@@ -3,39 +3,13 @@ app.kubernetes.io/name: mqextended
 app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 
-{{- define "mqextended.voterName" -}}
-{{- printf "%s-node-%d" (index . 0) (index . 1) -}}
-{{- end -}}
-
-{{- define "mqextended.voterCount" -}}
-{{- $clients := int .Values.replicaCount -}}
-{{- if .Values.additionalVoter.enabled -}}
-{{- if ne $clients 2 -}}
-{{- fail "additionalVoter.enabled requires replicaCount=2" -}}
-{{- end -}}
-{{- add1 $clients -}}
-{{- else -}}
-{{- $clients -}}
-{{- end -}}
-{{- end -}}
-
-{{- define "mqextended.autoRecoverEnabled" -}}
-{{- if not (kindIs "map" .Values.autoRecover) -}}
-{{- fail "autoRecover must be an object with an enabled field" -}}
-{{- end -}}
-{{- if not (kindIs "bool" .Values.autoRecover.enabled) -}}
-{{- fail "autoRecover.enabled must be a boolean" -}}
-{{- end -}}
-{{- if .Values.autoRecover.enabled -}}true{{- end -}}
-{{- end -}}
-
 {{/*
 Enabled client listeners as a JSON array of {name, port, protocol, tls}.
 Also validates the client-facing security values they depend on.
 */}}
 {{- define "mqextended.listeners" -}}
 {{- $enabled := list -}}
-{{- $ports := dict "7000" "the Raft peer port" "9883" "the readiness API" -}}
+{{- $ports := dict "9883" "the readiness API" -}}
 {{- range $name := list "mqtt" "mqtts" "ws" "wss" -}}
 {{- $listener := index $.Values.listeners $name -}}
 {{- if $listener.enabled -}}

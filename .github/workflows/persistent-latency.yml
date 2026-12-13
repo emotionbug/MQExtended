@@ -65,11 +65,12 @@ jobs:
           SECOND: ${{ matrix.second }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql libpq-dev
           export TMPDIR="$PWD/state" MQEXTENDED_RELEASE_BIN="$PWD/broker/bin/mqextended" MOSQUITTO_BUILD_DIR="$PWD/reference"
           mkdir -m 700 state results
           { echo "CI release: $RELEASE_SHA"; uname -srmo; findmnt -T state; lsblk -o NAME,TYPE,SIZE,MODEL; } > results/environment.txt
           {
-            echo 'Three voters share one runner filesystem. This gate does not test power loss.'
+            echo 'Three brokers share a disposable PostgreSQL server on the runner. This gate does not test power loss.'
             echo '```'
             cat results/environment.txt
             echo '```'

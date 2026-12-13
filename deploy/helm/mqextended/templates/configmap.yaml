@@ -1,12 +1,7 @@
 {{- $clientListeners := list -}}
 {{- $auth := .Values.auth -}}
-{{- $voterIds := untilStep 1 (int (add1 (include "mqextended.voterCount" . | int))) 1 -}}
-{{- $voterNames := list -}}
-{{- range $id := $voterIds -}}
-  {{- $voterNames = append $voterNames (include "mqextended.voterName" (list $.Release.Name $id)) -}}
-{{- end -}}
 {{- range $listener := include "mqextended.listeners" . | fromJsonArray -}}
-  {{- $spec := dict "port" (int $listener.port) "protocol" $listener.protocol "listener_allow_anonymous" $auth.allowAnonymous -}}
+  {{- $spec := dict "host" "0.0.0.0" "port" (int $listener.port) "protocol" $listener.protocol "listener_allow_anonymous" $auth.allowAnonymous -}}
   {{- if $auth.passwordFile -}}
     {{- $_ := set $spec "password_file" "/etc/mqextended/auth/..data/password_file" -}}
   {{- end -}}
@@ -20,21 +15,23 @@
   {{- $clientListeners = append $clientListeners $spec -}}
 {{- end -}}
 {{- $readiness := dict "port" 9883 "host" "127.0.0.1" "protocol" "http_api" "listener_allow_anonymous" true "acl_file" "/etc/mqextended/bootstrap/readiness.acl" -}}
-{{- $broker := dict "per_listener_settings" true "log_dest" (list "stdout") "auto_recover" (eq (include "mqextended.autoRecoverEnabled" .) "true") -}}
-{{- $cluster := dict "bind" "0.0.0.0:7000" "data_dir" "/var/lib/mqextended/raft" "cafile" "/etc/mqextended/peer/ca.crt" "certfile" "/etc/mqextended/peer/tls.crt" "keyfile" "/etc/mqextended/peer/tls.key" -}}
-{{- if .Values.setTcpNoDelay -}}
-  {{- $_ := set $broker "set_tcp_nodelay" true -}}
+{{- $db := .Values.database -}}
+{{- if and (eq $db.engine "oracle") (or (eq $db.auth "iam") $db.useCA) -}}
+{{- fail "Oracle requires a client wallet for TLS and password or secrets_manager authentication" -}}
 {{- end -}}
-{{- if .Values.rollout.automatic -}}
-  {{- $_ := set $cluster "kubernetes_rollout" $voterNames -}}
+{{- if ne (eq $db.auth "secrets_manager") (not (empty $db.secretId)) -}}
+{{- fail "database.secretId must be set only for secrets_manager" -}}
 {{- end -}}
-{{- range $name, $value := .Values.brokerOptions -}}
-  {{- if hasPrefix "cluster_" $name -}}
-    {{- $_ := set $cluster (trimPrefix "cluster_" $name) $value -}}
-  {{- else -}}
-    {{- $_ := set $broker $name $value -}}
-  {{- end -}}
+{{- if and (eq $db.auth "password") $db.region -}}
+{{- fail "database.region requires AWS authentication" -}}
 {{- end -}}
+{{- $settings := dict "engine" $db.engine "connection_file" "/etc/mqextended/database/database.conf" "auth" $db.auth -}}
+{{- if $db.useCA }}{{ $_ := set $settings "cafile" "/etc/mqextended/database/ca.crt" }}{{ end -}}
+{{- if $db.region }}{{ $_ := set $settings "region" $db.region }}{{ end -}}
+{{- if $db.secretId }}{{ $_ := set $settings "secret_id" $db.secretId }}{{ end -}}
+{{- $broker := dict "per_listener_settings" true "log_dest" (list "stdout") "listeners" (append $clientListeners $readiness) -}}
+{{- if .Values.setTcpNoDelay }}{{ $_ := set $broker "set_tcp_nodelay" true }}{{ end -}}
+{{- range $name, $value := .Values.brokerOptions }}{{ $_ := set $broker $name $value }}{{ end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -48,70 +45,14 @@ data:
   start.sh: |
     set -eu
     umask 077
-    trap 'exit 0' INT TERM
-
-    peer() {
-      id=$1
-      host="$2.$POD_NAMESPACE.svc"
-      # Use the pod's DNS search list for the cluster domain. Resolve regular
-      # IPv4 Services, never Pod IPs or headless endpoints: Raft persists them.
-      echo "Resolving Raft voter $id at $host" >&2
-      while :; do
-        addr=$(getent ahostsv4 "$host" | awk '$2 == "STREAM" { print $1; exit }')
-        case "$addr" in
-          '') sleep 2 ;;
-          *[!0123456789.]*)
-            echo "Unexpected IPv4 resolver output for $host" >&2
-            return 1
-            ;;
-          *) printf '%s:7000' "$addr"; return ;;
-        esac
-      done
-    }
-
-    case "$MQX_NODE_ID" in
-      {{ join "|" $voterIds }}) ;;
-      *) echo "Invalid MQX_NODE_ID" >&2; exit 1 ;;
-    esac
-
+    ordinal=${POD_NAME##*-}
+    case "$ordinal" in ''|*[!0-9]*) exit 1 ;; esac
     config=/run/mqextended/mqextended.json
-    # Render all static values as JSON in quoted heredocs. Runtime values can
-    # only select a listener list, supply a known voter ID, or resolve IPv4.
     {
       cat <<'JSON'
-    {
-    {{- range $name, $value := $broker }}
-      {{ mustToJson $name }}: {{ mustToJson $value }},
-    {{- end }}
-      "listeners":
+    {{ mustToJson $broker | trimSuffix "}" }},
+    "shared_database": {{ mustToJson $settings | trimSuffix "}" }},
     JSON
-      case "$MQX_MQTT_BIND" in
-        {{- range $host := list "0.0.0.0" "127.0.0.1" }}
-        {{ $host }})
-          cat <<'JSON'
-    {{- $boundListeners := list }}
-    {{- range $listener := $clientListeners }}
-      {{- $boundListeners = append $boundListeners (merge (dict "host" $host) $listener) }}
-    {{- end }}
-    {{ mustToJson (append $boundListeners $readiness) }}
-    JSON
-          ;;
-        {{- end }}
-        *) echo "Invalid MQX_MQTT_BIND" >&2; exit 1 ;;
-      esac
-      cat <<'JSON'
-    ,
-      "cluster": {
-    {{- range $name, $value := $cluster }}
-        {{ mustToJson $name }}: {{ mustToJson $value }},
-    {{- end }}
-    JSON
-      printf '    "node_id": %s,\n    "peers": {' "$MQX_NODE_ID"
-      {{- range $i, $name := $voterNames }}
-      {{- $id := index $voterIds $i }}
-      addr=$(peer {{ $id }} {{ $name | squote }})
-      printf '%s\n      "%s": "%s"' {{ ternary "" "," (eq $i 0) | quote }} {{ $id | quote }} "$addr"
-      {{- end }}
-      printf '\n    }\n  }\n}\n'
+      printf '"node_id": %s}}\n' "$((ordinal + 1))"
     } > "$config"
     exec mqextended -c "$config"

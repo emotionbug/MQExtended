@@ -67,7 +67,9 @@ jobs:
             ./scripts/stage-linux.sh "${options[@]}" "$dir"
             (cd "$dir" && sha256sum --check --strict SHA256SUMS)
             $QEMU "$dir/bin/mqextended" --version
-            $QEMU "$dir/bin/mqextended" --test-config -c "$dir/etc/mqextended.json"
+            echo 'host=127.0.0.1 user=mqx dbname=mqx' > "$RUNNER_TEMP/database.conf"
+            sed "s|/etc/mqextended/database.conf|$RUNNER_TEMP/database.conf|" "$dir/etc/mqextended.json" > "$RUNNER_TEMP/sample.json"
+            $QEMU "$dir/bin/mqextended" --test-config -c "$RUNNER_TEMP/sample.json"
             tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
           done
       - uses: actions/upload-artifact@v7
