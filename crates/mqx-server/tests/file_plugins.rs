@@ -254,7 +254,7 @@ fn bad_plugin_policy_data_fails_startup_not_config_syntax_check() {
         fs::write(
             &file,
             json!({
-                "user":"root", "listeners":[{"port":port,"host":"127.0.0.1"}],
+                "standalone":true, "user":"root", "listeners":[{"port":port,"host":"127.0.0.1"}],
                 "plugins":[plugin], "log_dest":["stderr"],
             })
             .to_string(),

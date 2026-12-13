@@ -70,7 +70,7 @@ for sql in sql/postgresql/*.sql; do
     "${k[@]}" exec -i db -- psql -X -U mqx -d mqx -v ON_ERROR_STOP=1 <"$sql"
 done
 values=(--set-string image.repository=mqextended --set-string image.tag=chart-test \
-    --set-string auth.existingSecret=policies --set-string mqttTLS.existingSecret=client-listener --set database.existingSecret=database,database.useCA=true),database.schemaMode=manual
+    --set-string auth.existingSecret=policies --set-string mqttTLS.existingSecret=client-listener --set database.existingSecret=database,database.useCA=true,database.schemaMode=manual)
 if "${h[@]}" template invalid "$chart" "${values[@]}" --set-string brokerOptions.sys_interval=11 >"$work/invalid-config" 2>&1; then
     echo 'Helm accepted a string for numeric brokerOptions.sys_interval' >&2
     exit 1

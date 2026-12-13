@@ -952,6 +952,12 @@ fn compare_build_features(mut mqx: Vec<String>, reference: Vec<String>) {
             *line = alternate.to_owned();
         }
     }
+    if let Some(line) = mqx
+        .iter_mut()
+        .find(|line| *line == "Config loaded from standalone.json.")
+    {
+        *line = "Using default config.".to_owned();
+    }
     if mqx.iter().any(|line| line == "Using default config.") {
         assert!(
             mqx.iter()
@@ -988,12 +994,13 @@ async fn startup_reload_and_shutdown_logs_match_the_reference() {
         .push(json!({"port":0,"unix_socket_path":"mqtt.sock"}));
     fs::write(dir.path().join("broker.json"), configured.to_string()).unwrap();
     let port = listen_address().port().to_string();
+    fs::write(dir.path().join("standalone.json"), r#"{"standalone":true}"#).unwrap();
     for (reference_args, mqx_args) in [
-        (["-c", "reference.conf"], ["-c", "broker.json"]),
-        (["-p", &port], ["-p", &port]),
+        (["-c", "reference.conf"], &["-c", "broker.json"][..]),
+        (["-p", &port], &["-c", "standalone.json", "-p", &port][..]),
     ] {
         let upstream = lifecycle_logs(&reference, dir.path(), &reference_args).await;
-        let ours = lifecycle_logs(Path::new(BIN), dir.path(), &mqx_args).await;
+        let ours = lifecycle_logs(Path::new(BIN), dir.path(), mqx_args).await;
         compare_build_features(ours, upstream);
     }
 }
