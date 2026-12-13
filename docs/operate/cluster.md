@@ -4,7 +4,9 @@ Use one writable database per deployment, even for a single broker. Use the prim
 
 ## Prepare the database
 
-Create the database and a broker login. On Oracle, use a dedicated schema. Allow **three connections per broker** for journal traffic, lease renewal and MQTT table updates. Allow extra connections for checks and overlapping deployments.
+Create the database and a broker login. Allow **three connections per broker** for journal traffic, lease renewal and MQTT table updates. Allow extra connections for checks and overlapping deployments.
+
+Use a dedicated schema on **Oracle Database 19c or later**. Startup and `--check-schema` both reject older servers before running any setup SQL.
 
 Choose who installs the tables:
 

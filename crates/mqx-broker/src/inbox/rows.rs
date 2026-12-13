@@ -97,12 +97,10 @@ impl Packet<'_> {
 }
 
 impl Inbox {
-    pub(crate) fn stored_usage(&self) -> (usize, u64) {
-        let (rows, bytes) = self.parked.as_deref().map_or((0, 0), |p| (p.rows, p.bytes));
+    pub(crate) fn resident_usage(&self) -> (usize, u64) {
         (
-            rows + self.outgoing_count() + self.incoming.len(),
-            bytes
-                + self.queue_stats.bytes as u64
+            self.outgoing_count() + self.incoming.len(),
+            self.queue_stats.bytes as u64
                 + self.flight_stats.bytes as u64
                 + self.incoming_bytes as u64,
         )
@@ -117,7 +115,10 @@ impl Inbox {
     }
 
     fn summary(&self) -> Option<Box<Parked>> {
-        let (rows, bytes) = self.stored_usage();
+        let (resident, size) = self.resident_usage();
+        let (parked, stored) = self.parked_usage();
+        let rows = resident + parked;
+        let bytes = size + stored;
         (rows != 0).then(|| {
             Box::new(Parked {
                 rows,

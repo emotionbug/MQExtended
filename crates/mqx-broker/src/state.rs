@@ -553,7 +553,9 @@ const QUEUE_SWEEP_BATCH: usize = 32;
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct QueueExpiry {
     #[serde(skip)]
-    usage: BTreeMap<Arc<str>, (usize, u64)>,
+    resident: BTreeMap<Arc<str>, (usize, u64)>,
+    #[serde(skip)]
+    parked: (usize, u64),
     #[serde(skip)]
     messages: usize,
     #[serde(skip)]
@@ -574,21 +576,38 @@ impl QueueExpiry {
                 || self.bytes.saturating_add(size as u64) <= limits.global_max_queued_bytes)
     }
 
+    // Only resident queues need to be visited when counting shared messages.
+    // The global admission limits still include every parked delivery.
+    fn replace_parked(&mut self, old: (usize, u64), new: (usize, u64)) {
+        self.parked.0 = self.parked.0 - old.0 + new.0;
+        self.parked.1 = self.parked.1 - old.1 + new.1;
+        self.messages = self.messages - old.0 + new.0;
+        self.bytes = self.bytes - old.1 + new.1;
+    }
+
+    fn restore(&mut self, session: &mut Session) {
+        session.rebuild_pending_index();
+        if let Some(inbox) = &session.inbox {
+            self.replace_parked((0, 0), inbox.parked_usage());
+        }
+        self.update(session);
+    }
+
     fn update(&mut self, session: &Session) {
         let id = &session.publisher.id;
-        let (count, bytes) = session.inbox.as_ref().map_or((0, 0), Inbox::stored_usage);
+        let (count, bytes) = session.inbox.as_ref().map_or((0, 0), Inbox::resident_usage);
         let usage = (
             count + session.pending.len(),
             bytes + session.pending_bytes as u64,
         );
-        let old = self.usage.get(id).copied().unwrap_or_default();
+        let old = self.resident.get(id).copied().unwrap_or_default();
         if usage != old {
             self.messages = self.messages - old.0 + usage.0;
             self.bytes = self.bytes - old.1 + usage.1;
             if usage.0 == 0 {
-                self.usage.remove(id);
+                self.resident.remove(id);
             } else {
-                self.usage.insert(id.clone(), usage);
+                self.resident.insert(id.clone(), usage);
             }
         }
         let at = session
@@ -614,8 +633,12 @@ impl QueueExpiry {
         }
     }
 
-    fn remove(&mut self, id: &str) {
-        if let Some((count, bytes)) = self.usage.remove(id) {
+    fn remove(&mut self, session: &Session) {
+        let id = &session.publisher.id;
+        if let Some(inbox) = &session.inbox {
+            self.replace_parked(inbox.parked_usage(), (0, 0));
+        }
+        if let Some((count, bytes)) = self.resident.remove(id) {
             self.messages -= count;
             self.bytes -= bytes;
         }
@@ -1250,7 +1273,13 @@ impl State {
             .iter()
             .map(PendingWill::deadline)
             .min();
+        let saved_tick = restored.queue_expiry.at;
+        restored.queue_expiry = QueueExpiry::default();
         for (id, session) in restored.sessions.iter_mut() {
+            restored.queue_expiry.restore(session);
+            if let Some(bridge) = &session.internal_bridge {
+                restored.bridges.insert(bridge.name.clone(), id.clone());
+            }
             if let Some(owner) = session.owner {
                 Self::index_owner(
                     &mut restored.active_nodes,
@@ -1266,8 +1295,6 @@ impl State {
                 restored.pending_sessions.invalidate(id);
             }
         }
-        let saved_tick = restored.queue_expiry.at;
-        restored.rebuild_queue_expiry();
         // Preserve even a tick pointing at a delivery drained after scheduling it.
         restored.queue_expiry.at = saved_tick;
         if let Some(limits) = &restored.limits {
@@ -1312,7 +1339,6 @@ impl State {
                 .insert(&key.filter, key.name.clone(), key.clone())
                 .map_err(invalid)?;
         }
-        restored.rebuild_bridge_index();
         Ok(std::mem::replace(self, restored))
     }
 
@@ -1689,8 +1715,7 @@ impl State {
     fn rebuild_queue_expiry(&mut self) {
         let mut expiry = QueueExpiry::default();
         for session in self.sessions.values_mut() {
-            session.rebuild_pending_index();
-            expiry.update(session);
+            expiry.restore(session);
         }
         self.queue_expiry = expiry;
     }
@@ -2252,11 +2277,7 @@ impl State {
             self.iot_authorizers.as_deref(),
             context,
         );
-        let Some(session) = self
-            .sessions
-            .get_mut(&lease.id)
-            .filter(|s| s.owner.is_some() && s.epoch == lease.epoch)
-        else {
+        let Some(session) = self.sessions.for_action(lease, &operation) else {
             return Reply::Stale;
         };
         let admitted_local = matches!(
@@ -2749,7 +2770,7 @@ impl State {
         {
             grants.remove(id);
         }
-        self.queue_expiry.remove(id);
+        self.queue_expiry.remove(&session);
         if !session.pending.is_empty() {
             self.pending_sessions.remove(id);
         }
@@ -2838,14 +2859,7 @@ impl State {
                 identifier,
             };
             let existed = session.filters.contains_key(filter.as_str());
-            let limits = self.config.storage;
-            if !existed
-                && ((limits.max_subscriptions_per_client != 0
-                    && session.filters.len() >= limits.max_subscriptions_per_client)
-                    || (limits.global_max_subscriptions != 0
-                        && self.subscriptions.iter().sum::<usize>()
-                            >= limits.global_max_subscriptions))
-            {
+            if !existed && subscription_limit(self.config.storage, self.subscriptions, session) {
                 codes.push(SubscribeReturnCode::Failure);
                 continue;
             }
@@ -2925,7 +2939,7 @@ impl State {
                     }
                 }
             }
-            let session = self.sessions.get_mut(id).unwrap();
+            let session = self.sessions.editing_filters(id).unwrap();
             if lifecycle {
                 accepted.push(filter.as_str());
             }
@@ -3157,7 +3171,7 @@ struct Router<'a> {
 impl Router<'_> {
     fn route(&mut self, id: &Arc<str>, sub: Subscription, shared: bool) {
         self.matched = true;
-        let session = self.sessions.get_mut(id).unwrap();
+        let session = &self.sessions[id];
         let message = self.message;
         if self.deliveries.config.iot.is_some()
             && aws::event_topic(&message.topic)
@@ -3198,8 +3212,12 @@ impl Router<'_> {
                 .then_some(crate::inbox::DedupId::Log(self.id)),
             subscription_identifier: sub.identifier,
         };
-        self.deliveries
-            .send(session, delivery, decision, PendingCheck::Read);
+        self.deliveries.send(
+            self.sessions.get_mut(id).unwrap(),
+            delivery,
+            decision,
+            PendingCheck::Read,
+        );
     }
 }
 
@@ -3229,7 +3247,7 @@ impl DeliverySink<'_> {
             || matches!(decision, AclDecision::Missing(_)))
             && !self
                 .queue_expiry
-                .accepts(self.config, packet.message.payload.len())
+                .accepts(self.config, packet.message.payload_len())
         {
             self.counters.add(Metric::Dropped, 1);
             return;
@@ -3497,6 +3515,13 @@ fn remove_filter(
     }
 }
 
+fn subscription_limit(limits: crate::StorageLimits, counts: [usize; 2], session: &Session) -> bool {
+    (limits.max_subscriptions_per_client != 0
+        && session.filters.len() >= limits.max_subscriptions_per_client)
+        || (limits.global_max_subscriptions != 0
+            && counts.iter().sum::<usize>() >= limits.global_max_subscriptions)
+}
+
 // src/topic_tok.c: sub__topic_tokenise. Its group-name wildcard check only
 // applies to subscription, not publish, tokenization.
 fn split_filter(filter: &str) -> Option<(Option<&str>, &str)> {
@@ -3728,6 +3753,61 @@ mod tests {
             Reply::Unsubscribed(vec![R::SUCCESS.0])
         );
         assert!(state.dollar_roots.is_empty());
+    }
+
+    #[test]
+    fn retained_demand_skips_repeats_but_allows_unsubscribe_then_subscribe() {
+        let mut state = State::default();
+        state.track_entry(1);
+        let Reply::Claimed { lease, .. } = state.apply(claim("watch".into(), false)).reply else {
+            panic!("claim failed");
+        };
+        let mut request = SubscriptionRequest::legacy(("sensor/#".into(), QoS::AtLeastOnce));
+        request.retain_handling = 1;
+        let subscribe = Operation::Subscribe(vec![request], Duration::ZERO);
+        state.apply(Command::Act(lease.clone(), subscribe.clone()));
+        let msg = retained_test_message("sensor/value", None).published(Duration::ZERO);
+        state.store_retained(&msg, Duration::ZERO);
+        state.materialized(1).unwrap();
+        let repeat = Command::Act(lease.clone(), subscribe.clone());
+        assert!(state.plan_reads(&repeat).messages.is_empty());
+        let batch = Command::Batch(vec![BatchEntry::Act(Mutations {
+            lease,
+            operations: vec![Operation::Unsubscribe(vec!["sensor/#".into()]), subscribe],
+        })]);
+        assert_eq!(state.plan_reads(&batch).messages.len(), 1);
+    }
+
+    #[test]
+    fn retained_replay_over_budget_does_not_fetch_or_deliver_an_empty_body() {
+        let mut state = State::new(Arc::new(BrokerConfig {
+            storage: crate::StorageLimits {
+                global_max_queued_bytes: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        state.track_entry(1);
+        let Reply::Claimed { lease, .. } = state.apply(claim("watch".into(), false)).reply else {
+            panic!("claim failed");
+        };
+        let msg = retained_test_message("sensor/value", None).published(Duration::ZERO);
+        state.store_retained(&msg, Duration::ZERO);
+        state.materialized(1).unwrap();
+        let command = Command::Act(
+            lease,
+            Operation::Subscribe(
+                vec![SubscriptionRequest::legacy((
+                    "sensor/#".into(),
+                    QoS::AtLeastOnce,
+                ))],
+                Duration::ZERO,
+            ),
+        );
+        assert!(state.plan_reads(&command).messages.is_empty());
+        assert!(matches!(state.apply(command).reply, Reply::Subscribed(_)));
+        assert_eq!(state.storage_metrics().queued_messages, 0);
+        assert_eq!(state.storage_metrics().retained_bytes, 8);
     }
 
     #[test]

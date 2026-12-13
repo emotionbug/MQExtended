@@ -12,7 +12,7 @@ Set `shared_database.schema_mode` to `manual` on every broker, or `database.sche
 | --- | --- | --- |
 | PostgreSQL | [sql/postgresql/001_initial.sql](../../sql/postgresql/001_initial.sql) | `mqextended.sessions`, etc. |
 | MySQL and MariaDB | [sql/mysql/001_initial.sql](../../sql/mysql/001_initial.sql) | `mqextended_sessions`, etc. |
-| Oracle | [sql/oracle/001_initial.sql](../../sql/oracle/001_initial.sql) | `mqextended_sessions`, etc. in the broker's schema |
+| Oracle Database 19c or later | [sql/oracle/001_initial.sql](../../sql/oracle/001_initial.sql) | `mqextended_sessions`, etc. in the broker's schema |
 
 The Linux bundle includes `share/mqextended/sql/`. The container image includes `/usr/share/mqextended/sql/`. You can also export the full SQL from the target binary without a database login:
 

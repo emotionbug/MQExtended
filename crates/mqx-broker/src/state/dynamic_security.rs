@@ -189,7 +189,7 @@ impl State {
             VerdictContext::new(now),
         );
         for id in &kicked {
-            let Some(session) = self.sessions.get_mut(id) else {
+            let Some(session) = self.sessions.editing_filters(id) else {
                 debug_assert!(false, "kick candidate must still exist");
                 continue;
             };

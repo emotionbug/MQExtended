@@ -6,6 +6,7 @@
 //! samples all tails in one snapshot. Later writers must pick a higher round.
 //! No write lock or database transaction survives into replay or socket I/O.
 use super::{Data, Driver, Error, Int, ResultDb, Token, Worker, driver::Row};
+use std::collections::VecDeque;
 use tokio_postgres::{
     Client, Statement,
     types::{ToSql, Type},
@@ -22,6 +23,131 @@ const ROUND: i64 = LANES * WIDTH;
 pub(super) struct Cut {
     pub(super) pos: i64,
     pub(super) written: i64,
+}
+
+// The worker sees every encoded entry once, in sealed order. Keep only
+// totals for contiguous runs of *entries*, not payloads or one key per row.
+// Pruning removes a prefix. Only a cut inside a run needs another range read.
+#[derive(Default)]
+pub(super) struct Usage {
+    runs: VecDeque<Run>,
+    sampled: i64,
+    lag_boundary: Option<(i64, i64, u64)>,
+}
+
+struct Run {
+    first: i64,
+    last: i64,
+    entries: u64,
+    bytes: u64,
+}
+
+impl Usage {
+    pub(super) fn record(&mut self, first: i64, count: usize, bytes: usize) {
+        let last = first + (count as i64 - 1);
+        if let Some(tail) = self.runs.back_mut()
+            && tail.entries < 4096
+            && tail.last > self.sampled
+        {
+            tail.last = last;
+            tail.entries += count as u64;
+            tail.bytes += bytes as u64;
+            return;
+        }
+        // A stalled peer must not make the accounting itself unbounded.
+        if self.runs.len() == 256 {
+            let oldest = self.runs.pop_front().unwrap();
+            let next = self.runs.front_mut().unwrap();
+            next.first = oldest.first;
+            next.entries += oldest.entries;
+            next.bytes += oldest.bytes;
+        }
+        self.runs.push_back(Run {
+            first,
+            last,
+            entries: count as u64,
+            bytes: bytes as u64,
+        });
+    }
+
+    // Also covers a restart between committing a checkpoint and draining
+    // the last prune batches. Entries beyond the checkpoint go through replay.
+    pub(super) async fn restore(
+        &mut self,
+        client: &mut Driver,
+        first: i64,
+        through: i64,
+    ) -> ResultDb<()> {
+        let size = match client {
+            Driver::Postgres(_) => "COALESCE(SUM(octet_length(data)),0)::bigint",
+            Driver::Mysql(_) => "CAST(COALESCE(SUM(OCTET_LENGTH(data)),0) AS SIGNED)",
+            Driver::Oracle(_) => "COALESCE(SUM(DBMS_LOB.GETLENGTH(data)),0)",
+        };
+        let sql = format!(
+            "SELECT COALESCE(MIN(pos),0),COUNT(*),{size} FROM {{db}}journal WHERE pos>=? AND pos<=?"
+        );
+        let row = client.one(&sql, vec![Int(first), Int(through)]).await?;
+        let entries = row.number(1)? as u64;
+        if entries != 0 {
+            self.runs.push_front(Run {
+                first: row.number(0)?,
+                last: through,
+                entries,
+                bytes: row.number(2)? as u64,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) async fn sample(&mut self, client: &mut Driver) -> ResultDb<(u64, u64, u64)> {
+        let row = client
+            .one(
+                "SELECT COALESCE(j.oldest,0),COALESCE(p.slowest,0)
+             FROM (SELECT MIN(pos) AS oldest FROM {db}journal) j
+             CROSS JOIN (SELECT MIN(applied) AS slowest FROM {db}nodes) p",
+                vec![],
+            )
+            .await?;
+        let first = row.number(0)?;
+        let slowest = row.number(1)?;
+        while self
+            .runs
+            .front()
+            .is_some_and(|run| first == 0 || run.last < first)
+        {
+            self.runs.pop_front();
+        }
+        if let Some(run) = self.runs.pop_front_if(|run| run.first < first) {
+            self.restore(client, first, run.last).await?;
+        }
+
+        let (mut entries, mut bytes, mut lag) = (0, 0, 0);
+        for run in &self.runs {
+            entries += run.entries;
+            bytes += run.bytes;
+            if slowest < run.first {
+                lag += run.entries;
+            } else if slowest < run.last {
+                // At most one run straddles the slowest lease. Positions
+                // between the two bounds can have arbitrary holes.
+                let n = match self.lag_boundary {
+                    Some((at, end, n)) if at == slowest && end == run.last => n,
+                    _ => client
+                        .one(
+                            "SELECT COUNT(*) FROM {db}journal WHERE pos>? AND pos<=?",
+                            vec![Int(slowest), Int(run.last)],
+                        )
+                        .await?
+                        .number(0)? as u64,
+                };
+                self.lag_boundary = Some((slowest, run.last, n));
+                lag += n;
+            }
+        }
+        // Heartbeat boundaries often coincide with the next prune watermark.
+        self.sampled = self.runs.back().map_or(0, |run| run.last);
+        Ok((entries, bytes, lag))
+    }
 }
 
 impl Cut {

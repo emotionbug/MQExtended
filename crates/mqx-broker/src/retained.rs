@@ -21,11 +21,11 @@ pub(crate) struct Retained {
     #[serde(skip)]
     totals: Totals,
     #[serde(skip)]
-    visible_names: BTreeSet<Box<str>>,
+    visible_names: BTreeSet<Arc<str>>,
     #[serde(skip)]
-    expiry: Expiry,
+    expiry: Deadlines,
     #[serde(skip)]
-    pub(crate) changed: crate::state::rows::Changes<Box<str>>,
+    pub(crate) changed: crate::state::rows::Changes<Arc<str>>,
     #[serde(skip)]
     pub(crate) last_order: u64,
 }
@@ -38,38 +38,57 @@ impl PartialEq for Retained {
 
 impl Eq for Retained {}
 
-// Deleting or replacing the earliest message can leave a lower bound behind.
-// That costs one early sweep, never a late expiry. Keep the broker deadline
-// separate so a changed retain_max_age takes effect on the very next sweep.
-#[derive(Debug)]
-struct Expiry {
-    mqtt: Duration,
-    broker: Duration,
+// Never keep a Message here: parking its body must release the last payload
+// reference. Both indexes share the name with the retained listing cursor.
+#[derive(Debug, Default)]
+struct Deadlines {
+    mqtt: BTreeSet<(Duration, Arc<str>)>,
+    broker: BTreeSet<(Duration, Arc<str>)>,
 }
 
-impl Default for Expiry {
-    fn default() -> Self {
-        Self {
-            mqtt: Duration::MAX,
-            broker: Duration::MAX,
+impl Deadlines {
+    fn insert(&mut self, topic: &Arc<str>, expiry: Expiry) {
+        self.broker.insert((expiry.broker, topic.clone()));
+        if let Some(at) = expiry.mqtt {
+            self.mqtt.insert((at, topic.clone()));
         }
     }
+
+    fn remove(&mut self, topic: &Arc<str>, expiry: Expiry) {
+        self.broker.remove(&(expiry.broker, topic.clone()));
+        if let Some(at) = expiry.mqtt {
+            self.mqtt.remove(&(at, topic.clone()));
+        }
+    }
+
+    fn due(&self, now: Duration, max_age: Option<Duration>) -> Option<Arc<str>> {
+        if let Some((at, topic)) = self.mqtt.first()
+            && *at <= now
+        {
+            return Some(topic.clone());
+        }
+        // Shortening retain_max_age preserves the broker deadline order.
+        let &(broker, ref topic) = self.broker.first()?;
+        (Expiry { broker, mqtt: None })
+            .due(now, max_age)
+            .then(|| topic.clone())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Expiry {
+    mqtt: Option<Duration>,
+    broker: Duration,
 }
 
 impl Expiry {
     fn of(message: &Message) -> Self {
         Self {
-            mqtt: message.expires.unwrap_or(Duration::MAX),
+            mqtt: message.expires,
             broker: message
                 .broker_expires
                 .expect("retained message has a broker deadline"),
         }
-    }
-
-    fn record(&mut self, message: &Message) {
-        let expiry = Self::of(message);
-        self.mqtt = self.mqtt.min(expiry.mqtt);
-        self.broker = self.broker.min(expiry.broker);
     }
 
     fn published_at(&self) -> Duration {
@@ -77,7 +96,7 @@ impl Expiry {
     }
 
     fn due(&self, now: Duration, max_age: Option<Duration>) -> bool {
-        now >= self.mqtt
+        self.mqtt.is_some_and(|at| now >= at)
             || now >= self.broker
             || max_age.is_some_and(|age| now >= self.published_at().saturating_add(age))
     }
@@ -99,9 +118,10 @@ impl From<RetainedTree> for Retained {
         };
         let mut summarize = |message: &Arc<Message>| {
             tree.totals.add(message);
-            tree.expiry.record(message);
-            if crate::iot::retained_topic_visible(&message.topic) {
-                tree.visible_names.insert(message.topic.clone());
+            let topic = Arc::from(message.topic.as_ref());
+            tree.expiry.insert(&topic, Expiry::of(message));
+            if crate::iot::retained_topic_visible(&topic) {
+                tree.visible_names.insert(topic);
             }
         };
         tree.ordinary.for_each(&mut summarize);
@@ -237,36 +257,57 @@ impl Retained {
             self.clear_existing(message);
             return;
         }
-        self.expiry.record(message);
         let topic = &message.topic;
         let root = if topic.starts_with('$') {
             &mut self.dollar
         } else {
             &mut self.ordinary
         };
-        self.changed.mark(topic);
         let mut sequence = (self.changed.position != 0).then_some(&mut self.last_order);
-        root.store(topic.split('/'), message, &mut self.totals, &mut sequence);
-        if crate::iot::retained_topic_visible(topic) && !self.visible_names.contains(topic.as_ref())
-        {
-            self.visible_names.insert(topic.clone());
+        let old = root.store(topic.split('/'), message, &mut self.totals, &mut sequence);
+        let name = self
+            .visible_names
+            .get(topic.as_ref())
+            .cloned()
+            .unwrap_or_else(|| {
+                let name: Arc<str> = Arc::from(topic.as_ref());
+                if crate::iot::retained_topic_visible(topic) {
+                    self.visible_names.insert(name.clone());
+                }
+                name
+            });
+        self.changed.mark(&name);
+        let expiry = Expiry::of(message);
+        if let Some(previous) = old {
+            let before = Expiry::of(&previous);
+            if before == expiry {
+                return;
+            }
+            self.expiry.remove(&name, before);
         }
+        self.expiry.insert(&name, expiry);
     }
 
     pub(crate) fn clear_existing(&mut self, message: &Arc<Message>) {
         debug_assert!(message.payload.is_empty());
-        self.changed.mark(&message.topic);
-        self.clear_topic(&message.topic);
+        let topic = message.topic.as_ref();
+        if let Some(old) = self.clear_topic(topic) {
+            let name = self
+                .visible_names
+                .take(topic)
+                .unwrap_or_else(|| Arc::from(topic));
+            self.changed.mark(&name);
+            self.expiry.remove(&name, Expiry::of(&old));
+        }
     }
 
-    fn clear_topic(&mut self, topic: &str) {
+    fn clear_topic(&mut self, topic: &str) -> Option<Arc<Message>> {
         let root = if topic.starts_with('$') {
             &mut self.dollar
         } else {
             &mut self.ordinary
         };
-        root.clear(topic.split('/'), &mut self.totals);
-        self.visible_names.remove(topic);
+        root.clear(topic.split('/'), &mut self.totals)
     }
 
     pub(crate) fn visit(
@@ -282,10 +323,15 @@ impl Retained {
         let mut handle = |branch: &mut Branch| {
             let message = branch.message.as_mut().unwrap();
             if Self::expired(message, now, max_age) {
-                self.changed.mark(&message.topic);
+                let name = visible_names
+                    .get(message.topic.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from(message.topic.as_ref()));
+                self.changed.mark(&name);
+                self.expiry.remove(&name, Expiry::of(message));
                 if Self::renewable(message, |id| visit(RetainedVisit::SourceExists(id))) {
                     Self::renew(message, now);
-                    self.expiry.record(message);
+                    self.expiry.insert(&name, Expiry::of(message));
                 } else {
                     // retain.c: retain__delete_expired_msg keeps the branch.
                     // The traversal will unlink it if no descendants remain.
@@ -381,28 +427,33 @@ impl Retained {
         persistence_changes: &mut u64,
         mut source_exists: impl FnMut(&str) -> bool,
     ) -> bool {
-        if !self.expiry.due(now, max_age) {
-            return self.has_messages();
-        }
-        self.expiry = Expiry::default();
-        let mut expired = |message: &mut Arc<Message>| {
-            if Self::expired(message, now, max_age) {
-                self.changed.mark(&message.topic);
-                if !Self::renewable(message, &mut source_exists) {
-                    // Native persistence omits $SYS, but the expiry policy includes it.
-                    *persistence_changes += u64::from(!message.topic.starts_with("$SYS"));
-                    self.visible_names.remove(message.topic.as_ref());
-                    return true;
-                }
+        let mut deferred = Vec::new();
+        while let Some(topic) = self.expiry.due(now, max_age) {
+            let value = self.get(&topic).expect("indexed retained topic");
+            let renew = Self::renewable(value, &mut source_exists);
+            let previous = Expiry::of(value);
+            self.expiry.remove(&topic, previous);
+            self.changed.mark(&topic);
+            if renew {
+                let message = self.slot_mut(&topic).unwrap();
                 Self::renew(message, now);
+                let expiry = Expiry::of(message);
+                if expiry.due(now, max_age) {
+                    // A zero age or a saturated clock must not renew the
+                    // same system publication twice during one sweep.
+                    deferred.push((topic, expiry));
+                } else {
+                    self.expiry.insert(&topic, expiry);
+                }
+            } else {
+                *persistence_changes += u64::from(!topic.starts_with("$SYS"));
+                self.visible_names.remove(&topic);
+                self.clear_topic(&topic);
             }
-            self.expiry.record(message);
-            false
-        };
-        // retain.c: retain__expire leaves empty branches. Unlink them here,
-        // without changing the order of the surviving sibling branches.
-        self.ordinary.prune(&mut self.totals, &mut expired);
-        self.dollar.prune(&mut self.totals, &mut expired);
+        }
+        for (topic, expiry) in deferred {
+            self.expiry.insert(&topic, expiry);
+        }
         self.has_messages()
     }
 }
@@ -425,10 +476,10 @@ impl Branch {
         }
     }
 
-    fn clear_message(&mut self, totals: &mut Totals) {
-        if let Some(message) = self.message.take() {
-            totals.remove(&message);
-        }
+    fn clear_message(&mut self, totals: &mut Totals) -> Option<Arc<Message>> {
+        let message = self.message.take()?;
+        totals.remove(&message);
+        Some(message)
     }
 
     fn store(
@@ -437,14 +488,15 @@ impl Branch {
         message: &Arc<Message>,
         totals: &mut Totals,
         sequence: &mut Option<&mut u64>,
-    ) {
+    ) -> Option<Arc<Message>> {
         let Some(level) = levels.next() else {
-            if let Some(previous) = self.message.replace(message.clone()) {
+            let old = self.message.replace(message.clone());
+            if let Some(previous) = &old {
                 totals.bytes += message.payload_len() as i64 - previous.payload_len() as i64;
             } else {
                 totals.add(message);
             }
-            return;
+            return old;
         };
         let children = self.children.get_or_insert_with(Box::default);
         let child = match children.raw_entry_mut().from_key(level) {
@@ -458,18 +510,19 @@ impl Branch {
                 entry.insert(level.into(), child).1
             }
         };
-        child.store(levels, message, totals, sequence);
+        child.store(levels, message, totals, sequence)
     }
 
-    fn clear(&mut self, mut levels: Split<'_, char>, totals: &mut Totals) {
+    fn clear(&mut self, mut levels: Split<'_, char>, totals: &mut Totals) -> Option<Arc<Message>> {
         let Some(level) = levels.next() else {
-            self.clear_message(totals);
-            return;
+            return self.clear_message(totals);
         };
+        let mut removed = None;
         self.visit_child_mut(level, |child| {
-            child.clear(levels, totals);
+            removed = child.clear(levels, totals);
             true
         });
+        removed
     }
 
     fn visit_child_mut(&mut self, level: &str, visit: impl FnOnce(&mut Self) -> bool) -> bool {
@@ -577,19 +630,6 @@ impl Branch {
             self.trim_children();
         }
         complete
-    }
-
-    fn prune(&mut self, totals: &mut Totals, expired: &mut impl FnMut(&mut Arc<Message>) -> bool) {
-        if let Some(children) = &mut self.children {
-            children.retain_with_order(|_, child| {
-                child.prune(totals, expired);
-                !child.is_empty()
-            });
-            self.trim_children();
-        }
-        if self.message.as_mut().is_some_and(expired) {
-            self.clear_message(totals);
-        }
     }
 }
 
@@ -750,6 +790,29 @@ mod tests {
         assert_eq!((tree.count(), changes), (1, 2));
         assert!(!tree.expire(seconds(11), Some(seconds(11)), &mut changes, |_| false));
         assert_eq!((tree.count(), changes), (0, 3));
+    }
+
+    #[test]
+    fn replaced_deadlines_do_not_expire_new_values_or_spin_on_a_saturated_clock() {
+        let mut tree = Retained::default();
+        let mut changes = 0;
+        for at in 1..=1000 {
+            tree.store(&message("a", b"latest", Some(Duration::from_secs(at))));
+        }
+        tree.store(&message("a/b", b"keep", None));
+        tree.store(&message("a", b"", None));
+        tree.store(&message("a", b"again", None));
+        tree.store(&message("$SYS/live", b"ok", None));
+        tree.expire(Duration::from_secs(1000), None, &mut changes, |_| false);
+        assert_eq!(tree.get("a").unwrap().payload, b"again"[..]);
+        assert_eq!(tree.count(), 3);
+        let mut renewals = 0;
+        tree.expire(Duration::MAX, None, &mut changes, |_| {
+            renewals += 1;
+            true
+        });
+        assert_eq!((changes, renewals, tree.count()), (2, 1, 1));
+        assert!(!tree.expire(Duration::MAX, None, &mut changes, |_| false));
     }
 
     #[test]

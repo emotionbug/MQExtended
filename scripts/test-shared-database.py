@@ -38,8 +38,13 @@ def field(value):
 
 
 def send(sock, kind, data=b''):
-    assert len(data) < 128
-    sock.sendall(bytes([kind, len(data)]) + data)
+    header = bytearray([kind])
+    size = len(data)
+    while size >= 128:
+        header.append(128 | (size % 128))
+        size //= 128
+    header.append(size)
+    sock.sendall(header + data)
 
 
 def connect(addr, name, *, resume=False, clean=False, will=False):
@@ -66,8 +71,15 @@ def publish(sock, topic, value, retain=False):
 
 
 def delivery(sock, topic, *, retained=False, qos=1):
-    kind, length = read(sock, 2)
+    kind, digit = read(sock, 2)
     assert kind == 0x30 + qos * 2 + retained, hex(kind)
+    length = digit & 127
+    for shift in (7, 14, 21):
+        if digit < 128:
+            break
+        digit = read(sock, 1)[0]
+        length |= (digit & 127) << shift
+    assert digit < 128
     body = read(sock, length)
     expected = field(topic)
     assert body.startswith(expected), body
@@ -442,7 +454,7 @@ def journal_pressure(root):
             with hold_sql(root, 'SELECT 1 FROM mqextended.mqtt_state FOR UPDATE'):
                 for mid in (1, 2, 3):
                     body = field(b'large') + mid.to_bytes(2, 'big') + b'x' * 12000
-                    pub.sendall(bytes([0x32, 128 + len(body) % 128, len(body) // 128]) + body)
+                    send(pub, 0x32, body)
                     assert read(pub, 4) == bytes([0x40, 2, 0, mid])
                 wait_pressure(1)
                 assert metric(broker, 'mqx_db_journal_bytes') >= 32768
@@ -480,7 +492,9 @@ def churn(root):
                     assert metric(broker, 'mqx_queued_bytes') == 512
             with server(root, 2, **cfg) as (mqtt, broker):
                 assert metric(broker, 'mqx_db_parked_deliveries') == 16
+                assert metric(broker, 'mqx_queued_bytes') == 512
                 with connect(mqtt, b'sleeper', resume=True) as sub:
+                    assert metric(broker, 'mqx_db_parked_deliveries') == 0
                     for topic in names:
                         receive(sub, topic, topic.ljust(32, b'_'))
                     ping(sub)
@@ -543,10 +557,38 @@ def exercise(root):
         # leases and must serialize on that lane without dropping a command.
         with server(root, 1) as (a, _), server(root, 65) as (b, _):
             concurrent_writers(a, b)
+            # Cross a recovery page within one client. Digest order differs
+            # from both insertion order and lexical topic order.
+            topics = [f'page/{(i * 17) % 131}'.encode() for i in range(131)]
+            # Exercise CLOB and BLOB binds beyond Oracle 19c's standard
+            # VARCHAR2/RAW limits, including a binary retained value.
+            topics.append(b'page/' + b'x' * 4096)
+            with connect(a, b'pages') as sub, connect(b, b'source', clean=True) as pub:
+                for topic in topics:
+                    subscribe(sub, b'filter/' + topic)
+                    publish(pub, topic, bytes([0, 255]) + topic, retain=True)
+                send(sub, 0xe0)
+                assert not sub.recv(1)
+                publish(pub, b'filter/' + topics[0], b'parked')
         if pg:
             assert materialized(root) > saved, 'last broker did not persist MQTT rows on shutdown'
         # Reopen from MQTT rows, then recover any committed journal tail.
         with server(root, 1) as (a, current), connect(a, b'fresh', clean=True) as fresh:
+            parked = metric(current, 'mqx_db_parked_deliveries')
+            reads = metric(current, 'mqx_db_demand_rows_total')
+            publish(fresh, b'filter/' + topics[-1], b'last filter')
+            deadline = time.monotonic() + 8
+            while metric(current, 'mqx_db_parked_deliveries') <= parked:
+                assert time.monotonic() < deadline, 'offline append was not materialized'
+                time.sleep(.05)
+            assert metric(current, 'mqx_db_demand_rows_total') == reads
+            with connect(a, b'pages', resume=True) as sub:
+                receive(sub, b'filter/' + topics[0], b'parked')
+                receive(sub, b'filter/' + topics[-1], b'last filter')
+                subscribe(sub, b'page/#')
+                for topic in topics:
+                    receive(sub, topic, bytes([0, 255]) + topic, retained=True)
+                ping(sub)
             subscribe(fresh, b'retained')
             receive(fresh, b'retained', b'committed', retained=True)
             publish(fresh, b'data', b'before-db-stop')

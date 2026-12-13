@@ -14,7 +14,10 @@ use tokio::{
     task::JoinHandle,
     time::{Interval, MissedTickBehavior},
 };
-use tokio_postgres::{AsyncMessage, types::ToSql};
+use tokio_postgres::{
+    AsyncMessage,
+    types::{IsNull, ToSql, Type, to_sql_checked},
+};
 
 pub(super) enum Driver {
     Postgres(tokio_postgres::Client),
@@ -53,10 +56,30 @@ impl Drop for Wake {
     }
 }
 
+// Bind the existing shared buffer directly into the PostgreSQL wire buffer.
+// MySQL takes ownership of its parameters; OCI streams a borrowed slice.
+#[derive(Debug)]
+pub(super) struct Payload(pub(super) bytes::Bytes);
+
+impl ToSql for Payload {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        ToSql::to_sql(&self.0.as_ref(), ty, out)
+    }
+    fn accepts(ty: &Type) -> bool {
+        <&[u8] as ToSql>::accepts(ty)
+    }
+    to_sql_checked!();
+}
+
 pub(super) enum Param {
     Int(i64),
     Token([u8; 16]),
     Data(Option<Vec<u8>>),
+    Payload(Payload),
     Key(Option<[u8; 32]>),
     Text(String),
     Label(&'static str),
@@ -67,6 +90,7 @@ impl Param {
             Self::Int(n) => n,
             Self::Token(bytes) => bytes,
             Self::Data(bytes) => bytes,
+            Self::Payload(bytes) => bytes,
             Self::Key(key) => key,
             Self::Text(text) => text,
             Self::Label(label) => label,
@@ -77,6 +101,7 @@ impl Param {
             Self::Int(n) => n.into(),
             Self::Token(bytes) => bytes.to_vec().into(),
             Self::Data(bytes) => bytes.into(),
+            Self::Payload(Payload(bytes)) => Vec::<u8>::from(bytes).into(),
             Self::Key(key) => key.map(|k| k.to_vec()).into(),
             Self::Text(text) => text.into(),
             Self::Label(label) => label.into(),
@@ -117,6 +142,16 @@ impl Row {
             Self::Oracle(row) => Ok(row.get(n)?),
         }
     }
+}
+
+fn check_oracle_version(server: oracle::Version) -> ResultDb<()> {
+    if server.major() < 19 {
+        return Err(ClusterError::InvalidConfig(format!(
+            "Oracle Database 19c or newer is required; connected to {server}"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 impl Driver {
@@ -210,7 +245,12 @@ impl Driver {
                 let conn = tokio::task::spawn_blocking(move || {
                     let conn = oracle::Connection::connect(user, password, address)?;
                     conn.set_call_timeout(Some(TIMEOUT))?;
-                    Ok::<_, oracle::Error>(conn)
+                    // Check the server, not the locally installed OCI library.
+                    // This connection runs the schema check before any DDL.
+                    if journal {
+                        check_oracle_version(conn.server_version()?.0)?;
+                    }
+                    Ok::<_, Error>(conn)
                 })
                 .await??;
                 Ok((Self::Oracle(Arc::new(conn)), Wake::poll()))
@@ -275,7 +315,7 @@ impl Driver {
         Ok(())
     }
 
-    // Dialect differences are limited to server time, names and bind markers.
+    // Expand common identifiers, database time expressions and bind markers.
     fn sql(&self, text: &str) -> String {
         let (prefix, now, expires, sample, marker) = match self {
             Self::Postgres(_) => (
@@ -392,6 +432,12 @@ async fn oracle_call<T: Send + 'static>(
     call: impl FnOnce(&oracle::Connection, &str, &[&dyn OracleParam]) -> ResultDb<T> + Send + 'static,
 ) -> ResultDb<T> {
     tokio::task::spawn_blocking(move || {
+        let blob = |bytes: &[u8]| -> ResultDb<Blob> {
+            let mut lob = Blob::new(&connection)?;
+            lob.write_all(bytes)
+                .map_err(|err| ClusterError::Io(io::Error::other(err)))?;
+            Ok(lob)
+        };
         let mut args: Vec<Box<dyn OracleParam>> = Vec::with_capacity(bind.len());
         for value in bind {
             args.push(match value {
@@ -406,16 +452,28 @@ async fn oracle_call<T: Send + 'static>(
                     Box::new(lob)
                 }
                 Param::Data(None) => Box::new(None::<Blob>),
-                Param::Data(Some(bytes)) => {
-                    let mut lob = Blob::new(&connection)?;
-                    lob.write_all(&bytes)
-                        .map_err(|err| ClusterError::Io(io::Error::other(err)))?;
-                    Box::new(lob)
-                }
+                Param::Data(Some(bytes)) => Box::new(blob(&bytes)?),
+                Param::Payload(Payload(bytes)) => Box::new(blob(&bytes)?),
             });
         }
         let params: Vec<_> = args.iter().map(Box::as_ref).collect();
         call(&connection, &sql, &params)
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_oracle_version;
+    use oracle::Version;
+
+    #[test]
+    fn oracle_server_cutoff_includes_the_first_19c_release_and_later_updates() {
+        let error = check_oracle_version(Version::new(18, 14, 0, 0, 0)).unwrap_err();
+        assert!(error.to_string().contains("Oracle Database 19c"));
+        assert!(error.to_string().contains("18.14"));
+        for (major, minor) in [(19, 0), (19, 3), (19, 25), (21, 0), (23, 0)] {
+            check_oracle_version(Version::new(major, minor, 0, 0, 0)).unwrap();
+        }
+    }
 }

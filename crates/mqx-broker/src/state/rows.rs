@@ -16,6 +16,8 @@ pub(super) struct Sessions {
     entries: BTreeMap<Arc<str>, Session>,
     #[serde(skip)]
     changed: Changes<Arc<str>>,
+    #[serde(skip)]
+    filters: Changes<Arc<str>>,
 }
 
 // Immutable access needs no tracking. All paths that can mutate a session,
@@ -33,11 +35,50 @@ impl Sessions {
         self.changed.mark(&session.publisher.id);
         Some(session)
     }
+    pub(super) fn editing_filters(&mut self, id: &Arc<str>) -> Option<&mut Session> {
+        self.filters.mark(id);
+        self.get_mut(id)
+    }
+    pub(super) fn for_action(&mut self, lease: &Lease, op: &Operation) -> Option<&mut Session> {
+        let session = self.entries.get_mut(&lease.id)?;
+        if session.owner.is_none() || session.epoch != lease.epoch {
+            return None;
+        }
+        if self.changed.position == 0 {
+            return Some(session);
+        }
+        match op {
+            Operation::BridgePrepare { .. }
+            | Operation::Unsubscribe(_)
+            | Operation::IotLifecycleUnsubscribe(..) => self.filters.mark(&lease.id),
+            // Subscribe marks accepted filters. QoS 0 and simple QoS 1
+            // leave the sender's inbox alone; fan-out marks receivers.
+            Operation::Subscribe(..) => return Some(session),
+            Operation::Receive(p)
+            | Operation::ReceiveAdmitted(p)
+            | Operation::ReceiveBirth { publication: p, .. }
+            | Operation::IotReceive(p, ..)
+                if p.packet.qos == QoS::AtMostOnce
+                    || (p.packet.qos == QoS::AtLeastOnce
+                        && session.inbox.as_ref().is_none_or(Inbox::simple_qos1)) =>
+            {
+                return Some(session);
+            }
+            _ => (),
+        }
+        self.changed.mark(&lease.id);
+        Some(session)
+    }
     pub(super) fn entry(&mut self, id: Arc<str>) -> btree_map::Entry<'_, Arc<str>, Session> {
         self.changed.mark(&id);
-        self.entries.entry(id)
+        let entry = self.entries.entry(id);
+        if let btree_map::Entry::Vacant(new) = &entry {
+            self.filters.mark(new.key());
+        }
+        entry
     }
     pub(super) fn insert(&mut self, id: Arc<str>, session: Session) -> Option<Session> {
+        self.filters.mark(&id);
         self.changed.mark(&id);
         self.entries.insert(id, session)
     }
@@ -79,8 +120,10 @@ impl<K: Ord + Clone> Changes<K> {
             .iter()
             .filter_map(move |(key, &at)| (at > pos).then_some(key))
     }
-    pub(crate) fn forget(&mut self, pos: i64) {
-        self.keys.retain(|_, at| *at > pos);
+    fn take_through(&mut self, pos: i64) -> impl Iterator<Item = K> {
+        self.keys
+            .extract_if(.., move |_, at| *at <= pos)
+            .map(|(key, _)| key)
     }
 }
 
@@ -112,7 +155,7 @@ pub(crate) struct FilterRow {
 pub(crate) struct Client {
     pub prefix: usize,
     pub session: SessionRow,
-    pub filters: Vec<FilterRow>,
+    pub filters: Option<Vec<FilterRow>>,
     pub packets: Vec<Packet<'static>>,
 }
 
@@ -133,7 +176,7 @@ impl Session {
             && self.publisher.external.is_none()
     }
 
-    fn rows(&self) -> Result<Client, rmp_serde::encode::Error> {
+    fn rows(&self, include_filters: bool) -> Result<Client, rmp_serde::encode::Error> {
         let attributes = rmp_serde::to_vec(&(
             &self.publisher,
             self.owner.map(|owner| owner.incarnation),
@@ -157,22 +200,23 @@ impl Session {
             expires_at: self.expires.map_or(0, |d| d.as_secs()),
             attributes,
         };
-        let filters = self
-            .filters
-            .iter()
-            .map(|(filter, entry)| {
-                let sub = entry.subscription;
-                FilterRow {
-                    filter: filter.clone(),
-                    order: entry.order,
-                    qos: sub.qos,
-                    bridge: sub.bridge,
-                    no_local: sub.no_local,
-                    retain_as_published: sub.retain_as_published,
-                    identifier: sub.identifier,
-                }
-            })
-            .collect();
+        let filters = include_filters.then(|| {
+            self.filters
+                .iter()
+                .map(|(filter, entry)| {
+                    let sub = entry.subscription;
+                    FilterRow {
+                        filter: filter.clone(),
+                        order: entry.order,
+                        qos: sub.qos,
+                        bridge: sub.bridge,
+                        no_local: sub.no_local,
+                        retain_as_published: sub.retain_as_published,
+                        identifier: sub.identifier,
+                    }
+                })
+                .collect()
+        });
         let mut packets = Vec::new();
         if let Some(inbox) = &self.inbox {
             inbox.packets(&mut packets)?;
@@ -210,27 +254,27 @@ fn invalid(error: impl std::fmt::Display) -> ClusterError {
 impl State {
     pub(crate) fn track_entry(&mut self, position: i64) {
         self.sessions.changed.position = position;
+        self.sessions.filters.position = position;
         self.retained.changed.position = position;
     }
 
     pub(crate) fn materialized(&mut self, position: i64) -> Result<(), rmp_serde::encode::Error> {
-        for (id, &at) in &self.sessions.changed.keys {
-            if at <= position
-                && let Some(session) = self.sessions.entries.get_mut(id)
+        for id in self.sessions.changed.take_through(position) {
+            if let Some(session) = self.sessions.entries.get_mut(&id)
                 && session.can_park()
                 && let Some(inbox) = session.inbox.as_mut()
             {
+                let old = inbox.parked_usage();
                 inbox.park();
+                self.queue_expiry.replace_parked(old, inbox.parked_usage());
+                self.queue_expiry.update(session);
             }
         }
-        self.sessions.changed.forget(position);
+        self.sessions.filters.keys.retain(|_, at| *at > position);
         let mut changes = std::mem::take(&mut self.retained.changed);
-        for (topic, &at) in &changes.keys {
-            if at <= position {
-                self.retained.park(topic)?;
-            }
+        for topic in changes.take_through(position) {
+            self.retained.park(&topic)?;
         }
-        changes.forget(position);
         self.retained.changed = changes;
         Ok(())
     }
@@ -243,12 +287,20 @@ impl State {
     }
 
     pub(crate) fn thaw(&mut self, id: &str, prefix: Inbox) -> Result<(), ClusterError> {
-        self.sessions
+        let session = self
+            .sessions
             .entries
             .get_mut(id)
-            .and_then(|s| s.inbox.as_mut())
-            .ok_or_else(|| invalid("missing offline session"))?
-            .thaw(prefix)
+            .ok_or_else(|| invalid("missing offline session"))?;
+        let inbox = session
+            .inbox
+            .as_mut()
+            .ok_or_else(|| invalid("missing offline inbox"))?;
+        let parked = inbox.parked_usage();
+        inbox.thaw(prefix)?;
+        self.queue_expiry.replace_parked(parked, (0, 0));
+        self.queue_expiry.update(session);
+        Ok(())
     }
 
     pub(crate) fn exchange_retained(&mut self, value: Arc<Message>) -> Option<Arc<Message>> {
@@ -273,44 +325,98 @@ impl State {
             }
             true
         };
-        let mut act = |lease: &Lease, operation: &Operation| {
-            let (filters, now, root) = match operation {
-                Operation::Subscribe(filters, now) => (
-                    filters,
-                    now,
-                    self.sessions
-                        .get(&lease.id)
-                        .is_none_or(|s| s.internal_bridge.is_none()),
-                ),
-                Operation::BridgePrepare { filters, now, .. } => (filters, now, false),
+        let mut act = |lease: &Lease, operation: &Operation, first: bool| {
+            let (filters, now, reset) = match operation {
+                Operation::Subscribe(filters, now) => (filters, now, false),
+                Operation::BridgePrepare { filters, now, .. } => (filters, now, true),
                 _ => return,
             };
+            let current = self.claimed_session(lease);
+            if !self.retained.has_messages() || first && current.is_none() {
+                return;
+            }
+            let root = !reset && current.is_some_and(|s| s.internal_bridge.is_none());
+            let acl = self.acl_at(VerdictContext::new(*now));
             for request in filters {
-                if request.retain_handling != 2
-                    && let Some((None, path)) = split_filter(&request.filter)
-                    && validate_topic_filter(path).is_ok()
-                {
-                    self.retained.inspect(
-                        path,
-                        *now,
-                        root,
-                        self.config.retain_max_age,
-                        |id| self.sessions.contains_key(id),
-                        &mut retained,
-                    );
+                let Some((group, path)) = split_filter(&request.filter) else {
+                    break;
+                };
+                if validate_topic_filter(path).is_err() {
+                    break;
                 }
+                if group.is_some() || request.retain_handling == 2 {
+                    continue;
+                }
+                // Later operations may have unsubscribed or changed admission
+                // state. Only use the current filter set before the first one.
+                if first
+                    && !reset
+                    && let Some(session) = current
+                {
+                    let existed = session.filters.contains_key(request.filter.as_str());
+                    if request.retain_handling == 1 && existed
+                        || !existed
+                            && subscription_limit(self.config.storage, self.subscriptions, session)
+                        || session.publisher.external.is_none()
+                            && acl.session_check(session, &request.filter, Access::Subscribe)
+                                == AclDecision::Deny
+                    {
+                        continue;
+                    }
+                }
+                self.retained.inspect(
+                    path,
+                    *now,
+                    root,
+                    self.config.retain_max_age,
+                    |id| self.sessions.contains_key(id),
+                    |message| {
+                        if self.config.iot.is_some() && aws::reserved(&message.topic) {
+                            return true;
+                        }
+                        // Only skip bodies that cannot be delivered. External
+                        // ACLs may use verdicts pinned inside the batch.
+                        if first
+                            && !reset
+                            && let Some(session) = current
+                        {
+                            if session.inbox.is_some()
+                                && !self
+                                    .queue_expiry
+                                    .accepts(&self.config, message.payload_len())
+                            {
+                                return true;
+                            }
+                            if session.publisher.external.is_none()
+                                && message.source.external.is_none()
+                                && (acl.session_check(session, &message.topic, Access::Read)
+                                    == AclDecision::Deny
+                                    || acl.retained_source(&self.config, message, None)
+                                        == AclDecision::Deny)
+                            {
+                                return true;
+                            }
+                        }
+                        retained(message)
+                    },
+                );
             }
         };
         match command {
             Command::Claim { request, .. } => claim(request),
-            Command::Act(lease, op) => act(lease, op),
+            Command::Act(lease, op) => act(lease, op, true),
             Command::Batch(batch) | Command::EagerBatch(batch) => {
+                let mut first = true;
                 for entry in batch {
                     match entry {
-                        BatchEntry::Claim { request, .. } => claim(request),
+                        BatchEntry::Claim { request, .. } => {
+                            claim(request);
+                            first = false;
+                        }
                         BatchEntry::Act(entry) => {
                             for op in &entry.operations {
-                                act(&entry.lease, op);
+                                act(&entry.lease, op, first);
+                                first = false;
                             }
                         }
                     }
@@ -353,10 +459,18 @@ impl State {
     }
 
     pub(crate) fn changed_clients(&self, after: i64) -> impl Iterator<Item = ChangedClient<'_>> {
-        self.sessions
-            .changed
-            .after(after)
-            .map(|id| (id, self.sessions.get(id).map(Session::rows).transpose()))
+        self.sessions.changed.after(after).map(move |id| {
+            let changed = self
+                .sessions
+                .filters
+                .keys
+                .get(id)
+                .is_some_and(|&at| at > after);
+            (
+                id,
+                self.sessions.get(id).map(|s| s.rows(changed)).transpose(),
+            )
+        })
     }
 
     pub(crate) fn changed_retained(&self, after: i64) -> impl Iterator<Item = ChangedTopic<'_>> {
@@ -434,14 +548,17 @@ impl State {
             subscriptions,
             retained_count,
         ) = rmp_serde::from_slice(&metadata.runtime).map_err(invalid)?;
+        self.retained.restore_order();
+        let mut filter_count = 0;
+        for session in self.sessions.values() {
+            filter_count += session.filters.len();
+            if let Some(inbox) = &session.inbox {
+                inbox.validate_cursor()?;
+            }
+        }
         if self.sessions.len() != client_count
             || self.retained.count() != retained_count
-            || self
-                .sessions
-                .values()
-                .map(|s| s.filters.len())
-                .sum::<usize>()
-                != subscriptions.iter().sum::<usize>()
+            || filter_count != subscriptions.iter().sum::<usize>()
         {
             return Err(invalid(
                 "incomplete MQTT session, subscription or retained rows",
@@ -462,11 +579,6 @@ impl State {
             self.last_iot_epoch,
             self.iot_authorizers,
         ) = rmp_serde::from_slice(&metadata.iot).map_err(invalid)?;
-        for session in self.sessions.values() {
-            if let Some(inbox) = &session.inbox {
-                inbox.validate_cursor()?;
-            }
-        }
         Ok(())
     }
 

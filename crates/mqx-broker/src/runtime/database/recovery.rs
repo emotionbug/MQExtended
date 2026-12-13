@@ -70,7 +70,7 @@ fn message(
 }
 
 impl Driver {
-    fn limit(&self, n: usize) -> String {
+    pub(super) fn limit(&self, n: usize) -> String {
         if matches!(self, Self::Oracle(_)) {
             format!("FETCH FIRST {n} ROWS ONLY")
         } else {
@@ -109,7 +109,8 @@ impl Driver {
         let mut last = -1;
         while count != 0 {
             let n = count.min(16);
-            let sql = format!("SELECT d.seq_no,d.queue_kind,d.packet_id,d.qos,d.phase,d.duplicate_flag,d.message_key,d.attributes,
+            // Oracle 19c requires distinct result names with FETCH FIRST.
+            let sql = format!("SELECT d.seq_no,d.queue_kind,d.packet_id,d.qos AS delivery_qos,d.phase,d.duplicate_flag,d.message_key,d.attributes AS delivery_attributes,
                 m.topic,m.qos,m.retain_flag,m.payload,m.attributes FROM {{db}}deliveries d
                 LEFT JOIN {{db}}messages m ON d.message_key=m.message_key
                 WHERE d.client_key=? AND d.seq_no>? ORDER BY d.seq_no {}", self.limit(n));
@@ -163,6 +164,60 @@ impl Driver {
             .collect()
     }
 
+    // Page the composite PK too: a page of 128 sessions can have many
+    // thousands of filters. A client can span multiple filter pages.
+    async fn load_filters(
+        &mut self,
+        state: &mut State,
+        clients: &HashMap<Digest, Arc<str>>,
+        mut first: Digest,
+        end: Digest,
+    ) -> ResultDb<()> {
+        let mut order = None;
+        loop {
+            let (lower, mut args) = match order {
+                None => ("client_key>=?", vec![Key(Some(first))]),
+                Some(n) if matches!(self, Self::Postgres(_)) => (
+                    "(client_key,sub_order)>(?,?)",
+                    vec![Key(Some(first)), Int(n)],
+                ),
+                Some(n) => (
+                    "(client_key>? OR (client_key=? AND sub_order>?))",
+                    vec![Key(Some(first)), Key(Some(first)), Int(n)],
+                ),
+            };
+            args.push(Key(Some(end)));
+            let sql = format!(
+                "SELECT client_key,topic_filter,sub_order,qos,bridge,no_local,retain_as_published,identifier
+                 FROM {{db}}subscriptions WHERE {lower} AND client_key<=? ORDER BY client_key,sub_order {}",
+                self.limit(PAGE)
+            );
+            let rows = self.query(&sql, args).await?;
+            let more = rows.len() == PAGE;
+            for mut row in rows {
+                first = row.key(0)?;
+                let n = row.number(2)?;
+                order = Some(n);
+                let client = clients.get(&first).ok_or(Error::BadRow)?;
+                state.load_filter(
+                    client,
+                    FilterRow {
+                        filter: row.text(1)?.into(),
+                        order: n as u64,
+                        qos: qos(row.number(3)?)?,
+                        bridge: row.number(4)? != 0,
+                        no_local: row.number(5)? != 0,
+                        retain_as_published: row.number(6)? != 0,
+                        identifier: row.number(7)?.try_into().map_err(|_| Error::BadRow)?,
+                    },
+                )?;
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
     pub(super) async fn load_rows(&mut self, pos: u64, mut meta: Row) -> ResultDb<State> {
         let mut state = State::default();
         let mut after = None;
@@ -172,8 +227,10 @@ impl Driver {
                 break;
             }
             let mut clients = HashMap::with_capacity(rows.len());
+            let mut first = None;
             for mut row in rows {
                 let key = row.key(0)?;
+                first.get_or_insert(key);
                 after = Some(key);
                 let client_id: Arc<str> = row.text(1)?.into();
                 if sha256(client_id.as_bytes()) != key {
@@ -198,47 +255,30 @@ impl Driver {
                 }
                 clients.insert(key, client_id);
             }
-            let placeholders = vec!["?"; clients.len()].join(",");
-            let filters = format!(
-                "SELECT client_key,topic_filter,sub_order,qos,bridge,no_local,retain_as_published,identifier FROM {{db}}subscriptions WHERE client_key IN ({placeholders})"
-            );
-            for mut row in self
-                .query(
-                    &filters,
-                    clients.keys().map(|&key| Key(Some(key))).collect(),
-                )
-                .await?
-            {
-                let client = clients.get(&row.key(0)?).ok_or(Error::BadRow)?;
-                state.load_filter(
-                    client,
-                    FilterRow {
-                        filter: row.text(1)?.into(),
-                        order: row.number(2)? as u64,
-                        qos: qos(row.number(3)?)?,
-                        bridge: row.number(4)? != 0,
-                        no_local: row.number(5)? != 0,
-                        retain_as_published: row.number(6)? != 0,
-                        identifier: row.number(7)?.try_into().map_err(|_| Error::BadRow)?,
-                    },
-                )?;
-            }
+            self.load_filters(&mut state, &clients, first.unwrap(), after.unwrap())
+                .await?;
             if clients.len() < PAGE {
                 break;
             }
         }
-        let mut retained = Vec::new();
         let mut system = Vec::new();
         let length = match self {
             Self::Postgres(_) => "octet_length(m.payload)::bigint",
             Self::Mysql(_) => "OCTET_LENGTH(m.payload)",
             Self::Oracle(_) => "DBMS_LOB.GETLENGTH(m.payload)",
         };
-        let query = format!("SELECT r.topic_key,r.topic,r.message_key,r.path_order,m.topic,m.qos,m.retain_flag,{length},m.attributes
-            FROM {{db}}retained_messages r JOIN {{db}}messages m ON r.message_key=m.message_key");
         after = None;
         loop {
-            let rows = self.index_page(&query, "r.topic_key", after).await?;
+            // Limit the driving table before the join. In particular, don't
+            // repeat a scan of all publication bodies for every retained page.
+            let (lower, args) = match after {
+                None => ("", vec![]),
+                Some(key) => ("WHERE topic_key>?", vec![Key(Some(key))]),
+            };
+            let query = format!("SELECT r.topic_key,r.topic AS retained_topic,r.message_key,r.path_order,m.topic,m.qos,m.retain_flag,{length},m.attributes
+                FROM (SELECT topic_key,topic,message_key,path_order FROM {{db}}retained_messages {lower} ORDER BY topic_key {}) r
+                LEFT JOIN {{db}}messages m ON r.message_key=m.message_key ORDER BY r.topic_key", self.limit(PAGE));
+            let rows = self.query(&query, args).await?;
             let more = rows.len() == PAGE;
             for mut row in rows {
                 let topic = row.text(1)?;
@@ -254,21 +294,18 @@ impl Driver {
                 }
                 after = Some(digest);
                 let path: Vec<u64> = rmp_serde::from_slice(&row.data(3)?)?;
-                retained.push((path, value));
+                state.load_retained(&path, &value)?;
+            }
+            // System publications can be renewed in place. Ordinary values
+            // keep only their headers, even during recovery.
+            if !system.is_empty() {
+                for value in self.publications(&system).await? {
+                    state.exchange_retained(value).ok_or(Error::BadRow)?;
+                }
+                system.clear();
             }
             if !more {
                 break;
-            }
-        }
-        retained.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (path, value) in retained {
-            state.load_retained(&path, &value)?;
-        }
-        // A system value can be renewed in place, unlike ordinary retained
-        // topics. Read the small system tree together, not once per topic.
-        for keys in system.chunks(PAGE) {
-            for value in self.publications(keys).await? {
-                state.exchange_retained(value).ok_or(Error::BadRow)?;
             }
         }
         state.load_metadata(
@@ -303,14 +340,15 @@ impl Worker {
         }
         let mut restore = Vec::with_capacity(reads.messages.len());
         let mut messages = reads.messages.into_iter().peekable();
+        let mut keys = Vec::new();
         while messages.peek().is_some() {
-            let mut keys = Vec::new();
+            keys.clear();
             let mut bytes = 0;
             while keys.len() < PAGE
-                && bytes < 1024 * 1024
-                && let Some((key, size)) = messages.next()
+                && let Some(&(_, size)) = messages.peek()
+                && (keys.is_empty() || bytes + size <= 1024 * 1024)
             {
-                keys.push(key);
+                keys.push(messages.next().unwrap().0);
                 bytes += size;
             }
             let loaded = self.client.publications(&keys).await?;

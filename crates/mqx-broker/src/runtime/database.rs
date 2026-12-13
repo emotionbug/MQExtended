@@ -197,6 +197,8 @@ impl Database {
         let mut worker = Worker {
             client,
             pg_queries: Default::default(),
+            usage: journal::Usage::default(),
+            materialized: 0,
             id: owner.node as i64,
             token: owner.incarnation,
             view: view.clone(),
@@ -444,12 +446,15 @@ async fn renew_lease(
 
 struct LocalBatch {
     base: i64,
+    bytes: usize,
     entries: Vec<(Entry, oneshot::Sender<Option<Applied>>)>,
 }
 
 struct Worker {
     client: Driver,
     pg_queries: tokio::sync::OnceCell<journal::PgQueries>,
+    usage: journal::Usage,
+    materialized: i64,
     id: i64,
     token: [u8; 16],
     view: Arc<View>,
@@ -518,6 +523,11 @@ impl Worker {
         self.client.begin().await?;
         self.client.recovery_timeout().await?;
         let checkpoint = self.client.load_checkpoint().await?;
+        if let Some((state, _)) = &checkpoint {
+            self.usage
+                .restore(&mut self.client, 1, state.applied as i64)
+                .await?;
+        }
         let config = self.view.machine.read().unwrap().config.startup().clone();
         let limits = config.reloadable_limits();
         let settings = rmp_serde::to_vec(&(
@@ -780,8 +790,15 @@ impl Worker {
         }
         let parallel = !coordinator && entries.iter().all(|(entry, _)| entry.parallel());
         if let Some((base, cut)) = self.write_batch(encoded, parallel, coordinator).await? {
-            self.catch_up(cut, Some(LocalBatch { base, entries }))
-                .await?;
+            self.catch_up(
+                cut,
+                Some(LocalBatch {
+                    base,
+                    bytes: size,
+                    entries,
+                }),
+            )
+            .await?;
         } else {
             for (_, reply) in entries {
                 let _ = reply.send(None);
@@ -825,14 +842,15 @@ impl Worker {
     async fn replay(&mut self, end: Cut, mut local: Option<LocalBatch>) -> ResultDb<bool> {
         // Only this worker changes residency, never between planning the reads
         // for an entry and applying it.
-        let through = self.view.projected.swap(0, Ordering::AcqRel);
-        if through > 0 {
+        let through = self.view.projected.load(Ordering::Acquire);
+        if through > self.materialized {
             self.view
                 .machine
                 .write()
                 .unwrap()
                 .state
                 .materialized(through)?;
+            self.materialized = through;
         }
         let count = self.view.applied_count.load(Ordering::Relaxed);
         let (base, last) = local.as_ref().map_or((0, 0), |batch| {
@@ -879,10 +897,16 @@ impl Worker {
                 {
                     self.apply_local(batch).await?;
                 }
-                let entry = match &row {
-                    driver::Row::Postgres(pg) => rmp_serde::from_slice(pg.try_get(1)?)?,
-                    _ => rmp_serde::from_slice(&row.data(1)?)?,
+                let owned;
+                let data: &[u8] = match &row {
+                    driver::Row::Postgres(pg) => pg.try_get(1)?,
+                    _ => {
+                        owned = row.data(1)?;
+                        &owned
+                    }
                 };
+                let entry = rmp_serde::from_slice(data)?;
+                self.usage.record(pos, 1, data.len());
                 fence |= matches!(&entry,Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
                 let applied = self.apply(pos, entry).await?;
                 fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());
@@ -898,6 +922,8 @@ impl Worker {
     }
 
     async fn apply_local(&mut self, batch: LocalBatch) -> ResultDb<()> {
+        self.usage
+            .record(batch.base + 1, batch.entries.len(), batch.bytes);
         for (i, (entry, tx)) in batch.entries.into_iter().enumerate() {
             let result = self.apply(batch.base + i as i64 + 1, entry).await?;
             let _ = tx.send(result);
@@ -964,26 +990,10 @@ impl Worker {
     }
 
     async fn sample_journal(&mut self) -> ResultDb<()> {
-        // A sparse lane position is not an entry count. Measure committed
-        // rows, including any backlog pinned by a peer, not table allocation.
-        let size = match self.client {
-            Driver::Postgres(_) => "COALESCE(SUM(octet_length(data)),0)::bigint",
-            Driver::Mysql(_) => "CAST(COALESCE(SUM(OCTET_LENGTH(data)),0) AS SIGNED)",
-            Driver::Oracle(_) => "COALESCE(SUM(DBMS_LOB.GETLENGTH(data)),0)",
-        };
-        let sql = format!(
-            "SELECT COUNT(*),{size},COUNT(CASE WHEN pos>slowest THEN 1 END)
-            FROM {{db}}journal CROSS JOIN (SELECT MIN(applied) AS slowest FROM {{db}}nodes) peers"
-        );
-        let row = self.client.one(&sql, vec![]).await?;
-        let bytes = row.number(1)? as u64;
-        self.view
-            .journal_entries
-            .store(row.number(0)? as u64, Ordering::Relaxed);
+        let (entries, bytes, lag) = self.usage.sample(&mut self.client).await?;
+        self.view.journal_entries.store(entries, Ordering::Relaxed);
         self.view.journal_bytes.store(bytes, Ordering::Relaxed);
-        self.view
-            .lagging_entries
-            .store(row.number(2)? as u64, Ordering::Relaxed);
+        self.view.lagging_entries.store(lag, Ordering::Relaxed);
         let limit = self
             .view
             .machine

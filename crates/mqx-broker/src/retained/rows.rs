@@ -4,7 +4,7 @@ use super::*;
 use crate::ClusterError;
 
 impl Retained {
-    fn slot_mut(&mut self, topic: &str) -> Option<&mut Arc<Message>> {
+    pub(super) fn slot_mut(&mut self, topic: &str) -> Option<&mut Arc<Message>> {
         let mut branch = if topic.starts_with('$') {
             &mut self.dollar
         } else {
@@ -47,8 +47,8 @@ impl Retained {
         Some((path, branch.message.clone()?))
     }
 
-    // Call in lexicographic path order so that the linked maps recover their
-    // original iteration order. Future writes must keep the exact saved ranks.
+    // Load each page directly. Restore sibling iteration order after the
+    // last page rather than buffering every topic and its entire path.
     pub(crate) fn load_ordered(
         &mut self,
         path: &[u64],
@@ -76,5 +76,26 @@ impl Retained {
             branch.order = order;
         }
         Ok(())
+    }
+
+    pub(crate) fn restore_order(&mut self) {
+        self.ordinary.restore_order();
+        self.dollar.restore_order();
+    }
+}
+
+impl Branch {
+    fn restore_order(&mut self) {
+        let Some(children) = self.children.as_mut() else {
+            return;
+        };
+        if !children.values().is_sorted_by_key(|child| child.order) {
+            let mut siblings: Vec<_> = children.drain().collect();
+            siblings.sort_unstable_by_key(|(_, child)| child.order);
+            children.extend(siblings);
+        }
+        for child in children.values_mut() {
+            child.restore_order();
+        }
     }
 }

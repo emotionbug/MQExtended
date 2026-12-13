@@ -43,6 +43,13 @@ MQX_TEST_ENGINE=mysql MQX_TEST_CONNECTION_FILE=/path/to/test-database.conf \
 
 The default is `MQX_TEST_SCHEMA_MODE=auto`. To exercise a DML-only login, have a DBA [install the matching schema](../reference/database.md#apply-the-sql-yourself) in a separate fresh database and set `MQX_TEST_SCHEMA_MODE=manual`.
 
+For Oracle, test against **Oracle Database 19c**, the oldest supported server. Use a native build with Oracle Instant Client. The test restores more than one page of filters and retained topics, including a topic and binary payload larger than 4 KB.
+
+```sh
+MQX_TEST_ENGINE=oracle MQX_TEST_CONNECTION_FILE=/path/to/oracle-test.conf \
+    python3 scripts/test-shared-database.py
+```
+
 ## Layers
 
 | Layer | Proves | Example |

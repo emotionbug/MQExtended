@@ -73,8 +73,20 @@ impl Capture {
 #[derive(Default)]
 struct Prior {
     header: Option<Row>,
+    prefix_end: Option<i64>,
     filters: HashMap<i64, Row>,
     packets: BTreeMap<i64, (Option<Digest>, Row)>,
+}
+
+impl Prior {
+    fn packet(&mut self, mut row: Row) -> ResultDb<()> {
+        let msg = row
+            .bytes(7)?
+            .map(|v| v.try_into().map_err(|_| Error::BadRow))
+            .transpose()?;
+        self.packets.insert(row.number(1)?, (msg, row));
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -117,15 +129,7 @@ impl Changes {
         Ok(key)
     }
 
-    fn client(&mut self, key: Digest, client: Option<Client>, mut old: Prior) -> ResultDb<()> {
-        let Some(client) = client else {
-            if old.header.is_some() {
-                self.removed_sessions.push(key);
-                self.obsolete
-                    .extend(old.packets.into_values().filter_map(|(msg, _)| msg));
-            }
-            return Ok(());
-        };
+    fn client(&mut self, key: Digest, client: Client, mut old: Prior) -> ResultDb<()> {
         let s = client.session;
         let count = (client.prefix + client.packets.len()) as i64;
         let header = [
@@ -145,7 +149,7 @@ impl Changes {
         if changed {
             self.sessions.push(header);
         }
-        for f in client.filters {
+        for f in client.filters.into_iter().flatten() {
             let order = f.order as i64;
             let filter = [
                 Key(Some(key)),
@@ -172,11 +176,11 @@ impl Changes {
         // slots left to right, including repeated copies of a publication.
         // The materialized, disconnected prefix is immutable. Only compare
         // the in-memory tail against appends from previous projection passes.
-        let mut next = 0;
-        for _ in 0..client.prefix {
-            let (seq, _) = old.packets.pop_first().ok_or(Error::BadRow)?;
-            next = seq.checked_add(1).ok_or(Error::BadRow)?;
-        }
+        let mut next = match old.prefix_end {
+            Some(seq) if seq >= 0 => seq.checked_add(1).ok_or(Error::BadRow)?,
+            None if client.prefix == 0 => 0,
+            _ => return Err(Error::BadRow),
+        };
         let slots = old
             .packets
             .iter()
@@ -398,47 +402,178 @@ impl Driver {
 
     // Compare against the committed cursor, not a local cache that could be
     // stale after a coordinator handoff. Never read payloads for comparison.
-    async fn prior_clients(&mut self, keys: &[Digest]) -> ResultDb<HashMap<Digest, Prior>> {
+    async fn prior_clients(
+        &mut self,
+        batch: &[(Digest, Option<Client>)],
+        changes: &mut Changes,
+    ) -> ResultDb<HashMap<Digest, Prior>> {
         let mut clients = HashMap::<Digest, Prior>::new();
-        let condition = format!("WHERE client_key IN ({})", markers(keys.len()));
-        for mut row in self
-            .query(
-                &format!("SELECT {SESSIONS} FROM {{db}}sessions {condition}"),
-                bind_keys(keys),
-            )
-            .await?
-        {
+        let mut keys = Vec::new();
+        let mut removed = Vec::new();
+        for (key, client) in batch {
+            if client.is_some() {
+                keys.push(*key);
+            } else {
+                removed.push(*key);
+            }
+        }
+        if !removed.is_empty() {
+            // The FK cascade removes the children. Only their publication
+            // references are needed for garbage collection.
+            let sql = format!(
+                "SELECT message_key FROM {{db}}deliveries WHERE client_key IN ({}) AND message_key IS NOT NULL",
+                markers(removed.len())
+            );
+            for mut row in self.query(&sql, bind_keys(&removed)).await? {
+                changes.obsolete.insert(row.key(0)?);
+            }
+            changes.removed_sessions.extend(removed);
+        }
+        if keys.is_empty() {
+            return Ok(clients);
+        }
+        let sql = format!(
+            "SELECT {SESSIONS} FROM {{db}}sessions WHERE client_key IN ({})",
+            markers(keys.len())
+        );
+        for mut row in self.query(&sql, bind_keys(&keys)).await? {
             let key = row.key(0)?;
             clients.entry(key).or_default().header = Some(row);
         }
-        if clients.is_empty() {
-            return Ok(clients);
+
+        let mut filters = Vec::new();
+        let mut packets = Vec::new();
+        let mut parked = Vec::new();
+        for (key, client) in batch {
+            let (Some(client), Some(old)) = (client, clients.get_mut(key)) else {
+                continue;
+            };
+            if client.filters.is_some() {
+                filters.push(*key);
+            }
+            let count = usize::try_from(old.header.as_ref().unwrap().number(5)?)
+                .map_err(|_| Error::BadRow)?;
+            if client.prefix == 0 {
+                if count != 0 {
+                    packets.push(*key);
+                }
+            } else if client.prefix == count {
+                parked.push(*key);
+            } else {
+                // Another checkpoint may already contain part of this tail.
+                // Seek backwards from the end, including one boundary slot.
+                let n = count.checked_sub(client.prefix).ok_or(Error::BadRow)? + 1;
+                let sql = format!(
+                    "SELECT {PACKETS} FROM {{db}}deliveries WHERE client_key=? ORDER BY seq_no DESC {}",
+                    self.limit(n)
+                );
+                let mut rows = self.query(&sql, vec![Key(Some(*key))]).await?;
+                if rows.len() != n {
+                    return Err(Error::BadRow);
+                }
+                old.prefix_end = Some(rows.pop().unwrap().number(1)?);
+                for row in rows {
+                    old.packet(row)?;
+                }
+            }
         }
-        for mut row in self
-            .query(
-                &format!("SELECT {FILTERS} FROM {{db}}subscriptions {condition}"),
-                bind_keys(keys),
-            )
-            .await?
-        {
-            let client = clients.get_mut(&row.key(0)?).ok_or(Error::BadRow)?;
-            client.filters.insert(row.number(1)?, row);
+        if !parked.is_empty() {
+            let keys = markers(parked.len());
+            let sql = match self {
+                // InnoDB can skip between groups on (client_key, seq_no).
+                // MySQL may sort every match for a correlated DESC LIMIT 1.
+                Self::Mysql(_) => format!(
+                    "SELECT client_key,MAX(seq_no) FROM {{db}}deliveries
+                     WHERE client_key IN ({keys}) GROUP BY client_key"
+                ),
+                Self::Postgres(_) => format!(
+                    "SELECT s.client_key,COALESCE((SELECT d.seq_no FROM {{db}}deliveries d
+                     WHERE d.client_key=s.client_key ORDER BY d.seq_no DESC LIMIT 1),-1)
+                     FROM {{db}}sessions s WHERE s.client_key IN ({keys})"
+                ),
+                Self::Oracle(_) => format!(
+                    "SELECT s.client_key,COALESCE((SELECT MAX(d.seq_no) FROM {{db}}deliveries d
+                     WHERE d.client_key=s.client_key),-1)
+                     FROM {{db}}sessions s WHERE s.client_key IN ({keys})"
+                ),
+            };
+            for mut row in self.query(&sql, bind_keys(&parked)).await? {
+                clients
+                    .get_mut(&row.key(0)?)
+                    .ok_or(Error::BadRow)?
+                    .prefix_end = Some(row.number(1)?);
+            }
         }
-        for mut row in self
-            .query(
-                &format!("SELECT {PACKETS} FROM {{db}}deliveries {condition}"),
-                bind_keys(keys),
-            )
-            .await?
-        {
-            let client = clients.get_mut(&row.key(0)?).ok_or(Error::BadRow)?;
-            let msg = row
-                .bytes(7)?
-                .map(|v| v.try_into().map_err(|_| Error::BadRow))
-                .transpose()?;
-            client.packets.insert(row.number(1)?, (msg, row));
+        if !filters.is_empty() {
+            let sql = format!(
+                "SELECT {FILTERS} FROM {{db}}subscriptions WHERE client_key IN ({})",
+                markers(filters.len())
+            );
+            for mut row in self.query(&sql, bind_keys(&filters)).await? {
+                let old = clients.get_mut(&row.key(0)?).ok_or(Error::BadRow)?;
+                old.filters.insert(row.number(1)?, row);
+            }
+        }
+        if !packets.is_empty() {
+            let sql = format!(
+                "SELECT {PACKETS} FROM {{db}}deliveries WHERE client_key IN ({})",
+                markers(packets.len())
+            );
+            for mut row in self.query(&sql, bind_keys(&packets)).await? {
+                clients
+                    .get_mut(&row.key(0)?)
+                    .ok_or(Error::BadRow)?
+                    .packet(row)?;
+            }
         }
         Ok(clients)
+    }
+
+    async fn insert_publications(
+        &mut self,
+        messages: HashMap<Digest, Publication>,
+    ) -> ResultDb<()> {
+        const TABLE: &str = "messages (message_key,topic,qos,retain_flag,payload,attributes)";
+        let mut messages = messages.into_iter();
+        let mut batch = Vec::with_capacity(messages.len().min(BATCH));
+        let mut existing = HashSet::new();
+        while messages.len() != 0 {
+            batch.extend(messages.by_ref().take(BATCH));
+            let sql = format!(
+                "SELECT message_key FROM {{db}}messages WHERE message_key IN ({})",
+                markers(batch.len())
+            );
+            let keys = batch.iter().map(|(key, _)| Key(Some(*key))).collect();
+            existing.clear();
+            for mut row in self.query(&sql, keys).await? {
+                existing.insert(row.key(0)?);
+            }
+            let mut publications = Vec::new();
+            let mut size = 0;
+            for (key, publication) in batch.drain(..) {
+                if existing.contains(&key) {
+                    continue;
+                }
+                let msg = publication.message;
+                let bytes = msg.payload.len() + msg.topic.len() + publication.attributes.len();
+                if !publications.is_empty() && size + bytes > 1024 * 1024 {
+                    self.insert_rows(TABLE, std::mem::take(&mut publications))
+                        .await?;
+                    size = 0;
+                }
+                size += bytes;
+                publications.push([
+                    Key(Some(key)),
+                    Text(msg.topic.to_string()),
+                    Int(msg.qos as i64),
+                    Int(i64::from(msg.retain)),
+                    Param::Payload(super::driver::Payload(msg.payload.clone())),
+                    Data(Some(publication.attributes)),
+                ]);
+            }
+            self.insert_rows(TABLE, publications).await?;
+        }
+        Ok(())
     }
 
     async fn changes(
@@ -461,14 +596,13 @@ impl Driver {
             let mut prior = if through == 0 {
                 HashMap::new()
             } else {
-                let keys = clients.as_slice()[..n]
-                    .iter()
-                    .map(|(k, _)| *k)
-                    .collect::<Vec<_>>();
-                self.prior_clients(&keys).await?
+                self.prior_clients(&clients.as_slice()[..n], &mut rows)
+                    .await?
             };
             for (key, client) in clients.by_ref().take(n) {
-                rows.client(key, client, prior.remove(&key).unwrap_or_default())?;
+                if let Some(client) = client {
+                    rows.client(key, client, prior.remove(&key).unwrap_or_default())?;
+                }
             }
         }
         let mut topics = topics.into_iter();
@@ -524,39 +658,7 @@ impl Driver {
         self.remove_children("deliveries", "seq_no", &rows.removed_packets)
             .await?;
         // Existing data can be shared with unchanged sessions and retained topics.
-        let keys = rows.messages.keys().copied().collect::<Vec<_>>();
-        for batch in keys.chunks(BATCH) {
-            let markers = markers(batch.len());
-            let sql =
-                format!("SELECT message_key FROM {{db}}messages WHERE message_key IN ({markers})");
-            for mut row in self.query(&sql, bind_keys(batch)).await? {
-                rows.messages.remove(&row.key(0)?);
-            }
-        }
-        let mut publications = Vec::new();
-        let mut size = 0;
-        const MESSAGES: &str = "messages (message_key,topic,qos,retain_flag,payload,attributes)";
-        for (key, publication) in rows.messages {
-            let msg = publication.message;
-            let bytes = msg.payload.len() + msg.topic.len() + publication.attributes.len();
-            if !publications.is_empty()
-                && (size + bytes > 1024 * 1024 || publications.len() == BATCH)
-            {
-                self.insert_rows(MESSAGES, std::mem::take(&mut publications))
-                    .await?;
-                size = 0;
-            }
-            size += bytes;
-            publications.push([
-                Key(Some(key)),
-                Text(msg.topic.to_string()),
-                Int(msg.qos as i64),
-                Int(i64::from(msg.retain)),
-                Data(Some(msg.payload.to_vec())),
-                Data(Some(publication.attributes)),
-            ]);
-        }
-        self.insert_rows(MESSAGES, publications).await?;
+        self.insert_publications(rows.messages).await?;
         self.merge_rows("sessions", SESSIONS, 1, rows.sessions)
             .await?;
         self.merge_rows("subscriptions", FILTERS, 2, rows.subscriptions)
@@ -565,11 +667,12 @@ impl Driver {
             .await?;
         self.merge_rows("retained_messages", RETAINED, 1, rows.retained)
             .await?;
-        for batch in obsolete.into_iter().collect::<Vec<_>>().chunks(BATCH) {
-            let markers = markers(batch.len());
+        let mut obsolete = obsolete.into_iter();
+        while obsolete.len() != 0 {
+            let markers = markers(obsolete.len().min(BATCH));
             self.exec(&format!("DELETE FROM {{db}}messages WHERE message_key IN ({markers})
                 AND NOT EXISTS (SELECT 1 FROM {{db}}deliveries d WHERE d.message_key={{db}}messages.message_key)
-                AND NOT EXISTS (SELECT 1 FROM {{db}}retained_messages r WHERE r.message_key={{db}}messages.message_key)"), bind_keys(batch)).await?;
+                AND NOT EXISTS (SELECT 1 FROM {{db}}retained_messages r WHERE r.message_key={{db}}messages.message_key)"), obsolete.by_ref().take(BATCH).map(|k| Key(Some(k))).collect()).await?;
         }
         let mut update = String::from("UPDATE {db}mqtt_state SET applied=?,applied_count=?");
         let mut params = vec![Int(pos), Int(applied_count)];
@@ -712,10 +815,16 @@ impl Driver {
             .min(position);
         let delete = match self {
             Self::Postgres(_) => {
-                "DELETE FROM {db}journal WHERE pos IN (SELECT pos FROM {db}journal WHERE pos<=? ORDER BY pos LIMIT 4096)"
+                // A semi-join against 4096 keys can scan the whole journal.
+                // The sealed prefix has no future inserts, so use its bounds.
+                "DELETE FROM {db}journal WHERE pos BETWEEN (SELECT MIN(pos) FROM {db}journal)
+                 AND (SELECT MAX(pos) FROM (SELECT pos FROM {db}journal WHERE pos<=? ORDER BY pos LIMIT 4096) AS batch)"
             }
             Self::Mysql(_) => "DELETE FROM {db}journal WHERE pos<=? ORDER BY pos LIMIT 4096",
-            Self::Oracle(_) => "DELETE FROM {db}journal WHERE pos<=? AND ROWNUM<=4096",
+            Self::Oracle(_) => {
+                "DELETE FROM {db}journal WHERE pos BETWEEN (SELECT MIN(pos) FROM {db}journal)
+                 AND (SELECT MAX(pos) FROM (SELECT pos FROM {db}journal WHERE pos<=? ORDER BY pos) WHERE ROWNUM<=4096)"
+            }
         };
         let mut removed = self.exec(delete, vec![Int(safe)]).await?;
         self.finish(true).await?;

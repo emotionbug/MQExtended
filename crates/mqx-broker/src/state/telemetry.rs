@@ -10,20 +10,15 @@ pub(crate) struct Store<'a> {
     seen: HashSet<*const Message>,
     bytes: i64,
     retained: Option<&'a Retained>,
-    probe_limit: usize,
+    unique: i64,
     overlap_count: i64,
     overlap_bytes: i64,
 }
 
 impl<'a> Store<'a> {
     fn with_retained(retained: &'a Retained) -> Self {
-        // Probe an exact topic for each unique external message only while
-        // their number is small relative to the tree. Beyond this budget use
-        // the pointer set to scan retained slots.
-        let probe_limit = (retained.count() / 8).min(64) as usize;
         Self {
             retained: Some(retained),
-            probe_limit,
             ..Self::default()
         }
     }
@@ -32,18 +27,13 @@ impl<'a> Store<'a> {
         if self.seen.insert(Arc::as_ptr(message)) {
             let bytes = message.payload.len() as i64;
             self.bytes += bytes;
-            if self.probe_limit != 0 {
-                // Disable probing permanently after either budget is exceeded.
-                if self.seen.len() > self.probe_limit || message.topic.len() > 256 {
-                    self.probe_limit = 0;
-                } else if self
-                    .retained
-                    .and_then(|retained| retained.get(&message.topic))
-                    .is_some_and(|slot| Arc::ptr_eq(slot, message))
-                {
-                    self.overlap_count += 1;
-                    self.overlap_bytes += bytes;
-                }
+            if self
+                .retained
+                .and_then(|tree| tree.get(&message.topic))
+                .is_some_and(|slot| Arc::ptr_eq(slot, message))
+            {
+                self.overlap_count += 1;
+                self.overlap_bytes += bytes;
             }
         }
     }
@@ -55,23 +45,11 @@ impl<'a> Store<'a> {
         };
         count += retained.count();
         bytes += retained.bytes();
-        // An empty pointer set always takes this path, even without probes.
-        if self.probe_limit != 0 || self.seen.is_empty() {
-            return (count - self.overlap_count, bytes - self.overlap_bytes);
-        }
-        if retained.has_messages() {
-            retained.for_each(|message| {
-                if self.seen.contains(&Arc::as_ptr(message)) {
-                    count -= 1;
-                    bytes -= message.payload.len() as i64;
-                }
-            });
-        }
-        (count, bytes)
+        (count - self.overlap_count, bytes - self.overlap_bytes)
     }
 
     pub(crate) fn count(&self) -> i64 {
-        self.seen.len() as i64
+        self.unique + self.seen.len() as i64
     }
 
     pub(crate) fn bytes(&self) -> i64 {
@@ -85,12 +63,7 @@ impl State {
             retained_bytes: self.retained.bytes() as u64,
             queued_messages: self.queue_expiry.messages as u64,
             queued_bytes: self.queue_expiry.bytes,
-            parked_deliveries: self
-                .sessions
-                .values()
-                .filter_map(|s| s.inbox.as_ref())
-                .map(|inbox| inbox.parked_rows() as u64)
-                .sum(),
+            parked_deliveries: self.queue_expiry.parked.0 as u64,
             session_expirations: self.session_expirations,
             retained_expirations: self.retained_expirations,
             ..Default::default()
@@ -105,12 +78,19 @@ impl State {
     }
 
     fn visit_persistent_store(&self, store: &mut Store<'_>) {
-        for inbox in self
-            .sessions
-            .values()
-            .filter_map(|session| session.inbox.as_ref())
-        {
-            inbox.visit_messages(|message| store.visit(message));
+        for id in self.queue_expiry.resident.keys() {
+            if let Some(inbox) = &self.sessions[id].inbox {
+                inbox.visit_messages(|message| {
+                    // The state is read-locked throughout this sample. A sole
+                    // owner cannot occur in another queue or retained slot.
+                    if Arc::strong_count(message) == 1 {
+                        store.unique += 1;
+                        store.bytes += message.payload.len() as i64;
+                    } else {
+                        store.visit(message);
+                    }
+                });
+            }
         }
     }
 
@@ -122,11 +102,8 @@ impl State {
         self.visit_persistent_store(&mut store);
         let (mut count, mut bytes) = store.totals();
         // A parked inbox has no live Message pointers to visit.
-        for inbox in self.sessions.values().filter_map(|s| s.inbox.as_ref()) {
-            let (rows, size) = inbox.parked_usage();
-            count += rows as i64;
-            bytes += size as i64;
-        }
+        count += self.queue_expiry.parked.0 as i64;
+        bytes += self.queue_expiry.parked.1 as i64;
         if self.config.retain_available {
             let startup = startup && self.sys.wall.is_none();
             let uptime = if startup { 0 } else { self.sys.uptime(now) };
@@ -275,14 +252,12 @@ mod tests {
         store.visit(shared);
         store.visit(shared);
         store.visit(&same_value);
-        assert_ne!(store.probe_limit, 0);
         assert_eq!(store.overlap_count, 1);
         assert_eq!(store.totals(), (513, 1539));
 
         for i in 1..64 {
             store.visit(state.retained.get(&format!("retained/{i}")).unwrap());
         }
-        assert_eq!(store.probe_limit, 0);
         assert_eq!(store.totals(), (513, 1539));
     }
 
