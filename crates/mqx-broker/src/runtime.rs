@@ -1281,7 +1281,7 @@ impl Broker {
         match &self.0.log {
             Log::Local { .. } => {
                 claim.publisher.security = security.0.id;
-                claim.verdicts = self.resolve_claim(&claim).await;
+                claim.verdicts = self.resolve_claim(&claim).await?;
                 let mut runtime = self.0.runtime.lock().unwrap();
                 if claim.internal_bridge.is_none() && self.admission_paused() {
                     return Ok(ClaimResult::Full);
@@ -1324,12 +1324,7 @@ impl Broker {
                 // fence. Its state is needed at CONNECT, not for the socket lifetime.
                 Box::pin(log.ensure_boot()).await?;
                 claim.publisher.security = Box::pin(log.security(security, false)).await?;
-                // An external listener can resume a session first created on
-                // a file-ACL listener. Resolve every queued topic before CONNECT.
-                if !claim.clean_start && claim.publisher.external.is_some() {
-                    log.cluster.resume_acl(claim.publisher.id.clone()).await?;
-                }
-                claim.verdicts = self.resolve_claim(&claim).await;
+                claim.verdicts = self.resolve_claim(&claim).await?;
                 // Registration and resume ACLs can outlast the last RSS sample.
                 // Refuse locally before allocating a pending claim or submitting it.
                 if claim.internal_bridge.is_none() && self.admission_paused() {
@@ -1369,7 +1364,7 @@ impl Broker {
                     && let Some(mut request) = retry
                     && log.wait_for_session_capacity(&request.publisher.id).await
                 {
-                    request.verdicts = self.resolve_claim(&request).await;
+                    request.verdicts = self.resolve_claim(&request).await?;
                     if self.admission_paused() {
                         return Ok(ClaimResult::Full);
                     }

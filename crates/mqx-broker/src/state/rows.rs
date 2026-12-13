@@ -248,15 +248,7 @@ impl State {
 
     pub(crate) fn materialized(&mut self, position: i64) -> Result<(), rmp_serde::encode::Error> {
         for id in self.sessions.changed.take_through(position) {
-            if let Some(session) = self.sessions.entries.get_mut(&id)
-                && session.can_park()
-                && let Some(inbox) = session.inbox.as_mut()
-            {
-                let old = inbox.parked_usage();
-                inbox.park();
-                self.queue_expiry.replace_parked(old, inbox.parked_usage());
-                self.queue_expiry.update(session);
-            }
+            Self::park_inbox(&mut self.sessions.entries, &mut self.queue_expiry, &id);
         }
         self.sessions.filters.keys.retain(|_, at| *at > position);
         let mut changes = std::mem::take(&mut self.retained.changed);
@@ -265,6 +257,26 @@ impl State {
         }
         self.retained.changed = changes;
         Ok(())
+    }
+
+    fn park_inbox(entries: &mut BTreeMap<Arc<str>, Session>, expiry: &mut QueueExpiry, id: &str) {
+        if let Some(session) = entries.get_mut(id)
+            && session.can_park()
+            && let Some(inbox) = session.inbox.as_mut()
+        {
+            let old = inbox.parked_usage();
+            inbox.park();
+            expiry.replace_parked(old, inbox.parked_usage());
+            expiry.update(session);
+        }
+    }
+
+    pub(crate) fn park_unchanged(&mut self, id: &str) {
+        // A fenced claim or stale clock tick may never touch the rows it
+        // requested. Only re-park immediately if there is no uncommitted tail.
+        if !self.sessions.changed.keys.contains_key(id) {
+            Self::park_inbox(&mut self.sessions.entries, &mut self.queue_expiry, id);
+        }
     }
 
     pub(crate) fn parked_rows(&self, id: &str) -> usize {

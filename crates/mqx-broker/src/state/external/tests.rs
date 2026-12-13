@@ -710,7 +710,7 @@ fn reconnect_rechecks_known_verdicts_and_keeps_unforeseen_queued_messages() {
     let mut request = claim("subscriber", false, true);
     let error = read("known", Verdict::Error);
     let unforeseen = read("unforeseen", Verdict::Allow);
-    assert!(matches!(&state.claim_verdicts(&request, NOW)[..],
+    assert!(matches!(&state.claim_verdicts(&request.publisher, NOW)[..],
         [VerdictRequest::Missing(first), VerdictRequest::Missing(second)]
             if first == &error.key && second == &unforeseen.key));
     request.verdicts.push(error);

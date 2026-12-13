@@ -2,7 +2,7 @@
 //! SQL prefix and an append-only local tail until a claim or expiry needs it.
 //! A broker's applied position pins those rows while resolving an entry.
 use super::{
-    Driver, Error, Inbox, Int, ResultDb, State, Worker,
+    Driver, Error, Inbox, Int, Publisher, ResultDb, State, VerdictRequest, Worker,
     driver::{Param, Param::Key, Row},
 };
 use crate::{
@@ -18,6 +18,7 @@ use openssl::sha::sha256;
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 type Digest = [u8; 32];
@@ -337,7 +338,76 @@ impl Driver {
 }
 
 impl Worker {
-    pub(super) async fn load_inbox(&mut self, id: &str, count: usize) -> ResultDb<()> {
+    // A file-ACL session can reconnect on an external listener. The callback
+    // needs topics, not bodies, and can be cancelled before a Claim is logged.
+    pub(super) async fn resume_checks(
+        &mut self,
+        publisher: &Publisher,
+        now: Duration,
+    ) -> ResultDb<Vec<VerdictRequest>> {
+        let mut left = {
+            let machine = self.view.machine.read().unwrap();
+            let Some(inbox) = machine.state.resume_inbox(&publisher.id, now) else {
+                return Ok(Vec::new());
+            };
+            let count = inbox.parked_rows();
+            if count == 0 {
+                return Ok(machine.state.claim_verdicts(publisher, now));
+            }
+            count
+        };
+        let key = sha256(publisher.id.as_bytes());
+        let mut requests = Vec::new();
+        let mut incoming = Vec::new();
+        let mut last = -1;
+        while left != 0 {
+            let n = left.min(PAGE);
+            let sql = format!("SELECT d.seq_no,d.queue_kind,d.message_key,m.topic,m.attributes FROM {{db}}deliveries d
+                LEFT JOIN {{db}}messages m ON d.message_key=m.message_key
+                WHERE d.client_key=? AND d.seq_no>? ORDER BY d.seq_no {}", self.client.limit(n));
+            let rows = self
+                .client
+                .query(&sql, vec![Key(Some(key)), Int(last)])
+                .await?;
+            if rows.len() != n {
+                return Err(Error::BadRow);
+            }
+            let machine = self.view.machine.read().unwrap();
+            for mut row in rows {
+                last = row.number(0)?;
+                if row.bytes(2)?.is_none() {
+                    continue;
+                }
+                use serde::de::IgnoredAny;
+                let (_, _, _, expires, broker_expires): (IgnoredAny, IgnoredAny, IgnoredAny, _, _) =
+                    rmp_serde::from_slice(&row.data(4)?)?;
+                if Message::expired_at(expires, broker_expires, now) {
+                    continue;
+                }
+                let writing = row.text(1)? == "incoming";
+                machine.state.resume_check(
+                    publisher,
+                    now,
+                    &row.text(3)?,
+                    writing,
+                    if writing {
+                        &mut incoming
+                    } else {
+                        &mut requests
+                    },
+                );
+            }
+            left -= n;
+        }
+        // visit_acl_topics checks all outgoing messages (including newer,
+        // unprojected appends) before checking incoming QoS 2 handshakes.
+        let machine = self.view.machine.read().unwrap();
+        requests.extend(machine.state.claim_verdicts(publisher, now));
+        requests.extend(incoming);
+        Ok(requests)
+    }
+
+    async fn load_inbox(&mut self, id: &str, count: usize) -> ResultDb<()> {
         let mut prefix = Inbox::default();
         self.client
             .packets(sha256(id.as_bytes()), count, |packet| {
@@ -349,12 +419,12 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) async fn load_demand(&mut self, reads: Reads) -> ResultDb<Vec<Arc<Message>>> {
-        for (id, count) in reads.clients {
-            self.load_inbox(&id, count).await?;
+    pub(super) async fn load_demand(&mut self, reads: &mut Reads) -> ResultDb<Vec<Arc<Message>>> {
+        for (id, &count) in &reads.clients {
+            self.load_inbox(id, count).await?;
         }
         let mut restore = Vec::with_capacity(reads.messages.len());
-        let mut messages = reads.messages.into_iter().peekable();
+        let mut messages = std::mem::take(&mut reads.messages).into_iter().peekable();
         let mut keys = Vec::new();
         while messages.peek().is_some() {
             keys.clear();

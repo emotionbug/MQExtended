@@ -108,10 +108,16 @@ impl Message {
     }
 
     pub(crate) fn expired(&self, now: Duration) -> bool {
-        self.broker_expired(now)
-            || self
-                .expires
-                .is_some_and(|expiry| now.as_secs() > expiry.as_secs())
+        Self::expired_at(self.expires, self.broker_expires, now)
+    }
+
+    pub(crate) fn expired_at(
+        expires: Option<Duration>,
+        broker_expires: Option<Duration>,
+        now: Duration,
+    ) -> bool {
+        broker_expires.is_some_and(|at| now >= at)
+            || expires.is_some_and(|expiry| now.as_secs() > expiry.as_secs())
     }
 }
 

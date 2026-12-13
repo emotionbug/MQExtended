@@ -9,7 +9,7 @@ mod recovery;
 mod schema;
 mod settings;
 use super::*;
-use crate::sys::NodeSample;
+use crate::{inbox::Publisher, state::VerdictRequest, sys::NodeSample};
 pub use auth::Authentication;
 use driver::{
     Driver,
@@ -80,7 +80,7 @@ impl Entry {
 enum Request {
     Append(Box<Command>, bool, oneshot::Sender<Option<Applied>>),
     Refresh(oneshot::Sender<()>),
-    ResumeAcl(Arc<str>, oneshot::Sender<()>),
+    ResumeAcl(Box<Publisher>, oneshot::Sender<Vec<VerdictRequest>>),
     Coordinator(oneshot::Sender<bool>),
     Visible(i64, oneshot::Sender<bool>),
     Stop(oneshot::Sender<()>),
@@ -365,8 +365,12 @@ impl Database {
             .await?;
         Ok(applied.expect("ordinary writes do not require the coordinator"))
     }
-    pub(super) async fn resume_acl(&self, id: Arc<str>) -> Result<(), ClusterError> {
-        self.request(|tx| Request::ResumeAcl(id, tx)).await
+    pub(super) async fn resume_acl(
+        &self,
+        publisher: Publisher,
+    ) -> Result<Vec<VerdictRequest>, ClusterError> {
+        self.request(|tx| Request::ResumeAcl(Box::new(publisher), tx))
+            .await
     }
 
     pub(super) async fn confirm_coordinator(&self) -> Result<bool, ClusterError> {
@@ -723,13 +727,10 @@ impl Worker {
                         self.refresh().await?;
                         let _ = reply.send(());
                     }
-                    Request::ResumeAcl(id, reply) => {
+                    Request::ResumeAcl(publisher, reply) => {
                         self.refresh().await?;
-                        let count = self.view.machine.read().unwrap().state.parked_rows(&id);
-                        if count != 0 {
-                            self.load_inbox(&id, count).await?;
-                        }
-                        let _ = reply.send(());
+                        let requests = self.resume_checks(&publisher, self.now()).await?;
+                        let _ = reply.send(requests);
                     }
                     Request::Coordinator(reply) => {
                         let _ = reply.send(self.check_owner(true).await?);
@@ -947,16 +948,18 @@ impl Worker {
         Ok(())
     }
     async fn apply(&mut self, index: i64, entry: Entry) -> ResultDb<Option<Applied>> {
-        let mut restore = Vec::new();
-        if let Entry::Command(command) = &entry {
-            let plan = {
+        let mut plan = match &entry {
+            Entry::Command(command) => {
                 let machine = self.view.machine.read().unwrap();
                 machine.state.plan_reads(command, machine.owner)
-            };
-            if !plan.clients.is_empty() || !plan.messages.is_empty() {
-                restore = self.load_demand(plan).await?;
             }
-        }
+            Entry::Lost { .. } => Default::default(),
+        };
+        let restore = if plan.clients.is_empty() && plan.messages.is_empty() {
+            Vec::new()
+        } else {
+            self.load_demand(&mut plan).await?
+        };
         // The lease task and journal run independently. Do not dispatch
         // effects if a stalled commit returns after the local deadline.
         if self
@@ -986,6 +989,9 @@ impl Worker {
         };
         for message in restore {
             machine.state.exchange_retained(message);
+        }
+        for id in plan.clients.keys() {
+            machine.state.park_unchanged(id);
         }
         self.view.applied_count.fetch_add(1, Ordering::Relaxed);
         self.applied = index;

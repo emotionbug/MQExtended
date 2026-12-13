@@ -220,12 +220,25 @@ impl Broker {
         plan.verdicts
     }
 
-    pub(super) async fn resolve_claim(&self, claim: &Claim) -> Vec<ResolvedVerdict> {
-        if claim.clean_start || claim.publisher.external.is_none() {
-            return Vec::new();
+    pub(super) async fn resolve_claim(
+        &self,
+        claim: &Claim,
+    ) -> Result<Vec<ResolvedVerdict>, ClusterError> {
+        if claim.clean_start
+            || claim.internal_bridge.is_some()
+            || claim.publisher.external.is_none()
+            || !self.0.external_enabled.load(Ordering::Acquire)
+        {
+            return Ok(Vec::new());
         }
-        self.resolve_requests(|state, now| state.claim_verdicts(claim, now))
-            .await
+        if let Log::Replicated(log) = &self.0.log {
+            let requests = log.cluster.resume_acl(claim.publisher.clone()).await?;
+            let plugins = self.read_state(|state| state.external_plugins().clone());
+            return Ok(self.resolve_planned(plugins, requests).await);
+        }
+        Ok(self
+            .resolve_requests(|state, now| state.claim_verdicts(&claim.publisher, now))
+            .await)
     }
 
     pub(super) async fn resolve_write(
@@ -254,6 +267,14 @@ impl Broker {
         let now = self.now();
         let (plugins, requests) =
             self.read_state(|state| (state.external_plugins().clone(), plan(state, now)));
+        self.resolve_planned(plugins, requests).await
+    }
+
+    async fn resolve_planned(
+        &self,
+        plugins: ExternalPlugins,
+        requests: Vec<VerdictRequest>,
+    ) -> Vec<ResolvedVerdict> {
         let mut verdicts = Vec::with_capacity(requests.len());
         let mut reusable = BTreeSet::new();
         for request in &requests {
@@ -883,6 +904,99 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(plugin.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn external_resume_checks_offline_topics_without_holding_bodies_before_connect() {
+        let db = crate::test_database::Postgres::new();
+        let plain = SecurityHandle::default();
+        let broker = Broker::shared_database(BrokerConfig::default(), db.config(1), &[])
+            .await
+            .unwrap();
+        let ClaimResult::Accepted(sink, _) = broker
+            .claim(&plain, claim("sink", false), None)
+            .await
+            .unwrap()
+        else {
+            panic!("sink claim")
+        };
+        let ClaimResult::Accepted(source, _) = broker
+            .claim(&plain, claim("source", false), None)
+            .await
+            .unwrap()
+        else {
+            panic!("source claim")
+        };
+        broker
+            .act(
+                &sink,
+                Operation::Subscribe(
+                    vec![SubscriptionRequest::legacy((
+                        "read".into(),
+                        QoS::AtLeastOnce,
+                    ))],
+                    broker.now(),
+                ),
+            )
+            .await
+            .unwrap();
+        for (client, topic, qos) in [
+            (&sink, "write", QoS::ExactlyOnce),
+            (&source, "read", QoS::AtLeastOnce),
+        ] {
+            broker
+                .act(
+                    client,
+                    Operation::Receive(Publication::legacy(
+                        Publish {
+                            topic: topic.into(),
+                            payload: Bytes::from_static(b"offline"),
+                            qos,
+                            packet_id: PacketId::new(1),
+                            dup: false,
+                            retain: false,
+                        },
+                        broker.now(),
+                    )),
+                )
+                .await
+                .unwrap();
+        }
+        broker.shutdown_cluster().await.unwrap();
+        drop(broker);
+
+        let plugin = Arc::new(Acl {
+            calls: Some(Mutex::default()),
+            ..Default::default()
+        });
+        let external = SecurityHandle::default().with_external(0, plugin.clone());
+        let broker = Broker::shared_database(
+            BrokerConfig::default(),
+            db.config(1),
+            std::slice::from_ref(&external),
+        )
+        .await
+        .unwrap();
+        assert_eq!(broker.storage_metrics().parked_deliveries, 2);
+        let request = claim("sink", true);
+        // An abandoned preflight must not permanently thaw an offline inbox.
+        broker.resolve_claim(&request).await.unwrap();
+        assert_eq!(
+            *plugin.calls.as_ref().unwrap().lock().unwrap(),
+            [
+                ("read".to_owned(), AclAccess::Read),
+                ("write".to_owned(), AclAccess::Write),
+            ]
+        );
+        assert_eq!(broker.storage_metrics().parked_deliveries, 2);
+        let ClaimResult::Accepted(resumed, true) =
+            broker.claim(&external, request, None).await.unwrap()
+        else {
+            panic!("resume claim")
+        };
+        assert!(matches!(broker.next_outbound(&resumed).await.unwrap(),
+            Some(Outbound::Publish { delivery, .. }) if delivery.message.payload == b"offline"[..]));
+        broker.shutdown_cluster().await.unwrap();
     }
 
     #[tokio::test]

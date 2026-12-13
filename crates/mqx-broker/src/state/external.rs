@@ -824,31 +824,39 @@ impl State {
         topics
     }
 
-    pub(crate) fn claim_verdicts(&self, claim: &Claim, now: Duration) -> Vec<VerdictRequest> {
-        if claim.clean_start
-            || claim.internal_bridge.is_some()
-            || claim.publisher.external.is_none()
-        {
-            return Vec::new();
-        }
-        let Some(previous) = self
-            .sessions
-            .get(&claim.publisher.id)
+    pub(crate) fn resume_inbox(&self, id: &str, now: Duration) -> Option<&Inbox> {
+        self.sessions
+            .get(id)
             .filter(|session| session.persistent() && session.expires.is_none_or(|at| at > now))
-        else {
-            return Vec::new();
-        };
-        let acl = self.acl_at(VerdictContext::new(now));
+            .and_then(|session| session.inbox.as_ref())
+    }
+
+    pub(crate) fn resume_check(
+        &self,
+        publisher: &Publisher,
+        now: Duration,
+        topic: &str,
+        writing: bool,
+        requests: &mut Vec<VerdictRequest>,
+    ) {
+        self.acl_at(VerdictContext::new(now)).check(
+            publisher,
+            topic,
+            inbox_access(writing),
+            false,
+            Some(&mut |request| requests.push(request)),
+        );
+    }
+
+    pub(crate) fn claim_verdicts(
+        &self,
+        publisher: &Publisher,
+        now: Duration,
+    ) -> Vec<VerdictRequest> {
         let mut requests = Vec::new();
-        if let Some(inbox) = &previous.inbox {
+        if let Some(inbox) = self.resume_inbox(&publisher.id, now) {
             inbox.visit_acl_topics(now, |topic, writing| {
-                acl.check(
-                    &claim.publisher,
-                    topic,
-                    inbox_access(writing),
-                    false,
-                    Some(&mut |request| requests.push(request)),
-                );
+                self.resume_check(publisher, now, topic, writing, &mut requests);
             });
         }
         requests
