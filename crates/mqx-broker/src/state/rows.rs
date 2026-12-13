@@ -35,9 +35,11 @@ impl Sessions {
         self.changed.mark(&session.publisher.id);
         Some(session)
     }
+    // Filter rows have their own cursor. Editing them alone must not
+    // serialize or compare the client's entire delivery queue.
     pub(super) fn editing_filters(&mut self, id: &Arc<str>) -> Option<&mut Session> {
         self.filters.mark(id);
-        self.get_mut(id)
+        self.entries.get_mut(id)
     }
     pub(super) fn for_action(&mut self, lease: &Lease, op: &Operation) -> Option<&mut Session> {
         let session = self.entries.get_mut(&lease.id)?;
@@ -48,12 +50,17 @@ impl Sessions {
             return Some(session);
         }
         match op {
-            Operation::BridgePrepare { .. }
-            | Operation::Unsubscribe(_)
-            | Operation::IotLifecycleUnsubscribe(..) => self.filters.mark(&lease.id),
-            // Subscribe marks accepted filters. QoS 0 and simple QoS 1
-            // leave the sender's inbox alone; fan-out marks receivers.
-            Operation::Subscribe(..) => return Some(session),
+            Operation::BridgePrepare { .. } => self.filters.mark(&lease.id),
+            Operation::Unsubscribe(_) | Operation::IotLifecycleUnsubscribe(..) => {
+                self.filters.mark(&lease.id);
+                return Some(session);
+            }
+            // Subscribe marks accepted filters. Fan-out marks receivers
+            // separately, including a sender subscribed to its own topic.
+            Operation::Subscribe(..)
+            | Operation::Forward(..)
+            | Operation::ForwardBirth { .. }
+            | Operation::IotForward(..) => return Some(session),
             Operation::Receive(p)
             | Operation::ReceiveAdmitted(p)
             | Operation::ReceiveBirth { publication: p, .. }
@@ -155,7 +162,6 @@ pub(crate) struct FilterRow {
 pub(crate) struct Client {
     pub prefix: usize,
     pub session: SessionRow,
-    pub filters: Option<Vec<FilterRow>>,
     pub packets: Vec<Packet<'static>>,
 }
 
@@ -176,7 +182,7 @@ impl Session {
             && self.publisher.external.is_none()
     }
 
-    fn rows(&self, include_filters: bool) -> Result<Client, rmp_serde::encode::Error> {
+    fn rows(&self) -> Result<Client, rmp_serde::encode::Error> {
         let attributes = rmp_serde::to_vec(&(
             &self.publisher,
             self.owner.map(|owner| owner.incarnation),
@@ -200,23 +206,6 @@ impl Session {
             expires_at: self.expires.map_or(0, |d| d.as_secs()),
             attributes,
         };
-        let filters = include_filters.then(|| {
-            self.filters
-                .iter()
-                .map(|(filter, entry)| {
-                    let sub = entry.subscription;
-                    FilterRow {
-                        filter: filter.clone(),
-                        order: entry.order,
-                        qos: sub.qos,
-                        bridge: sub.bridge,
-                        no_local: sub.no_local,
-                        retain_as_published: sub.retain_as_published,
-                        identifier: sub.identifier,
-                    }
-                })
-                .collect()
-        });
         let mut packets = Vec::new();
         if let Some(inbox) = &self.inbox {
             inbox.packets(&mut packets)?;
@@ -241,7 +230,6 @@ impl Session {
         Ok(Client {
             prefix: self.inbox.as_ref().map_or(0, Inbox::parked_rows),
             session,
-            filters,
             packets,
         })
     }
@@ -459,17 +447,36 @@ impl State {
     }
 
     pub(crate) fn changed_clients(&self, after: i64) -> impl Iterator<Item = ChangedClient<'_>> {
-        self.sessions.changed.after(after).map(move |id| {
-            let changed = self
-                .sessions
+        self.sessions
+            .changed
+            .after(after)
+            .map(move |id| (id, self.sessions.get(id).map(Session::rows).transpose()))
+    }
+
+    pub(crate) fn changed_filters(
+        &self,
+        after: i64,
+    ) -> impl Iterator<Item = (&Arc<str>, Vec<FilterRow>)> {
+        self.sessions.filters.after(after).filter_map(move |id| {
+            // Removed sessions lose all their filters via the FK cascade.
+            let session = self.sessions.get(id)?;
+            let rows = session
                 .filters
-                .keys
-                .get(id)
-                .is_some_and(|&at| at > after);
-            (
-                id,
-                self.sessions.get(id).map(|s| s.rows(changed)).transpose(),
-            )
+                .iter()
+                .map(|(filter, entry)| {
+                    let sub = entry.subscription;
+                    FilterRow {
+                        filter: filter.clone(),
+                        order: entry.order,
+                        qos: sub.qos,
+                        bridge: sub.bridge,
+                        no_local: sub.no_local,
+                        retain_as_published: sub.retain_as_published,
+                        identifier: sub.identifier,
+                    }
+                })
+                .collect();
+            Some((id, rows))
         })
     }
 

@@ -3,7 +3,7 @@
 //! A broker's applied position pins those rows while resolving an entry.
 use super::{
     Driver, Error, Inbox, Int, ResultDb, State, Worker,
-    driver::{Param::Key, Row},
+    driver::{Param, Param::Key, Row},
 };
 use crate::{
     ClusterError,
@@ -164,6 +164,25 @@ impl Driver {
             .collect()
     }
 
+    // Both ordered child tables start with client_key. PostgreSQL can seek
+    // by row value; MySQL/MariaDB and Oracle 19c use the expanded range.
+    pub(super) fn after_child(
+        &self,
+        column: &str,
+        key: Digest,
+        n: i64,
+        args: &mut Vec<Param>,
+    ) -> String {
+        args.push(Key(Some(key)));
+        if matches!(self, Self::Postgres(_)) {
+            args.push(Int(n));
+            format!("AND (client_key,{column})>(?,?)")
+        } else {
+            args.extend([Key(Some(key)), Int(n)]);
+            format!("AND (client_key>? OR (client_key=? AND {column}>?))")
+        }
+    }
+
     // Page the composite PK too: a page of 128 sessions can have many
     // thousands of filters. A client can span multiple filter pages.
     async fn load_filters(
@@ -175,21 +194,17 @@ impl Driver {
     ) -> ResultDb<()> {
         let mut order = None;
         loop {
-            let (lower, mut args) = match order {
-                None => ("client_key>=?", vec![Key(Some(first))]),
-                Some(n) if matches!(self, Self::Postgres(_)) => (
-                    "(client_key,sub_order)>(?,?)",
-                    vec![Key(Some(first)), Int(n)],
-                ),
-                Some(n) => (
-                    "(client_key>? OR (client_key=? AND sub_order>?))",
-                    vec![Key(Some(first)), Key(Some(first)), Int(n)],
-                ),
+            let mut args = vec![Key(Some(end))];
+            let lower = match order {
+                None => {
+                    args.push(Key(Some(first)));
+                    "AND client_key>=?".into()
+                }
+                Some(n) => self.after_child("sub_order", first, n, &mut args),
             };
-            args.push(Key(Some(end)));
             let sql = format!(
                 "SELECT client_key,topic_filter,sub_order,qos,bridge,no_local,retain_as_published,identifier
-                 FROM {{db}}subscriptions WHERE {lower} AND client_key<=? ORDER BY client_key,sub_order {}",
+                 FROM {{db}}subscriptions WHERE client_key<=? {lower} ORDER BY client_key,sub_order {}",
                 self.limit(PAGE)
             );
             let rows = self.query(&sql, args).await?;

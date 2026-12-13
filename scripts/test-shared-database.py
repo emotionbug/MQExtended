@@ -360,6 +360,16 @@ def schema_lifecycle(root):
                     time.sleep(.05)
                 assert sql("SELECT count(*) FROM mqextended.subscriptions WHERE topic_filter='devices/#'") == '2'
                 assert sql("SELECT count(*) FROM mqextended.sessions WHERE owner_node=0 AND persistent=1") == '2'
+                # The incoming QoS 2 exchange stays open. A filter-only checkpoint
+                # must not read or rewrite that delivery while the table is locked.
+                eventually("EXISTS (SELECT FROM mqextended.deliveries WHERE phase='await_pubrel')")
+                with hold('LOCK mqextended.deliveries IN ACCESS EXCLUSIVE MODE; SELECT 1'):
+                    subscribe(pub, b'independent/#')
+                    saved_filter = "EXISTS (SELECT FROM mqextended.subscriptions WHERE topic_filter='independent/#')"
+                    eventually(saved_filter)
+                    send(pub, 0xa2, b'\x00\x02' + field(b'independent/#'))
+                    assert read(pub, 4) == b'\xb0\x02\x00\x02'
+                    eventually('NOT ' + saved_filter)
         # Reapplying the initial DDL must not reset the cursor or discard pending deliveries.
         sql(ddl)
         check()
@@ -563,7 +573,13 @@ def exercise(root):
             # Exercise CLOB and BLOB binds beyond Oracle 19c's standard
             # VARCHAR2/RAW limits, including a binary retained value.
             topics.append(b'page/' + b'x' * 4096)
+            with connect(a, b'discard') as old:
+                subscribe(old, b'page/#')
+                subscribe(old, b'trash')
+                send(old, 0xe0)
+                assert not old.recv(1)
             with connect(a, b'pages') as sub, connect(b, b'source', clean=True) as pub:
+                publish(pub, b'trash', b'unreferenced after reset')
                 for topic in topics:
                     subscribe(sub, b'filter/' + topic)
                     publish(pub, topic, bytes([0, 255]) + topic, retain=True)
@@ -574,8 +590,13 @@ def exercise(root):
             assert materialized(root) > saved, 'last broker did not persist MQTT rows on shutdown'
         # Reopen from MQTT rows, then recover any committed journal tail.
         with server(root, 1) as (a, current), connect(a, b'fresh', clean=True) as fresh:
-            parked = metric(current, 'mqx_db_parked_deliveries')
             reads = metric(current, 'mqx_db_demand_rows_total')
+            # Drop more than a page of parked deliveries without resuming
+            # them. All but one publication are still retained.
+            with connect(a, b'discard', clean=True) as old:
+                send(old, 0xe0)
+                assert not old.recv(1)
+            parked = metric(current, 'mqx_db_parked_deliveries')
             publish(fresh, b'filter/' + topics[-1], b'last filter')
             deadline = time.monotonic() + 8
             while metric(current, 'mqx_db_parked_deliveries') <= parked:
@@ -600,6 +621,17 @@ def exercise(root):
     with postgres(root) if ENGINE == 'postgresql' else contextlib.nullcontext(), \
             server(root, 3) as (c, _), connect(c, b'device', resume=True) as sub:
         receive(sub, b'data', b'before-db-stop')
+        with connect(c, b'discard', clean=False) as fresh:
+            subscribe(fresh, topics[0])
+            receive(fresh, topics[0], bytes([0, 255]) + topics[0], retained=True)
+        if ENGINE == 'postgresql':
+            end = time.monotonic() + 8
+            while subprocess.check_output([
+                binaries() / 'psql', '-h', root, '-U', 'mqx', '-d', 'postgres', '-XAt',
+                '-c', "SELECT count(*) FROM mqextended.messages WHERE topic='trash'",
+            ]).strip() != b'0':
+                assert time.monotonic() < end, 'deleted inbox still owns a publication'
+                time.sleep(.05)
 
 
 if __name__ == '__main__':
