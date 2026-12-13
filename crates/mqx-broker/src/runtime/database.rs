@@ -870,8 +870,7 @@ impl Worker {
         }
         // Check longer backlogs before dispatching their first page. A short
         // backlog is verified by the page length itself.
-        const PAGE: i64 = 64;
-        if remaining > PAGE {
+        if remaining > journal::PAGE {
             let actual = self
                 .client
                 .one(
@@ -886,8 +885,9 @@ impl Worker {
         }
         let mut fence = false;
         while remaining > 0 {
-            let rows = self.peer_page(end.pos, base, last).await?;
-            if rows.len() as i64 != remaining.min(PAGE) {
+            let expected = remaining.min(journal::PAGE);
+            let rows = self.peer_page(end.pos, base, last, expected).await?;
+            if rows.len() as i64 != expected {
                 return Err(Error::Gap(self.applied));
             }
             remaining -= rows.len() as i64;
@@ -898,16 +898,18 @@ impl Worker {
                 {
                     self.apply_local(batch).await?;
                 }
-                let owned;
-                let data: &[u8] = match &row {
-                    driver::Row::Postgres(pg) => pg.try_get(1)?,
-                    _ => {
-                        owned = row.data(1)?;
-                        &owned
-                    }
+                // The applied cursor pins the sealed prefix until this
+                // broker acknowledges it. Retrieve oversized entries singly.
+                let (entry, bytes) = match row.journal_entry(1)? {
+                    Some(entry) => entry,
+                    None => self
+                        .client
+                        .one("SELECT data FROM {db}journal WHERE pos=?", vec![Int(pos)])
+                        .await?
+                        .journal_entry(0)?
+                        .ok_or(Error::BadRow)?,
                 };
-                let entry = rmp_serde::from_slice(data)?;
-                self.usage.record(pos, 1, data.len());
+                self.usage.record(pos, 1, bytes);
                 fence |= matches!(&entry,Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
                 let applied = self.apply(pos, entry).await?;
                 fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());

@@ -436,6 +436,24 @@ def schema_lifecycle(root):
         with server(root, 1, mode='manual') as (a, first), server(root, 2, mode='manual') as (b, _):
             parallel_writers(a, b)
             assert first.wait(timeout=6) != 0
+        # More than one inline page's byte budget, interleaved with small
+        # entries. Restart from an unprojected tail rather than a warm cache.
+        large = b'\x00\xff' * (512 * 1024)
+        values = [large, b'one', large + b'2', b'three', large + b'4', large + b'5']
+        with server(root, 5, mode='manual') as (mqtt, writer), \
+                connect(mqtt, b'backlog') as sub, connect(mqtt, b'bulk', clean=True) as pub:
+            subscribe(sub, b'bulk')
+            send(sub, 0xe0)
+            assert not sub.recv(1)
+            with hold('SELECT 1 FROM mqextended.mqtt_state FOR UPDATE'):
+                for payload in values:
+                    publish(pub, b'bulk', payload)
+                writer.kill()
+                writer.wait(timeout=5)
+        with server(root, 6, mode='manual') as (mqtt, _), connect(mqtt, b'backlog', resume=True) as sub:
+            for payload in values:
+                receive(sub, b'bulk', payload)
+            ping(sub)
         # Lose a committed but unprojected command. A rejected restart must
         # not reserve a new node ID, add a lane or retire any other broker.
         with server(root, 4, mode='manual') as (mqtt, writer), connect(mqtt, b'gap', clean=True) as pub:
@@ -616,6 +634,10 @@ def exercise(root):
                 send(sub, 0xe0)
                 assert not sub.recv(1)
                 publish(pub, b'filter/' + topics[0], b'parked')
+                # Cross the delivery page boundary and the body byte budget.
+                large = b'\x00\xff' * (512 * 1024 + 1)
+                for topic in topics[1:]:
+                    publish(pub, b'filter/' + topic, large if topic == topics[64] else topic)
         if pg:
             assert materialized(root) > saved, 'last broker did not persist MQTT rows on shutdown'
         # Reopen from MQTT rows, then recover any committed journal tail.
@@ -635,6 +657,8 @@ def exercise(root):
             assert metric(current, 'mqx_db_demand_rows_total') == reads
             with connect(a, b'pages', resume=True) as sub:
                 receive(sub, b'filter/' + topics[0], b'parked')
+                for topic in topics[1:]:
+                    receive(sub, b'filter/' + topic, large if topic == topics[64] else topic)
                 receive(sub, b'filter/' + topics[-1], b'last filter')
                 subscribe(sub, b'page/#')
                 for topic in topics:

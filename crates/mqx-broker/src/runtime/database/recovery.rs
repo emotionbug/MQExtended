@@ -16,13 +16,32 @@ use crate::{
 use mqx_codec::{PacketId, QoS};
 use openssl::sha::sha256;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    iter::Peekable,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 type Digest = [u8; 32];
 const PAGE: usize = 128;
+
+// Do not buffer a whole page of large publications in the driver. An
+// individual publication larger than the budget is fetched on its own.
+fn next_keys(
+    items: &mut Peekable<impl Iterator<Item = (Digest, usize)>>,
+    keys: &mut Vec<Digest>,
+) -> bool {
+    keys.clear();
+    let mut bytes = 0;
+    while keys.len() < PAGE
+        && let Some(&(_, size)) = items.peek()
+        && (keys.is_empty() || bytes + size <= 1024 * 1024)
+    {
+        keys.push(items.next().unwrap().0);
+        bytes += size;
+    }
+    !keys.is_empty()
+}
 
 fn qos(n: i64) -> ResultDb<QoS> {
     match n {
@@ -101,52 +120,111 @@ impl Driver {
         .await
     }
 
+    fn payload_length(&self) -> &'static str {
+        match self {
+            Self::Postgres(_) => "octet_length(m.payload)::bigint",
+            Self::Mysql(_) => "OCTET_LENGTH(m.payload)",
+            Self::Oracle(_) => "DBMS_LOB.GETLENGTH(m.payload)",
+        }
+    }
+
+    // A page limit on the referencing table alone does not stop PostgreSQL
+    // from hashing all messages once per page. Keep the lookup correlated.
+    fn message_join(&self) -> &'static str {
+        match self {
+            Self::Postgres(_) => {
+                "LEFT JOIN LATERAL (SELECT * FROM {db}messages
+                WHERE message_key=r.message_key LIMIT 1) m ON true"
+            }
+            _ => "LEFT JOIN {db}messages m ON m.message_key=r.message_key",
+        }
+    }
+
+    // Clients arrive in primary-key order. Fetch only the selected inboxes:
+    // parked clients between them may have arbitrarily long offline queues.
     async fn packets(
         &mut self,
-        key: Digest,
-        mut count: usize,
-        mut add: impl FnMut(Packet<'_>) -> Result<(), ClusterError>,
+        mut clients: &mut [(Digest, usize)],
+        mut add: impl FnMut(&Digest, Packet<'_>) -> Result<(), ClusterError>,
     ) -> ResultDb<()> {
-        let mut last = -1;
-        while count != 0 {
-            let n = count.min(16);
-            // Oracle 19c requires distinct result names with FETCH FIRST.
-            let sql = format!("SELECT d.seq_no,d.queue_kind,d.packet_id,d.qos AS delivery_qos,d.phase,d.duplicate_flag,d.message_key,d.attributes AS delivery_attributes,
-                m.topic,m.qos,m.retain_flag,m.payload,m.attributes FROM {{db}}deliveries d
-                LEFT JOIN {{db}}messages m ON d.message_key=m.message_key
-                WHERE d.client_key=? AND d.seq_no>? ORDER BY d.seq_no {}", self.limit(n));
-            let rows = self.query(&sql, vec![Key(Some(key)), Int(last)]).await?;
+        let mut remaining: usize = clients.iter().map(|(_, count)| *count).sum();
+        let mut cursor = None;
+        let mut bodies = HashMap::new();
+        let mut refs = Vec::new();
+        let mut keys = Vec::new();
+        while remaining != 0 {
+            let n = remaining.min(PAGE);
+            let mut args: Vec<_> = clients.iter().map(|&(key, _)| Key(Some(key))).collect();
+            let markers = vec!["?"; args.len()].join(",");
+            let lower = match cursor {
+                Some((key, seq)) if clients[0].0 == key => {
+                    self.after_child("seq_no", key, seq, &mut args)
+                }
+                _ => String::new(),
+            };
+            let sql = format!("SELECT d.client_key,d.seq_no,d.queue_kind,d.packet_id,d.qos,d.phase,d.duplicate_flag,d.message_key,d.attributes,
+                (SELECT {} FROM {{db}}messages m WHERE m.message_key=d.message_key) AS payload_bytes
+                FROM {{db}}deliveries d WHERE client_key IN ({markers}) {lower} ORDER BY client_key,seq_no {}",
+                self.payload_length(), self.limit(n));
+            let mut rows = self.query(&sql, args).await?;
             if rows.len() != n {
                 return Err(Error::BadRow);
             }
-            for mut row in rows {
-                last = row.number(0)?;
-                let value = if let Some(bytes) = row.bytes(6)? {
-                    Some(message(
-                        &mut row,
-                        8,
-                        bytes.try_into().map_err(|_| Error::BadRow)?,
-                        None,
-                    )?)
-                } else {
-                    None
-                };
-                add(Packet {
-                    kind: &row.text(1)?,
-                    id: PacketId::new(row.number(2)?.try_into().map_err(|_| Error::BadRow)?),
-                    qos: qos(row.number(3)?)?,
-                    phase: &row.text(4)?,
-                    duplicate: row.number(5)? != 0,
-                    message: value,
-                    attributes: row.data(7)?,
-                })?;
+            // Shared fan-out references reuse one verified body. Bound the
+            // digest index independently of the number of packets restored.
+            if bodies.len() >= PAGE {
+                bodies.clear();
             }
-            count -= n;
+            let mut needed = BTreeMap::new();
+            for row in &mut rows {
+                let key = row
+                    .bytes(7)?
+                    .map(Digest::try_from)
+                    .transpose()
+                    .map_err(|_| Error::BadRow)?;
+                if let Some(key) = key
+                    && !bodies.contains_key(&key)
+                {
+                    needed.insert(key, row.number(9)?.try_into().map_err(|_| Error::BadRow)?);
+                }
+                refs.push(key);
+            }
+            let mut wanted = needed.into_iter().peekable();
+            while next_keys(&mut wanted, &mut keys) {
+                bodies.extend(self.publications(&keys).await?);
+            }
+            for (mut row, key) in rows.into_iter().zip(refs.drain(..)) {
+                let client = row.key(0)?;
+                if clients[0].0 != client {
+                    return Err(Error::BadRow);
+                }
+                cursor = Some((client, row.number(1)?));
+                let value = key
+                    .map(|k| bodies.get(&k).cloned().ok_or(Error::BadRow))
+                    .transpose()?;
+                add(
+                    &client,
+                    Packet {
+                        kind: &row.text(2)?,
+                        id: PacketId::new(row.number(3)?.try_into().map_err(|_| Error::BadRow)?),
+                        qos: qos(row.number(4)?)?,
+                        phase: &row.text(5)?,
+                        duplicate: row.number(6)? != 0,
+                        message: value,
+                        attributes: row.data(8)?,
+                    },
+                )?;
+                clients[0].1 -= 1;
+                if clients[0].1 == 0 {
+                    clients = &mut clients[1..];
+                }
+            }
+            remaining -= n;
         }
         Ok(())
     }
 
-    async fn publications(&mut self, keys: &[Digest]) -> ResultDb<Vec<Arc<Message>>> {
+    async fn publications(&mut self, keys: &[Digest]) -> ResultDb<Vec<(Digest, Arc<Message>)>> {
         let placeholders = vec!["?"; keys.len()].join(",");
         let sql = format!(
             "SELECT message_key,topic,qos,retain_flag,payload,attributes FROM {{db}}messages WHERE message_key IN ({placeholders})"
@@ -160,7 +238,7 @@ impl Driver {
         rows.into_iter()
             .map(|mut row| {
                 let key = row.key(0)?;
-                message(&mut row, 1, key, None)
+                Ok((key, message(&mut row, 1, key, None)?))
             })
             .collect()
     }
@@ -243,6 +321,7 @@ impl Driver {
                 break;
             }
             let mut clients = HashMap::with_capacity(rows.len());
+            let mut resident = Vec::new();
             let mut first = None;
             for mut row in rows {
                 let key = row.key(0)?;
@@ -263,14 +342,17 @@ impl Driver {
                 })?;
                 let count: usize = count.try_into().map_err(|_| Error::BadRow)?;
                 let parked = state.parked_rows(&client_id);
-                if parked == 0 {
-                    self.packets(key, count, |packet| state.load_packet(&client_id, packet))
-                        .await?;
+                if parked == 0 && count != 0 {
+                    resident.push((key, count));
                 } else if parked != count {
                     return Err(Error::BadRow);
                 }
                 clients.insert(key, client_id);
             }
+            self.packets(&mut resident, |key, packet| {
+                state.load_packet(&clients[key], packet)
+            })
+            .await?;
             self.load_filters(&mut state, &clients, first.unwrap(), after.unwrap())
                 .await?;
             if clients.len() < PAGE {
@@ -278,11 +360,8 @@ impl Driver {
             }
         }
         let mut system = Vec::new();
-        let length = match self {
-            Self::Postgres(_) => "octet_length(m.payload)::bigint",
-            Self::Mysql(_) => "OCTET_LENGTH(m.payload)",
-            Self::Oracle(_) => "DBMS_LOB.GETLENGTH(m.payload)",
-        };
+        let mut keys = Vec::new();
+        let length = self.payload_length();
         after = None;
         loop {
             // Limit the driving table before the join. In particular, don't
@@ -293,7 +372,7 @@ impl Driver {
             };
             let query = format!("SELECT r.topic_key,r.topic AS retained_topic,r.message_key,r.path_order,m.topic,m.qos,m.retain_flag,{length},m.attributes
                 FROM (SELECT topic_key,topic,message_key,path_order FROM {{db}}retained_messages {lower} ORDER BY topic_key {}) r
-                LEFT JOIN {{db}}messages m ON r.message_key=m.message_key ORDER BY r.topic_key", self.limit(PAGE));
+                {} ORDER BY r.topic_key", self.limit(PAGE), self.message_join());
             let rows = self.query(&query, args).await?;
             let more = rows.len() == PAGE;
             for mut row in rows {
@@ -302,7 +381,7 @@ impl Driver {
                 let length = row.number(7)?.try_into().map_err(|_| Error::BadRow)?;
                 let value = message(&mut row, 4, key, Some(length))?;
                 if topic.starts_with("$SYS/") {
-                    system.push(key);
+                    system.push((key, length));
                 }
                 let digest = row.key(0)?;
                 if digest != sha256(topic.as_bytes()) || topic != value.topic.as_ref() {
@@ -314,11 +393,11 @@ impl Driver {
             }
             // System publications can be renewed in place. Ordinary values
             // keep only their headers, even during recovery.
-            if !system.is_empty() {
-                for value in self.publications(&system).await? {
+            let mut wanted = system.drain(..).peekable();
+            while next_keys(&mut wanted, &mut keys) {
+                for (_, value) in self.publications(&keys).await? {
                     state.exchange_retained(value).ok_or(Error::BadRow)?;
                 }
-                system.clear();
             }
             if !more {
                 break;
@@ -362,9 +441,9 @@ impl Worker {
         let mut last = -1;
         while left != 0 {
             let n = left.min(PAGE);
-            let sql = format!("SELECT d.seq_no,d.queue_kind,d.message_key,m.topic,m.attributes FROM {{db}}deliveries d
-                LEFT JOIN {{db}}messages m ON d.message_key=m.message_key
-                WHERE d.client_key=? AND d.seq_no>? ORDER BY d.seq_no {}", self.client.limit(n));
+            let sql = format!("SELECT r.seq_no,r.queue_kind,r.message_key,m.topic,m.attributes FROM {{db}}deliveries r
+                {} WHERE r.client_key=? AND r.seq_no>? ORDER BY r.seq_no {}",
+                self.client.message_join(), self.client.limit(n));
             let rows = self
                 .client
                 .query(&sql, vec![Key(Some(key)), Int(last)])
@@ -410,7 +489,7 @@ impl Worker {
     async fn load_inbox(&mut self, id: &str, count: usize) -> ResultDb<()> {
         let mut prefix = Inbox::default();
         self.client
-            .packets(sha256(id.as_bytes()), count, |packet| {
+            .packets(&mut [(sha256(id.as_bytes()), count)], |_, packet| {
                 prefix.restore_packet(packet)
             })
             .await?;
@@ -426,19 +505,10 @@ impl Worker {
         let mut restore = Vec::with_capacity(reads.messages.len());
         let mut messages = std::mem::take(&mut reads.messages).into_iter().peekable();
         let mut keys = Vec::new();
-        while messages.peek().is_some() {
-            keys.clear();
-            let mut bytes = 0;
-            while keys.len() < PAGE
-                && let Some(&(_, size)) = messages.peek()
-                && (keys.is_empty() || bytes + size <= 1024 * 1024)
-            {
-                keys.push(messages.next().unwrap().0);
-                bytes += size;
-            }
+        while next_keys(&mut messages, &mut keys) {
             let loaded = self.client.publications(&keys).await?;
             let mut machine = self.view.machine.write().unwrap();
-            for value in loaded {
+            for (_, value) in loaded {
                 let header = machine
                     .state
                     .exchange_retained(value)

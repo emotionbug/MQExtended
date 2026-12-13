@@ -5,7 +5,7 @@
 //! the next round. A reader waits for writers already inside that step, then
 //! samples all tails in one snapshot. Later writers must pick a higher round.
 //! No write lock or database transaction survives into replay or socket I/O.
-use super::{Data, Driver, Error, Int, ResultDb, Token, Worker, driver::Row};
+use super::{Data, Driver, Entry, Error, Int, ResultDb, Token, Worker, driver::Row};
 use std::collections::VecDeque;
 use tokio_postgres::{
     Client, Statement,
@@ -13,6 +13,8 @@ use tokio_postgres::{
 };
 
 pub(super) const MAX_ENTRIES: usize = 32;
+pub(super) const PAGE: i64 = 64;
+const INLINE_BYTES: i64 = 4 * 1024 * 1024;
 const LANES: i64 = 64;
 const WIDTH: i64 = MAX_ENTRIES as i64;
 const ROUND: i64 = LANES * WIDTH;
@@ -159,6 +161,22 @@ impl Cut {
     }
 }
 
+impl Row {
+    // PostgreSQL exposes borrowed bytea, MySQL and Oracle own the buffer.
+    pub(super) fn journal_entry(&mut self, column: usize) -> ResultDb<Option<(Entry, usize)>> {
+        let owned;
+        let data: Option<&[u8]> = match self {
+            Self::Postgres(row) => row.try_get(column)?,
+            _ => {
+                owned = self.bytes(column)?;
+                owned.as_deref()
+            }
+        };
+        data.map(|data| Ok((rmp_serde::from_slice(data)?, data.len())))
+            .transpose()
+    }
+}
+
 impl Worker {
     fn lane(&self) -> i64 {
         self.id % LANES
@@ -278,21 +296,48 @@ impl Worker {
         Ok(cut)
     }
 
-    pub(super) async fn peer_page(&mut self, end: i64, base: i64, last: i64) -> ResultDb<Vec<Row>> {
+    pub(super) async fn peer_page(
+        &mut self,
+        end: i64,
+        base: i64,
+        last: i64,
+        expected: i64,
+    ) -> ResultDb<Vec<Row>> {
+        // Preserve the full position page for gap detection. A small page
+        // gets a larger per-entry allowance; a lone entry needs no second read.
+        let inline = if expected == 1 {
+            i64::MAX
+        } else {
+            INLINE_BYTES / expected
+        };
         if let Some((client, queries)) = self.postgres().await? {
             let rows = client
-                .query(&queries.page, &[&self.applied, &end, &base, &last])
+                .query(&queries.page, &[&self.applied, &end, &base, &last, &inline])
                 .await?;
             return Ok(rows.into_iter().map(Row::Postgres).collect());
         }
-        let sql = if matches!(self.client, Driver::Oracle(_)) {
-            "SELECT pos,data FROM {db}journal WHERE pos>? AND pos<=? AND (pos<=? OR pos>?) ORDER BY pos FETCH FIRST 64 ROWS ONLY"
+        let (sql, args) = if matches!(self.client, Driver::Oracle(_)) {
+            // Keep BLOBs out of CASE expressions on 19c. Page the PK before
+            // the lookup so a skipped BLOB never removes its position.
+            ("SELECT p.pos,j.data FROM (
+                SELECT pos FROM {db}journal WHERE pos>? AND pos<=? AND (pos<=? OR pos>?)
+                ORDER BY pos FETCH FIRST 64 ROWS ONLY
+             ) p LEFT JOIN {db}journal j ON j.pos=p.pos AND DBMS_LOB.GETLENGTH(j.data)<=? ORDER BY p.pos",
+             vec![Int(self.applied), Int(end), Int(base), Int(last), Int(inline)])
         } else {
-            "SELECT pos,data FROM {db}journal WHERE pos>? AND pos<=? AND (pos<=? OR pos>?) ORDER BY pos LIMIT 64"
+            (
+                "SELECT pos,CASE WHEN OCTET_LENGTH(data)<=? THEN data END AS body FROM {db}journal
+             WHERE pos>? AND pos<=? AND (pos<=? OR pos>?) ORDER BY pos LIMIT 64",
+                vec![
+                    Int(inline),
+                    Int(self.applied),
+                    Int(end),
+                    Int(base),
+                    Int(last),
+                ],
+            )
         };
-        self.client
-            .query(sql, vec![Int(self.applied), Int(end), Int(base), Int(last)])
-            .await
+        self.client.query(sql, args).await
     }
 
     // MySQL and Oracle must take the lane lock in a separate statement,
@@ -404,7 +449,8 @@ impl PgQueries {
             client.prepare("SELECT max(pos),sum(written)::bigint FROM (
                 SELECT pos,written FROM mqextended.head UNION ALL SELECT pos,written FROM mqextended.journal_lanes
             ) AS tails"),
-            client.prepare("SELECT pos,data FROM mqextended.journal WHERE pos>$1 AND pos<=$2 AND (pos<=$3 OR pos>$4) ORDER BY pos LIMIT 64"),
+            client.prepare("SELECT pos,CASE WHEN octet_length(data)<=$5::bigint THEN data END AS body
+                FROM mqextended.journal WHERE pos>$1 AND pos<=$2 AND (pos<=$3 OR pos>$4) ORDER BY pos LIMIT 64"),
             client.prepare("SELECT lane FROM mqextended.journal_lanes WHERE lane=$1 FOR UPDATE"),
             client.prepare_typed("WITH tip AS (
                 SELECT greatest(pos, (SELECT max(pos) FROM mqextended.journal_lanes)) AS last_pos FROM mqextended.head
