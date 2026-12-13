@@ -4,7 +4,7 @@
 
 ## 리스너 설정
 
-다음 예처럼 플러그인을 사용하는 TLS 리스너를 설정하세요.
+`mqext_kms.so`는 일반 빌드에만 있습니다. **MQTT 클라이언트 로그인**에 서명하는 기능입니다. [DB 연결](../operate/cluster.md#aws)이나 [로컬 저장소 암호화](../operate/storage-encryption.md)와 다릅니다. 다음 TLS 리스너를 저장 설정과 합치세요.
 
 ```json
 {

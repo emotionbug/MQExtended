@@ -6,29 +6,39 @@
 
 각 바인딩에는 `configuration_name` 하나, 정확한 DNS 호스트 이름, ACM 형식의 로컬 서버 인증서 ARN을 지정합니다. ARN은 운영자가 인증서 및 키 파일에 붙이는 레이블입니다. MQExtended는 이 ARN을 AWS에서 조회하지 않습니다. 설치하는 리프 인증서는 현재 유효해야 하고 확장 키 용도에 `serverAuth`가 있어야 하며 SAN이 해당 호스트 이름과 일치해야 합니다. 클라이언트가 신뢰하는 인증서를 사용하세요. 도메인에 서비스를 제공하는 모든 노드에는 동등한 바인딩과 TLS 자료가 필요합니다.
 
+### HTTPS
+
 SigV4를 사용하는 HTTPS의 경우 `iot.json`에 `https_domains`를 추가하세요. 이는 IoT Data API(`iotdata`)용 추가 TCP 소켓이며, 제어 플레인, 자격 증명 공급자, 사용자 지정 권한 부여자(custom authorizer)용 엔드포인트가 아닙니다. 상대 경로는 `iot.json`을 기준으로 해석합니다.
 
 ```json
-"https_domains": [
-  {
-    "configuration_name": "data",
-    "bind": "127.0.0.1:9443",
-    "authority": "data.example.test:9443",
-    "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/data-cert",
-    "certfile": "data.pem",
-    "keyfile": "data.key"
-  }
-]
+{
+  "https_domains": [
+    {
+      "configuration_name": "data",
+      "bind": "127.0.0.1:9443",
+      "authority": "data.example.test:9443",
+      "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/data-cert",
+      "certfile": "data.pem",
+      "keyfile": "data.key"
+    }
+  ]
+}
 ```
 
-SigV4를 사용하는 WSS의 경우 브로커의 주 설정 JSON에서 [SigV4 기반 MQTT over WebSocket](websocket-sigv4.md) 전용 디바이스 리스너에 도메인 객체를 추가하세요. 서명에 사용하는 `aws_iot_websocket`의 호스트 이름은 `domain_name`과 같아야 하며, 클라이언트가 기본값이 아닌 포트까지 서명하는 경우 해당 포트도 포함해야 합니다. X.509를 사용하는 순수 MQTT의 경우 `require_certificate: true`와 `aws_iot_certificate: true`를 지정한 TCP MQTT 리스너에 같은 객체를 추가하세요. 디바이스 CA를 구성하고 등록된 디바이스 인증서를 사용하세요. 이 도메인에서는 부트스트랩 인증서를 허용하지 않습니다.
+### MQTT와 WebSocket
+
+[전용 WSS 리스너](websocket-sigv4.md)에 다음 항목을 추가하세요. `iot.json`이 아닌 **브로커 JSON**입니다. `aws_iot_websocket`의 호스트 이름이 `domain_name`과 같아야 합니다. 기본 포트가 아니면 서명할 호스트에 포트를 넣되 `domain_name`에는 넣지 않습니다.
+
+X.509 MQTT는 `require_certificate: true`와 `aws_iot_certificate: true`인 TCP MQTT 리스너에 같은 항목을 추가합니다. 디바이스 CA와 등록된 디바이스 인증서를 사용하세요. 이 도메인에는 초기 등록용 인증서로 접속할 수 없습니다.
 
 ```json
-"tls_version": "tlsv1.3",
-"aws_iot_domain": {
-  "configuration_name": "devices",
-  "domain_name": "devices.example.test",
-  "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/devices-cert"
+{
+  "tls_version": "tlsv1.3",
+  "aws_iot_domain": {
+    "configuration_name": "devices",
+    "domain_name": "devices.example.test",
+    "server_certificate_arn": "arn:aws:acm:us-east-1:123456789012:certificate/devices-cert"
+  }
 }
 ```
 

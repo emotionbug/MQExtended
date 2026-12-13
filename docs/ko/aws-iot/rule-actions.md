@@ -33,29 +33,31 @@
 
 [로컬에서 실행해 보기](endpoint.md#로컬에서-실행해-보기)의 루프백 HTTPS 예제에 있는 `aws_local`로 테스트 규칙을 제출하세요.
 
-로컬에서 테스트하려면 포트 9444에서 `POST /events`를 받는 HTTPS 웹훅을 실행하고, 포트 9445에서 SQS 호환 HTTPS 테스트 서버를 실행하세요. `iot.json`에 다음 항목을 추가한 뒤 재시작하세요.
+로컬에서 테스트하려면 9444에서 `POST /events`를 받는 HTTPS 웹훅, 9445에서 SQS 호환 HTTPS 테스트 서버를 실행합니다. 다음 객체를 `iot.json`에 합치고 재시작하세요.
 
 ```json
-"connectors": {
-  "bindings": [
-    {
-      "service": "http",
-      "url": "https://127.0.0.1:9444/events",
-      "ca_file": "/path/to/webhook-ca.pem"
-    },
-    {
-      "service": "sqs",
-      "role_arn": "arn:aws:iam::123456789012:role/MqxRule",
-      "region": "us-east-1",
-      "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/demo",
-      "credentials": {
-        "access_key_id": "MQXSQSFIXTURE",
-        "secret_access_key": "local-sqs-fixture-only-secret"
+{
+  "connectors": {
+    "bindings": [
+      {
+        "service": "http",
+        "url": "https://127.0.0.1:9444/events",
+        "ca_file": "/path/to/webhook-ca.pem"
       },
-      "connect_loopback": "127.0.0.1:9445",
-      "ca_file": "/path/to/sqs-fixture-ca.pem"
-    }
-  ]
+      {
+        "service": "sqs",
+        "role_arn": "arn:aws:iam::123456789012:role/MqxRule",
+        "region": "us-east-1",
+        "queue_url": "https://sqs.us-east-1.amazonaws.com/123456789012/demo",
+        "credentials": {
+          "access_key_id": "MQXSQSFIXTURE",
+          "secret_access_key": "local-sqs-fixture-only-secret"
+        },
+        "connect_loopback": "127.0.0.1:9445",
+        "ca_file": "/path/to/sqs-fixture-ca.pem"
+      }
+    ]
+  }
 }
 ```
 

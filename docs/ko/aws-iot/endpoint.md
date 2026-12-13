@@ -51,7 +51,7 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
 브로커의 주 설정 파일을 만들고 브로커를 시작하세요.
 
 ```sh
-printf '{"aws_iot_config":"%s/iot.json"}\n' "$PWD" > broker.json
+printf '{"standalone":true,"aws_iot_config":"%s/iot.json"}\n' "$PWD" > broker.json
 mqextended -c broker.json
 ```
 
@@ -87,7 +87,7 @@ aws_local iot-data publish --topic demo/events --payload fileb://payload
 
 [SigV4 기반 MQTT over WebSocket](websocket-sigv4.md)은 이 REST 리스너가 아니라 전용 디바이스 리스너에 설정하세요.
 
-인바운드 인증에는 기존 AWS 키가 아닌 전용 로컬 키를 사용하세요. IoT JSON과 개인 키는 브로커 운영자와 실행 사용자만 읽을 수 있게 하세요. 키에 세션 토큰을 요구하려면 자격 증명에 `"session_token": "..."`을 추가하고 클라이언트에 `AWS_SESSION_TOKEN`을 설정하세요. 브로커와 클라이언트의 시스템 시계를 동기화하세요. 자격 증명, 인증서 및 리스너를 변경하려면 재시작해야 합니다. SIGHUP으로는 `iot.json`을 다시 읽지 않습니다. 클러스터에서는 모든 노드에 같은 리전과 계정을 설정하세요. 보호되는 MQTT 리스너를 명시적으로 지정하고 Raft 상태도 보호하세요.
+인바운드 인증에는 기존 AWS 키 대신 전용 로컬 키를 사용하세요. IoT JSON과 개인 키는 운영자와 브로커 계정만 읽도록 합니다. 세션 토큰을 요구하려면 해당 키에 `"session_token": "..."`을 추가하고 클라이언트에서 `AWS_SESSION_TOKEN`을 지정합니다. 양쪽의 시간을 동기화하세요. 자격 증명·인증서·리스너 변경 시 재시작합니다. SIGHUP은 `iot.json`을 다시 읽지 않습니다. 모든 노드에서 계정과 리전을 맞추고 MQTT 리스너와 공유 DB도 보호하세요.
 
 권한 항목(grant)에는 대소문자까지 정확히 일치하는 액션과 정확한 로컬 ARN을 지정합니다. ARN 대신 `"*"`를 지정하면 해당 **하나의** 액션에 대해 모든 리소스가 허용됩니다. ARN 안의 `*`는 패턴이 아니라 문자 그대로 해석합니다. 모델에 정의된 리소스가 없는 컬렉션 요청에는 `"resource": "*"`가 필요합니다. `AddThingToBillingGroup`, `RemoveThingFromBillingGroup`, 그리고 `billingGroupName`을 포함한 `CreateThing`은 사물과 결제 그룹 **양쪽**에 액션이 허용되어야 합니다. 사물에 대한 권한 항목만으로는 부족합니다. 로컬에서 관리하는 IoT 정책도 적용해야 하는 자격 증명에는 `policy_target`으로 정책이 연결된 로컬 인증서 또는 사물 그룹의 정확한 ARN을 지정하세요. 정적 권한 항목과 연결된 정책이 모두 요청을 허용해야 합니다. 정책 관리와 규칙 생성에는 각각 범위를 좁게 제한한 별도의 자격 증명을 사용하세요. 규칙은 호출자에게 직접 부여된 토픽 권한과 별개로 다른 MQTT 토픽을 읽고 결과를 발행할 수 있습니다.
 
@@ -97,24 +97,34 @@ aws_local iot-data publish --topic demo/events --payload fileb://payload
 
 디바이스 인증서를 발급하려면 선택 항목인 `"ca": {"certfile": "device-ca.pem", "keyfile": "device-ca.key"}`를 설정하세요. 이 서명자와 HTTPS 서버 키 쌍을 분리하세요. `CreateKeysAndCertificate`는 인증된 HTTPS를 통해 개인 키를 한 번만 반환하므로 응답을 안전하게 저장하세요. 생성된 개인 키는 브로커 상태에 포함되지 않습니다. 엔드포인트는 실행 중이거나 큐에 대기 중인 인증서 작업을 한 번에 최대 4개까지 허용합니다. 이를 초과하는 작업에는 HTTP 429를 반환합니다.
 
-이 예제는 아웃바운드 통합과 [X.509 자격 증명 공급자](credentials-provider.md)를 설정하지 않으므로 AWS나 다른 서비스에 호출을 보내지 않습니다. `providers`의 선택적 서비스 어댑터는 고정 TLS 오리진과 리전, 별도의 아웃바운드 자격 증명, 명시적 작업 및 계정 권한 항목을 바인딩합니다. 로컬 키에도 정확한 공급자 액션과 `"resource": "*"`가 필요합니다. 공급자나 [규칙 액션](rule-actions.md)의 바인딩을 실제 서비스로 지정하면 해당 서비스의 일반적인 인가, 데이터 처리 및 요금 청구 방식이 적용됩니다.
+로컬 예제에서는 외부 호출이 없습니다. 서비스 어댑터, [규칙 액션](rule-actions.md)이나 [X.509 자격 증명 공급자](credentials-provider.md)를 실제 서비스에 연결하면 해당 권한과 요금이 적용됩니다.
 
-예를 들어 다음 `iot.json` 항목으로 로컬 계정은 하나의 TLS 테스트 서버를 통해 무선 디바이스를 나열할 수 있습니다. 인바운드 키에는 여전히 `{"action":"iotwireless:ListWirelessDevices","resource":"*"}`가 필요합니다. 테스트 서버의 자격 증명은 그 키와 별개입니다.
+## IoT Wireless 요청 전달
+
+로컬 HTTPS 테스트 서버의 포트가 9446이라면 다음과 같이 설정합니다.
+
+1. 인바운드 키의 `allow` 배열에 `{"action":"iotwireless:ListWirelessDevices","resource":"*"}`를 추가합니다.
+2. 서버 CA를 `iot.json` 옆에 `wireless-fixture-ca.pem`으로 저장합니다. 서버 인증서가 `127.0.0.1`에 유효해야 합니다.
+3. 다음 객체를 `iot.json`에 합칩니다. `operations`와 `account_grants` 모두 `iotwireless:`를 포함한 전체 액션 이름을 씁니다. 아래 자격 증명은 인바운드 키가 아니라 테스트 서버용입니다.
 
 ```json
-"providers": {
-  "wireless": {
-    "origin": "https://127.0.0.1:9446",
-    "region": "us-east-1",
-    "ca_file": "wireless-fixture-ca.pem",
-    "credentials": {"access_key_id": "FIXTUREONLY", "secret_access_key": "fixture-only-not-an-aws-key"},
-    "operations": ["ListWirelessDevices"],
-    "account_grants": {"123456789012": ["ListWirelessDevices"]}
+{
+  "providers": {
+    "wireless": {
+      "origin": "https://127.0.0.1:9446",
+      "region": "us-east-1",
+      "ca_file": "wireless-fixture-ca.pem",
+      "credentials": {"access_key_id": "FIXTUREONLY", "secret_access_key": "fixture-only-not-an-aws-key"},
+      "operations": ["iotwireless:ListWirelessDevices"],
+      "account_grants": {"123456789012": ["iotwireless:ListWirelessDevices"]}
+    }
   }
 }
 ```
 
-Device Advisor에는 `device_advisor`와 인바운드 `iotdeviceadvisor:` 권한 항목을 사용하세요. 무선 네트워크, 테스트 스위트 및 해당 데이터는 업스트림이 관리합니다. MQExtended는 LoRaWAN 네트워크를 만들거나 AWS 인증 테스트를 로컬에서 실행하지 않습니다. 공급자 자격 증명은 `iot.json`에서 읽으므로 이 파일을 외부에 공개하지 마세요. 업스트림 자격 증명에 실제 리소스 변경을 허용해야 하는 경우에만 쓰기 작업을 활성화하세요.
+재시작 전에 `mqextended --test-config -c broker.json`을 실행하세요. 테스트 서버를 실행하고 `aws_local iotwireless list-wireless-devices`로 호출합니다. 브로커가 외부 서비스의 자격 증명을 직접 읽으므로 `iot.json`을 보호하세요.
+
+Device Advisor라면 `device_advisor`와 `iotdeviceadvisor:` 액션으로 바꿉니다. 무선 네트워크나 인증 시험과 그 데이터는 연결한 서비스가 관리합니다.
 
 ## 호환성 한계
 
@@ -126,6 +136,6 @@ REST 리스너는 헤더 기반 SigV4를 사용하는 TLS상의 HTTP/1.1을 받�
 
 botocore 1.44.13을 기준으로 네이티브 라우터는 `iot` 작업 **272개 중 136개**, `iot-data` 작업 **11개 중 11개**, `iot-jobs-data` 작업 **5개 중 4개**의 HTTP 메서드, 경로, 작업 및 서명 서비스를 일치시킵니다. 일치하지 않는 Jobs Data 작업은 `StartCommandExecution`입니다. 이 수치는 라우트 개수이며 종단 간 호환성 비율이 아닙니다. 라우트가 일치해도 지원하지 않는 필드는 거부할 수 있습니다. `iot` 작업의 전체 개수에는 Device Management와 Device Defender가 포함됩니다. 엔드포인트는 결제 그룹 멤버십과 [JITP](certificate-authorities.md#자동-프로비저닝-jitp)를 지원하지만, IoT 제어 영역을 통한 계정 간 인증서 소유권 이전이나 스토리지 암호화 키 변경은 지원하지 않습니다.
 
-운영자는 이 라우트와 별개로 브로커 JSON 설정에서 [AWS KMS 스토리지 암호화](../operate/storage-encryption.md)를 설정할 수 있습니다.
+단독 파일 저장은 `iot.json`이 아닌 브로커 JSON에 [KMS 암호화](../operate/storage-encryption.md)를 설정합니다. SQL은 DB 서비스에서 암호화합니다.
 
 서비스 범위는 [AWS IoT Core 가이드](https://docs.aws.amazon.com/iot/latest/developerguide/what-is-aws-iot.html), 요청 형식은 [IoT API 참조](https://docs.aws.amazon.com/iot/latest/apireference/Welcome.html), 액션과 리소스의 조합은 [서비스 인가 참조](https://docs.aws.amazon.com/service-authorization/latest/reference/list_iot.html)를 확인하세요. `iot` SDK에는 다른 제품의 API도 포함됩니다. 이 엔드포인트는 Device Defender 감사, 플릿 인덱싱, 소프트웨어 패키지 카탈로그 및 OTA 관리를 제공하지 않습니다. 또한 AWS 계정, ACM 인증서, VPC 인터페이스 또는 DNS도 관리하지 않습니다. 호환되는 작업은 SDK에서 동작하고 문서에 명시된 로컬 제한을 적용해야 합니다. 메서드나 토픽 이름이 일치하는 것만으로는 호환성이 성립하지 않습니다.

@@ -1,59 +1,47 @@
 # MQExtended
 
-MQExtended는 Mosquitto 자리에 그대로 넣어 쓸 수 있는 MQTT 브로커입니다. 여러 대를 함께 실행하면 한 대가 멈춰도 서비스가 계속됩니다.
+MQExtended는 Rust로 만든 MQTT 브로커입니다. MQTT 3.1, 3.1.1, 5 클라이언트에서 [Mosquitto 2.1.4와 같은 동작](docs/ko/reference/mosquitto-compatibility.md)을 목표로 합니다. 설정은 JSON으로 작성하며 Mosquitto 비밀번호 파일과 ACL 파일을 그대로 읽습니다.
 
-[English](README.md)
+[한국어 문서](docs/ko/README.md) · [English](README.md)
 
-## 왜 쓰나요
+기본 구성은 **브로커 여러 대가 쓰기 가능한 SQL 데이터베이스 하나를 공유하는 방식**입니다. 한 대부터 시작해 같은 주소 뒤에 브로커를 추가할 수 있습니다. 한 대가 중단되면 클라이언트는 다른 브로커에 다시 연결해 영속 세션을 이어갑니다. PostgreSQL, MySQL, MariaDB, Oracle을 지원합니다. SQL 없이 한 대만 실행하려면 `standalone`을 `true`로 설정하세요.
 
-- **클라이언트를 바꾸지 않습니다.** Mosquitto 2.1.4와 같게 동작하므로 기기와 앱이 그대로 접속합니다. 몇 가지 [다른 점](docs/ko/reference/mosquitto-compatibility.md)은 문서에 적어 두었습니다.
-- **Mosquitto 파일을 그대로 씁니다.** 비밀번호 파일, ACL 파일, Dynamic Security 파일, `mosquitto.db`를 읽습니다. 브로커 설정만 `mosquitto.conf`에서 [JSON 파일](docs/ko/operate/configuration.md)로 옮기면 됩니다.
-- **한 대가 멈춰도 됩니다.** 브로커 세 대를 주소 하나 뒤에 두세요. 클라이언트는 어느 브로커에나 접속할 수 있습니다. 한 대가 멈춰도 세션, 구독, retained 메시지, 쌓여 있던 메시지는 그대로 남습니다. [클러스터](docs/ko/operate/cluster.md)를 참고하세요.
-- **브로커 기본 기능을 갖췄습니다.** TCP, TLS, WebSocket, Unix 소켓으로 MQTT 3.1, 3.1.1, 5를 지원합니다. 브리지, 영속화, `$SYS` 토픽도 있고, Mosquitto에서 많이 쓰는 [인증 플러그인](docs/ko/security/auth-plugins.md)도 들어 있습니다.
-- **운영에 필요한 것이 들어 있습니다.** Prometheus 메트릭, 상태 확인, 한 대씩 진행하는 [업그레이드](docs/ko/operate/upgrades.md), Kubernetes용 Helm 차트를 제공합니다.
-- **AWS 연동은 켤 때만 동작합니다.** [AWS KMS 키로 서명한 토큰](docs/ko/security/kms-signed-connect.md)으로 로그인하거나, AWS IoT SDK와 기기에 [AWS IoT API](docs/ko/aws-iot/README.md) 일부를 제공할 수 있습니다.
+## DB 없이 실행해 보기
 
-## 실행해 보기
-
-Rust, C 컴파일러, `make`, `pkg-config`, OpenSSL 3 헤더가 필요합니다. Debian이나 Ubuntu에서는 `build-essential`, `pkg-config`, `libssl-dev`를 설치하세요.
+일반 사용자로 실행합니다. [Linux 배포 파일](docs/ko/install/linux.md)이 있으면 빌드 대신 그 안의 `bin/mqextended`를 사용하세요. 직접 빌드하려면 [도구를 설치](docs/ko/contributing/development.md#빌드-도구)하고 저장소 루트에서 실행합니다.
 
 ```sh
-cargo build --release -p mqx-server
-cat > mqx.json <<'EOF'
-{
-  "listeners": [
-    {"port": 1883, "host": "127.0.0.1", "listener_allow_anonymous": true}
-  ]
-}
-EOF
-target/release/mqextended -c mqx.json
+cargo build --locked -p mqx-server
+printf '%s\n' '{"standalone":true}' > mqx.json
+target/debug/mqextended --test-config -c mqx.json
+target/debug/mqextended -c mqx.json
 ```
 
-다른 터미널에서 Mosquitto 클라이언트로 구독하고 발행해 보세요.
+리스너를 지정하지 않으면 로컬에서만 익명 MQTT(1883)와 HTTP API(9883)가 열립니다. 이 예제는 데이터를 메모리에만 저장합니다.
+
+다른 터미널에서 `curl`과 `mosquitto-clients`로 확인합니다. Retained 메시지로 발행하면 발행이 끝난 뒤에 구독해도 받을 수 있습니다.
 
 ```sh
-mosquitto_sub -t hello &
-mosquitto_pub -t hello -m world
+curl -fsS http://127.0.0.1:9883/api/v1/mqx/ready
+mosquitto_pub -h 127.0.0.1 -t demo/hello -q 1 -r -m world
+mosquitto_sub -h 127.0.0.1 -t demo/hello -C 1 -W 5
 ```
 
-이 설정은 내 컴퓨터에서 오는 접속만 받고 비밀번호를 묻지 않습니다. 실제 서비스에는 쓰지 마세요.
+`ready`, `world`가 차례대로 나오면 성공입니다. Ctrl+C로 브로커를 종료하면 메시지도 사라집니다.
 
-## 다음 단계
+## 배포하기
 
-| 하고 싶은 일 | 읽을 문서 |
+| 작업 | 안내 |
 | --- | --- |
-| 서버에 설치하기 | [Linux에 설치](docs/ko/install/linux.md) |
-| Kubernetes에서 클러스터 실행하기 | [Kubernetes에 설치](docs/ko/install/kubernetes.md) |
-| 쓰던 Mosquitto를 바꾸기 | [Mosquitto에서 마이그레이션](docs/ko/install/migrate-from-mosquitto.md) |
-| 설정 항목 찾기 | [MQExtended 브로커 설정](docs/ko/operate/configuration.md) |
-| 새 버전으로 올리기 | [업그레이드](docs/ko/operate/upgrades.md) |
-| 서비스 전에 성능 확인하기 | [성능](docs/ko/operate/performance.md) |
-| 전체 문서 보기 | [MQExtended 문서](docs/ko/README.md) |
+| SQL과 로컬 저장소 중 선택 | [운영 방식](docs/ko/overview.md) |
+| 서버나 구형 Linux 장비에 설치 | [Linux와 systemd](docs/ko/install/linux.md) |
+| Kubernetes 또는 EKS에 설치 | [Helm](docs/ko/install/kubernetes.md) |
+| DB 연결 및 RDS IAM 인증 | [DB 설정](docs/ko/operate/cluster.md) |
+| DBA에게 설치 SQL과 권한 전달 | [스키마와 테이블](docs/ko/reference/database.md) |
+| 기존 Mosquitto 클라이언트와 데이터 유지 | [이전 절차](docs/ko/install/migrate-from-mosquitto.md) |
 
-## 개발
+설정, 모니터링, 업그레이드, AWS IoT와 개발 방법은 [문서 목차](docs/ko/README.md)에서 확인하세요.
 
-```sh
-cargo test --workspace
-```
+## 라이선스
 
-실제 Mosquitto와 비교하는 테스트는 따로 준비가 필요해서 기본으로는 건너뜁니다. [테스트](docs/ko/contributing/testing.md#차등-테스트)를 참고하세요.
+MQExtended 자체 코드는 [MIT 라이선스](LICENSE)입니다. 상업적으로 사용할 수 있습니다. 재배포할 때는 라이선스와 [외부 구성 요소 고지](THIRD-PARTY-NOTICES)를 포함하세요.

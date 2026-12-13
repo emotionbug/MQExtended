@@ -1,64 +1,89 @@
-# 모니터링
+# 브로커 모니터링
 
-MQExtended는 Mosquitto의 `$SYS` 토픽, MQTT 브로커 제어 API, HTTP API와 함께 클러스터 상태 엔드포인트와 Prometheus 메트릭을 제공합니다.
+새 연결을 보낼 때는 준비 상태를, 프로세스 재시작을 판단할 때는 생존 상태를 봅니다. HTTP 검사만으로 MQTT 발행과 권한까지 확인할 수는 없습니다. 구독자에게 메시지가 도착하는지도 확인하세요.
+
+## HTTP API
+
+리스너를 지정하지 않으면 `127.0.0.1:9883`에 로컬 API가 열립니다. 직접 지정할 때는 `http_api`도 넣어야 합니다. [Linux 예제](../../../packaging/linux/mqextended.json)에는 MQTT만 있고, [Helm](../install/kubernetes.md#설치와-확인)은 상태 확인용 리스너에서 준비·생존 경로만 허용합니다.
+
+Linux 예제에 진단용 리스너를 추가하는 예입니다. 기존 설치라면 MQTT 인증과 저장 설정을 유지한 채 `http_api` 항목만 추가하세요.
+
+```json
+{
+  "per_listener_settings": true,
+  "listeners": [
+    {"port": 1883, "host": "127.0.0.1", "listener_allow_anonymous": true},
+    {"port": 9883, "host": "127.0.0.1", "protocol": "http_api", "listener_allow_anonymous": true}
+  ]
+}
+```
+
+익명 진단은 루프백에서만 허용하세요. HTTP 리스너 외에 MQTT나 WebSocket 리스너가 하나 이상 필요합니다. 목록을 변경한 후에는 재시작하세요. HTTP 포트 바인딩에 실패해도 MQTT는 시작할 수 있으므로 별도로 확인합니다.
+
+```sh
+curl -fsS http://127.0.0.1:9883/api/v1/mqx/live
+curl -fsS http://127.0.0.1:9883/api/v1/mqx/ready
+curl -fsS http://127.0.0.1:9883/api/v1/mqx/cluster
+curl -fsS http://127.0.0.1:9883/metrics
+```
+
+| GET 경로 | 응답 |
+| --- | --- |
+| `/api/v1/mqx/live` | 로컬 처리 루프와 브로커가 응답하면 `200 live`, 아니면 503 |
+| `/api/v1/mqx/ready` | 새 작업을 받을 수 있으면 `200 ready`. [메모리 부족](configuration.md#메모리-사용량-제어), [저널 한도](configuration.md#용량과-전달-제한), DB 임대 상실 시 503 |
+| `/api/v1/mqx/cluster` | [모드와 버전, DB 상태](#클러스터-상태) |
+| `/metrics` | [Prometheus 지표](#prometheus-지표) |
+| `/api/v1/version` | Mosquitto 호환 버전 |
+| `/api/v1/listeners` | 시작 순서에 따른 리스너와 현재 익명 접근 설정 |
+| `/api/v1/systree` | 현재 `$SYS` 트리의 JSON |
+
+GET만 지원합니다. `http_dir`을 지정하면 다른 경로는 정적 파일을 제공할 수 있습니다. 원격 접근은 `certfile`, `keyfile`로 HTTPS를 켜고 `password_file`과 HTTP Basic 인증을 사용하세요. 자격 증명이 없으면 익명 접근이 허용되어야 합니다. ACL을 쓴다면 맨 앞 슬래시를 포함한 각 경로에 `read` 권한을 줍니다.
+
+헤더 읽기와 요청 처리의 제한 시간은 각각 20초입니다. 응답 쓰기가 20초간 진행되지 않아도 종료합니다. 상태 확인은 더 짧게 설정하세요.
+
+## 클러스터 상태
+
+`mode`는 `standalone` 또는 `shared_database`입니다. `mqx_version`은 MQExtended 버전입니다. SQL 모드에서는 한 대도 `shared_database`로 표시되고 다음 필드가 추가됩니다.
+
+| 필드 | 의미 |
+| --- | --- |
+| `node_id` | 요청을 받은 브로커 ID |
+| `connected` | 이 브로커의 DB 임대가 유효한지 여부 |
+| `applied_index` | 이 브로커가 적용한 마지막 저널 위치. MQTT 테이블에 반영한 위치와 다를 수 있음 |
+
+위치는 연속된 숫자가 아닙니다. 차이를 미처리 메시지 건수로 해석하지 마세요. [SQL 조회 예제](../reference/database.md#mqtt-데이터-조회)에서 테이블에 반영되지 않은 항목 수를 확인할 수 있습니다.
+
+## Prometheus 지표
+
+브로커별로 수집합니다. 프로세스가 지표를 내보내기 전에 종료될 수도 있으므로 수집 실패도 경보 대상으로 두세요. 공유 상태는 노드별 값을 합산하지 않습니다.
+
+| 확인 항목 | 지표 |
+| --- | --- |
+| DB 연결과 적용 위치 | `mqx_db_connected`, `mqx_db_apply_index` |
+| 쓰기 지연 | 일괄 처리 대기 `mqx_db_proposal_queue_seconds`와 처리 시간 `mqx_db_proposal_duration_seconds` 비교. DB 잠금과 커밋 지연은 별도로 확인 |
+| 트래픽 | `mqx_connections`, `mqx_messages_received_total`, `mqx_messages_sent_total`, `mqx_bytes_received_total`, `mqx_bytes_sent_total`의 변화량 |
+| 저장 건수 | `mqx_sessions`, `mqx_subscriptions`, `mqx_shared_subscriptions`, `mqx_retained_messages` |
+| 한도 사용량 | `mqx_retained_bytes`, `mqx_queued_messages`, `mqx_queued_bytes`. 크기는 본문 기준이며 RSS나 DB 파일 크기가 아님 |
+| 정리 | `mqx_sessions_expired_total`, 주기적으로 지운 `mqx_retained_expired_total`, 이 노드가 지운 저널 행 `mqx_db_journal_pruned_total` |
+| DB 적체 | `mqx_db_journal_entries`, `mqx_db_journal_bytes`, 가장 느린 노드가 아직 적용하지 못한 `mqx_db_journal_lag_entries`, 신규 작업 중단 여부 `mqx_db_journal_pressure` |
+| 필요할 때 읽는 데이터 | 메모리에 본문을 두지 않은 전달 건수 `mqx_db_parked_deliveries`, 재조회를 포함한 전달·Retained 조회 누계 `mqx_db_demand_rows_total` |
+
+단독 모드에서는 DB 지표가 없습니다. DB 디스크, 백업과 커밋 지연은 따로 모니터링하세요. 실제 전달 지연은 [성능 측정](performance.md)에서 확인합니다.
 
 ## `$SYS` 토픽
 
-`$SYS/broker/...`는 Mosquitto 2.1.4(`src/sys_tree.c`)와 동일한 토픽, 페이로드 형식, retain 플래그를 사용하므로 기존 대시보드가 그대로 작동합니다.
+`sys_interval`의 기본값은 10초입니다. 0이면 시작 토픽도 발행하지 않습니다. 설정을 다시 읽으면 반영됩니다. `$SYS/broker/version`은 호환성을 위해 `mosquitto version 2.1.4`를 보고합니다. `$SYS/broker/heap/*`은 발행하지 않습니다.
 
-- `sys_interval`은 초 단위로 발행 주기를 지정합니다(기본값 `10`). `0`은 버전과 기타 시작 시 발행되는 토픽을 포함하여 `$SYS` 전체를 끕니다. SIGHUP으로 새 값을 적용합니다.
-- `$SYS/broker/version`은 MQExtended가 재현하는 동작의 기준인 `mosquitto version 2.1.4`를 보고합니다. MQExtended 릴리스는 [클러스터 엔드포인트](#클러스터-상태)에서 확인할 수 있습니다.
-- `$SYS/broker/heap/*`는 발행하지 않습니다. Mosquitto에서도 메모리 추적 기능이 있는 빌드에서만 발행합니다.
-
-클러스터의 트리는 구독자가 연결된 노드가 아니라 클러스터 전체를 나타냅니다. Raft 리더는 각 샘플을 로그를 통해 발행합니다. 클라이언트, 구독, retained 메시지 수는 복제된 상태에서 가져오고, 메시지와 바이트 카운터는 메시를 통해 수집한 각 노드의 카운터를 합산합니다. 노드가 중단되어도 마지막으로 보고한 누적값을 유지하므로 카운터가 줄어들지 않습니다. 현재 소켓 수에는 응답한 노드만 반영됩니다. 최신 트리가 복제 상태에 포함되므로 리더가 바뀌어도 retained `$SYS` 값이 노드마다 달라지지 않고 유지됩니다.
-
-시스템 시계가 뒤로 이동해도 클러스터의 `$SYS` 발행이 중단되거나 발행된 샘플의 가동 시간이 감소하지 않습니다. HTTP `/api/v1/systree` 엔드포인트는 샘플 사이의 가동 시간을 로컬 시스템 시계로 계산하므로 그 수치는 마지막으로 커밋된 샘플의 값까지 떨어질 수 있습니다.
+SQL에서는 조정 노드가 각 노드의 최신 측정값을 모아 트리 하나를 발행합니다. 임대가 만료된 노드는 제외합니다. 시스템 시계가 뒤로 움직여도 발행을 멈추거나 가동 시간을 줄이지 않습니다. HTTP는 측정 사이에 로컬 시간으로 가동 시간을 추정하며 마지막 커밋값을 사용할 수 있습니다.
 
 ## MQTT 브로커 제어 API
 
-읽기 전용 엔드포인트를 노출하려면 브로커를 시작하기 전에 [MQExtended 브로커 설정](configuration.md)에서 `"enable_control_api": true`를 지정하세요. Mosquitto 2.1.4와 마찬가지로 SIGHUP은 다른 설정을 다시 불러오지만 이 엔드포인트의 활성화 여부는 바꾸지 않습니다. 클러스터에서는 이 요청을 받아야 하는 각 노드에 설정하세요.
-
-`$CONTROL/broker/v1/response`를 구독하고 `$CONTROL/broker/v1`에 발행하세요. 예를 들면 다음과 같습니다.
+요청을 받을 브로커에 `"enable_control_api": true`를 설정하고 시작합니다. `$CONTROL/broker/v1/response`를 먼저 구독하고 `$CONTROL/broker/v1`에 다음 JSON을 발행합니다.
 
 ```json
 {"commands":[{"command":"listListeners","correlationData":"inventory-1"},{"command":"listPlugins"}]}
 ```
 
-`listListeners`는 요청을 받은 노드에서 바인딩한 리스너의 설정을 보고합니다. `listPlugins`는 등록된 플러그인 이름과 제어 엔드포인트를 보고하며 설정 경로, 자격 증명, 플러그인 옵션은 보고하지 않습니다. `responses` 배열은 처리된 명령마다 결과를 하나씩 담고, JSON 문자열로 전달된 `correlationData`를 그대로 돌려줍니다.
+`listListeners`는 해당 노드의 리스너를, `listPlugins`는 플러그인 이름과 제어 주소를 반환합니다. 옵션, 경로, 인증 정보는 제외합니다. `responses` 배열은 문자열 `correlationData`를 돌려줍니다.
 
-브로커 조회가 허용된 클라이언트에만 요청 토픽의 쓰기 권한을 부여하세요. 응답은 retained가 아닌 QoS 0 메시지로 발행되며, 요청자뿐 아니라 응답 토픽을 읽을 수 있는 모든 구독자가 볼 수 있습니다. 인가된 요청이 비활성화되었거나 알 수 없는 엔드포인트를 대상으로 하면 요청자만 `{"error": "endpoint not available"}`를 받으며, 이때는 구독이 필요하지 않습니다.
-
-## HTTP API
-
-`"protocol": "http_api"`로 설정한 리스너 객체가 Mosquitto의 HTTP API(`src/http_api.c`)를 제공합니다. 예를 들어 `{"port": 9883, "host": "127.0.0.1", "protocol": "http_api", "listener_allow_anonymous": true}`를 `listeners`에 넣으면 루프백에서 익명 접근을 허용합니다. 적용되는 ACL이 있다면 해당 ACL도 요청을 허용해야 합니다. 브로커에는 MQTT 리스너도 필요합니다.
-
-| 경로 | 내용 |
-| --- | --- |
-| `/api/v1/version` | Mosquitto 2.1.4와 같은 버전 객체 |
-| `/api/v1/listeners` | 시작 순서대로 나열한 바인딩된 리스너. SIGHUP은 기존 세션에 알리기 전에 새 익명 접근 설정을 공개합니다. |
-| `/api/v1/systree` | 현재 `$SYS` 트리를 담은 하나의 JSON 객체 |
-| `/api/v1/mqx/cluster` | MQExtended: 아래의 클러스터 상태 |
-| `/api/v1/mqx/ready` | MQExtended: 노드가 MQTT 클라이언트를 받아들이면 `200`, 아니면 `503` |
-| `/api/v1/mqx/live` | MQExtended: 최근 2분 내에 로컬 제어 루프가 실행됐고 로컬 브로커가 1초 제한의 런타임 및 Raft 검사에 응답하면 `200`, 아니면 `503`을 반환합니다. 쿼럼, 리더, 서비스 리스는 필요하지 않습니다. API를 계속 제공하는 퇴역 노드는 Raft 코어를 실행할 필요가 없습니다. |
-| `/metrics` | MQExtended: 아래의 Prometheus 텍스트 형식 |
-| 그 외 | 리스너의 `http_dir`가 설정되어 있다면 해당 디렉터리의 파일 |
-
-접근 방식은 Mosquitto와 같습니다. `GET`만 허용하며 HTTP Basic 자격 증명은 실제 적용되는 `password_file`로 확인합니다. 자격 증명이 없는 요청에는 익명 접근이 필요합니다. 이 리스너의 `listener_allow_anonymous` 또는 전역 `allow_anonymous`로 제어합니다. `acl_file`을 설정했다면 해당 사용자에게 요청 경로의 `read` 권한을 부여해야 합니다. `certfile`과 `keyfile`을 설정하면 HTTPS가 활성화됩니다. 설정 파일이 아예 없으면 Mosquitto의 로컬 전용 모드는 `127.0.0.1:9883`에서 API를 열며, MQExtended도 동일하게 동작합니다.
-
-API는 요청 헤더를 읽는 데 20초, 요청을 처리하는 데 20초를 허용합니다. 응답 쓰기가 20초 동안 진행되지 않으면 시간 초과가 발생하지만, 계속 진행 중인 다운로드에는 전체 시간 제한이 없습니다. 프로브 설정은 [Kubernetes](../install/kubernetes.md#재시작과-업그레이드)와 [systemd](../install/migrate-from-mosquitto.md#4-mosquitto-대신-mqextended-실행)를 참조하세요.
-
-## 클러스터 상태
-
-`/api/v1/mqx/cluster`는 이 노드가 보는 상태를 JSON으로 반환합니다. MQExtended 버전, 적용된 멤버십(세대 번호, 목표 멤버와 현재 멤버의 역할 및 생존 상태, 퇴역 ID, 변경이 거부된 이유), `storage_pressure`(적용된 상태에서 스토리지 압박을 보고한 멤버 ID), Raft 진행 상태(임기, 리더, 마지막 로그 인덱스, 커밋 및 적용 인덱스)가 포함됩니다. 멤버십에는 활성 [상태 버전](upgrades.md#상태-버전)이 `state_version`(새 클러스터에서 첫 리스 전에는 `0`)으로, 각 멤버가 마지막으로 알린 범위가 `state_versions`(`[oldest, newest]`, 또는 멤버가 아직 리스를 갱신하지 않았다면 `null`)로 포함됩니다. 단독 브로커는 `{"mode":"standalone", ...}`로 응답합니다. 이 엔드포인트에서 [멤버십 변경](cluster.md#멤버십-변경)이나 [롤링 업그레이드](upgrades.md#클러스터-롤링-업그레이드)가 수렴하는 과정을 확인하세요. 제거된 노드도 이 엔드포인트를 계속 제공합니다.
-
-## Prometheus 메트릭
-
-`/metrics`에는 다른 API 경로와 동일한 자격 증명이 필요합니다. 이 프로세스의 연결, 패킷, 바이트, 제안 지연 시간과 복제된 상태의 게이지(세션, 구독, retained 메시지, Raft 인덱스)를 보고합니다. 모든 노드에서 메트릭을 수집하고 Prometheus에서 집계하세요. `$SYS`와 달리 노드별 수치입니다.
-
-`mqx_cluster_clock_offset_seconds`는 이 노드의 시스템 시계에서 [클러스터 MQTT 시간](cluster.md#mqtt-만료-시계) 추정치를 뺀 값입니다. 양수면 시스템 시계가 앞선 것입니다. 노드 간에 비교하세요. 한 노드의 오프셋만 크면 해당 노드의 로컬 시계가 다르다는 단서이고, 클러스터 전체를 재시작한 뒤에는 비슷한 양의 오프셋이 나타날 수 있습니다. 단독 브로커에는 이 게이지가 없으며 클러스터에서도 첫 시계 값이 적용되기 전에는 표시되지 않습니다.
-
-클러스터 노드에서 `mqx_raft_wal_appended_entries_total`과 `mqx_raft_wal_sync_batches_total`은 하나의 WAL 동기화 배치를 몇 개의 항목이 공유하는지 보여 줍니다. `mqx_raft_wal_sync_seconds_total`은 WAL 파일을 동기화하는 데 걸린 시간을 기록합니다. `mqx_raft_wal_sync_max_seconds`, `mqx_raft_wal_write_max_seconds`, `mqx_raft_wal_queue_wait_max_seconds`를 제안 지연 시간과 비교해 파일 시스템 동기화가 오래 걸리는지, 쓰기나 WAL 작업자 대기 시간이 긴지 구분하세요. 최댓값은 수집 주기 단위가 아니라 노드가 시작된 이후 완료한 작업을 기준으로 합니다.
-
-`mqx_raft_snapshot_size_bytes`는 이 노드의 현재 `snapshot.mpk` 크기이며, 첫 스냅샷 전에는 0입니다. 멤버 중 가장 작은 `cluster.max_snapshot_size`에 도달하기 훨씬 전에 경보가 울리도록 설정하세요. `mqx_storage_available_bytes`는 `cluster.data_dir`가 있는 볼륨의 여유 공간이고, `mqx_storage_reserve_bytes`는 노드가 예비 공간으로 미리 할당한 바이트 수입니다. 어느 노드에서든 `mqx_storage_pressure`가 1이면 알림을 보내세요(0은 해당 노드에 스토리지 압박이 없음을 뜻합니다). 클라이언트에 어떤 영향이 있는지는 [스토리지와 상태 증가](cluster.md#스토리지와-상태-증가)를 참조하세요.
-
-`mqx_raft_state_version`은 이 노드가 적용한 활성 상태 버전입니다. [롤링 업그레이드](upgrades.md#클러스터-롤링-업그레이드)가 끝나면 모든 노드에서 이 값이 올라갑니다. 값이 올라가지 않은 노드는 아직 변경을 적용하지 않은 것입니다.
+두 토픽 모두 권한을 제한하세요. 응답은 보관하지 않는 QoS 0이며 권한이 있는 **모든** 응답 구독자에게 보입니다. 사용할 수 없는 엔드포인트에 권한 있는 요청을 보내면 요청자에게만 구독 여부와 관계없이 `{"error": "endpoint not available"}`을 보냅니다.

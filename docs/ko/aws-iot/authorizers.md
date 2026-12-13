@@ -45,7 +45,7 @@ aws_local iot create-authorizer --authorizer-name device-tokens \
 aws_local iot set-default-authorizer --authorizer-name device-tokens
 ```
 
-RSA SPKI `PUBLIC KEY` PEM(2048–4096비트)을 사용하세요. 브로커는 키 교체를 위해 이름이 지정된 키를 최대 두 개까지 허용합니다. 토큰의 원본 바이트 그대로 RSA PKCS#1 v1.5와 SHA-256을 사용해 서명을 계산한 뒤 base64로 인코딩하세요. 서명용 개인 키는 브로커 설정에 넣지 마세요. `aws_local iot test-invoke-authorizer --authorizer-name device-tokens --token ... --token-signature ...`로 콜백을 테스트하세요. SDK는 HTTP, MQTT, TLS 컨텍스트도 받습니다. 테스트 페이로드와 셸 기록은 자격 증명으로 취급하세요. `TestInvokeAuthorizer`는 API 본문에 명시한 테스트 컨텍스트를 보내고, 디바이스 요청과 동일한 바인딩 및 토큰 검증을 수행하며, 테스트 데이터를 Raft에 커밋하지 않고 AWS 형식의 정책 문서 문자열을 반환합니다.
+RSA SPKI `PUBLIC KEY` PEM(2048–4096비트)을 사용하세요. 브로커는 키 교체를 위해 이름이 지정된 키를 최대 두 개까지 허용합니다. 토큰의 원본 바이트 그대로 RSA PKCS#1 v1.5와 SHA-256을 사용해 서명을 계산한 뒤 base64로 인코딩하세요. 서명용 개인 키는 브로커 설정에 넣지 마세요. `aws_local iot test-invoke-authorizer --authorizer-name device-tokens --token ... --token-signature ...`로 콜백을 테스트하세요. SDK는 HTTP, MQTT, TLS 컨텍스트도 받습니다. 테스트 페이로드와 셸 기록은 자격 증명으로 취급하세요. `TestInvokeAuthorizer`는 API 본문에 명시한 테스트 컨텍스트를 보내고, 디바이스 요청과 동일한 바인딩 및 토큰 검증을 수행하며, 테스트 데이터를 DB에 커밋하지 않고 AWS 형식의 정책 문서 문자열을 반환합니다.
 
 ## 디바이스 연결
 

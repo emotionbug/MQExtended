@@ -12,28 +12,32 @@
 
 교환을 활성화하려면 `iot.json`에 `credentials_provider`를 추가하세요. 별도의 포트를 사용하고, 외부에 알릴 호스트에 해당하는 인증서와 디바이스 인증서 검증 전용 CA 파일을 지정하세요. 리스너는 직접 mTLS 연결만 허용하며 인증서 또는 호스트 전달, SigV4, 호출자가 지정한 업스트림 대상을 받아들이지 않습니다. `SNI_ONLY` 모드로 등록된 디바이스는 TLS SNI에 엔드포인트의 DNS 이름을 보내야 합니다. 이러한 디바이스의 경우 `endpoint_address`에 IP 주소가 아닌 DNS 이름을 사용하세요.
 
+[엔드포인트 설정](endpoint.md#로컬에서-실행해-보기)에 다음 객체를 합칩니다. 기존 HTTPS 설정은 유지하세요.
+
 ```json
-"credentials_provider": {
-  "bind": "127.0.0.1:9444",
-  "endpoint_address": "localhost:9444",
-  "certfile": "credential-server.pem",
-  "keyfile": "credential-server.key",
-  "client_ca_file": "device-ca.pem",
-  "sts": {
-    "origin": "https://127.0.0.1:9445",
-    "region": "us-east-1",
-    "ca_file": "sts-fixture-ca.pem",
-    "credentials": {
-      "access_key_id_env": "MQX_STS_ACCESS_KEY_ID",
-      "secret_access_key_env": "MQX_STS_SECRET_ACCESS_KEY"
-    },
-    "roles": [
-      {
-        "role_alias": "device-role",
-        "role_arn": "arn:aws:iam::111111111111:role/MqxDevice",
-        "durations_seconds": [900]
-      }
-    ]
+{
+  "credentials_provider": {
+    "bind": "127.0.0.1:9444",
+    "endpoint_address": "localhost:9444",
+    "certfile": "credential-server.pem",
+    "keyfile": "credential-server.key",
+    "client_ca_file": "device-ca.pem",
+    "sts": {
+      "origin": "https://127.0.0.1:9445",
+      "region": "us-east-1",
+      "ca_file": "sts-fixture-ca.pem",
+      "credentials": {
+        "access_key_id_env": "MQX_STS_ACCESS_KEY_ID",
+        "secret_access_key_env": "MQX_STS_SECRET_ACCESS_KEY"
+      },
+      "roles": [
+        {
+          "role_alias": "device-role",
+          "role_arn": "arn:aws:iam::111111111111:role/MqxDevice",
+          "durations_seconds": [900]
+        }
+      ]
+    }
   }
 }
 ```

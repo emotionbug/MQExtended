@@ -1,47 +1,35 @@
 # MQExtended 문서
 
-[English](../README.md)
-
-처음이라면 [개요](overview.md)를 읽고 [Linux](install/linux.md)나 [Kubernetes](install/kubernetes.md)에 설치해 보세요. 지금 Mosquitto를 쓰고 있다면 [Mosquitto에서 마이그레이션](install/migrate-from-mosquitto.md)부터 보세요.
+처음이라면 [DB 없이 실행해 보기](../../README.ko.md#db-없이-실행해-보기)부터 시작하세요. 한국어 문서는 릴리즈 시점에 [영어 원문](../README.md)과 맞춥니다.
 
 ## 설치
 
-- [Linux에 설치](install/linux.md) — 서버 한 대에 브로커 하나를 systemd 서비스로 설치합니다.
-- [Kubernetes에 설치](install/kubernetes.md) — Helm 차트로 Amazon EKS에 클러스터를 설치합니다.
-- [Mosquitto에서 마이그레이션](install/migrate-from-mosquitto.md) — 쓰던 Mosquitto를 데이터를 유지한 채 바꿉니다.
+| 목적 | 먼저 볼 문서 | 다음 단계 |
+| --- | --- | --- |
+| SQL 없이 한 대만 실행 | [저장 방식 선택](overview.md) | [로컬 저장과 복원](operate/backup-and-restore.md#단독-브로커) |
+| Linux 서버에 설치 | [배포 파일과 systemd](install/linux.md) | [DB 연결](operate/cluster.md) |
+| Kubernetes에 설치 | [Helm 차트](install/kubernetes.md) | [EKS에서 RDS 인증](install/kubernetes.md#aws-db-인증) |
+| Mosquitto 교체 | [기본값 차이](reference/mosquitto-compatibility.md#기본값) | [설정 변환과 데이터 이전](install/migrate-from-mosquitto.md) |
+
+## 설정
+
+- [브로커 JSON](operate/configuration.md): 리스너, TLS, 사용량 제한, 로그, 브리지, 재시작이 필요한 변경 사항
+- [공유 DB](operate/cluster.md): 연결 파일, 비밀번호와 AWS 인증, 브로커 추가, 장애 대응
+- [DBA용 SQL](reference/database.md): 엔진별 DDL, 권한, 스키마 확인, 조회 예제
+- [클라이언트 접근 제어](operate/configuration.md#클라이언트-접근-제어): 비밀번호와 ACL 파일, [Dynamic Security](security/dynamic-security.md), [외부 인증 플러그인](security/auth-plugins.md), [KMS 서명 CONNECT](security/kms-signed-connect.md)
+- [AWS IoT 인터페이스](aws-iot/README.md): 엔드포인트, 기기 등록, 정책, 규칙, 이벤트. RDS에 연결할 때는 필요하지 않습니다.
 
 ## 운영
 
-- [MQExtended 브로커 설정](operate/configuration.md) — JSON 파일의 모든 설정 항목.
-- [클러스터](operate/cluster.md) — 브로커 여러 대를 함께 실행하는 방법과, 한 대가 멈췄을 때 일어나는 일.
-- [업그레이드](operate/upgrades.md) — 새 버전으로 올리거나 되돌리는 방법.
-- [백업과 복원](operate/backup-and-restore.md) — 무엇을 복사해 두고 어떻게 되살리는지.
-- [AWS KMS 스토리지 암호화](operate/storage-encryption.md) — 저장하는 데이터를 AWS KMS 키로 암호화합니다.
-- [모니터링](operate/monitoring.md) — `$SYS` 토픽, HTTP API, Prometheus 메트릭.
-- [성능](operate/performance.md) — 부하 테스트 도구와 서비스 전에 확인할 것.
+| 작업 | 안내 |
+| --- | --- |
+| 준비 상태 확인, 지연 원인 조사, 지표 수집 | [모니터링](operate/monitoring.md) |
+| 처리량과 전달 지연, 누락된 응답 측정 | [성능 측정](operate/performance.md) |
+| 데이터 보관과 복구 | [백업과 복원](operate/backup-and-restore.md) · [로컬 파일 KMS 암호화](operate/storage-encryption.md) |
+| 바이너리나 이미지 교체 및 롤백 | [업그레이드](operate/upgrades.md) |
 
-## 보안
+## 구조와 개발
 
-- [인증 플러그인](security/auth-plugins.md) — 데이터베이스, HTTP 서비스, JWT 등으로 로그인과 권한을 확인합니다.
-- [Dynamic Security](security/dynamic-security.md) — 브로커를 실행한 채로 사용자와 권한을 바꿉니다.
-- [KMS 서명 CONNECT](security/kms-signed-connect.md) — AWS KMS 키로 서명한 토큰으로 로그인합니다.
-
-## AWS IoT 호환
-
-- [AWS IoT 호환](aws-iot/README.md) — AWS IoT SDK와 기기에 AWS IoT API 일부를 제공합니다. 이 주제의 문서 16개는 여기서 시작합니다.
-
-## 참조
-
-- [Mosquitto 호환성](reference/mosquitto-compatibility.md) — Mosquitto와 같은 점, 다른 점, 지원하지 않는 것.
-- [용어집](reference/glossary.md) — 문서에서 쓰는 용어.
-
-## 내부 구조
-
-- [아키텍처](internals/architecture.md) — 코드 구성과 요청 처리 과정.
-- [데이터 모델](internals/data-model.md) — 저장하는 데이터와 브로커끼리 복제하는 데이터.
-
-## 기여
-
-- [개발](contributing/development.md) — 개발 도구와 Mosquitto 기준 빌드 준비.
-- [테스트](contributing/testing.md) — MQExtended를 Mosquitto와 비교하는 테스트 방법.
-- [코딩 표준](contributing/coding-standards.md) — Rust 코드 규칙.
+- [Mosquitto 호환성](reference/mosquitto-compatibility.md) · [용어](reference/glossary.md)
+- [브로커 구조](internals/architecture.md) · [MQTT 상태 저장과 복구](internals/data-model.md)
+- [개발 환경](contributing/development.md) · [테스트](contributing/testing.md) · [코딩 규칙](contributing/coding-standards.md)

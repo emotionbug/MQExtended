@@ -1,25 +1,33 @@
-# 개요
+# 운영 방식 선택
 
-MQExtended는 Mosquitto를 쓰고 있고, 클라이언트는 그대로 둔 채 서버 한 대가 멈춰도 서비스가 이어지기를 바라는 분을 위한 MQTT 브로커입니다.
+먼저 MQTT 데이터를 어디에 저장할지 결정하세요. SQL로 시작하면 나중에 브로커 수를 바꿀 수 있습니다.
 
-## 누구에게 맞나요
+| 운영 방식 | JSON 설정 | 재시작 후 남는 데이터 |
+| --- | --- | --- |
+| SQL을 공유하는 브로커 한 대 이상 | `shared_database`(기본값) | 영속 세션, 대기 메시지 등 DB에 커밋한 상태 |
+| 한 대에서 파일로 저장 | `"standalone": true, "persistence": true` | 마지막으로 저장한 상태 |
+| 일회성 테스트 | `"standalone": true` | 세션과 메시지가 남지 않음 |
 
-Mosquitto에 접속하는 기기나 서비스가 있습니다. 이 클라이언트들은 바꿀 수 없습니다. 프로토콜 버전, Keep Alive, 재접속 방식, 토픽이 고정되어 있거나, 어떻게 설정되어 있는지 아는 사람이 없습니다. 네트워크는 이미 공개 주소 하나로 들어오는 접속을 여러 서버에 나눠 줍니다. 어느 서버든 모든 클라이언트를 받고, 서버 한 대가 죽어도 서비스가 계속되어야 합니다.
+## 공유 DB
 
-## 무엇을 얻나요
+브로커마다 서로 다른 양의 정수 `node_id`를 지정하고 같은 쓰기용 DB에 연결합니다. 각 브로커는 라우팅 정보와 사용 중인 데이터를 메모리에 두고 오프라인 큐와 Retained 본문은 [필요할 때 조회](internals/data-model.md#복구)합니다. 브로커를 늘리면 더 많은 연결을 받을 수 있지만, 데이터가 브로커별로 분할되지는 않습니다.
 
-- **Mosquitto와 같은 동작.** MQExtended는 통신 방식과 비밀번호·권한 확인 방식에서 Mosquitto 2.1.4를 따릅니다. 그래서 클라이언트를 업데이트할 필요가 없습니다. 지원 범위와 몇 가지 의도적 차이는 [Mosquitto 호환성](reference/mosquitto-compatibility.md)에 있습니다.
-- **클라이언트를 건드리지 않는 이전.** 브로커 설정을 [JSON](operate/configuration.md)으로 다시 쓰고, `mosquitto`를 실행하던 자리에서 `mqextended`를 실행하세요. 비밀번호 파일, ACL 파일, Dynamic Security 파일은 그대로 쓸 수 있고, `mosquitto.db`도 가져옵니다. [Mosquitto에서 마이그레이션](install/migrate-from-mosquitto.md)을 참고하세요.
-- **모든 브로커가 클라이언트를 받는 클러스터.** 클라이언트는 어느 브로커에나 접속할 수 있습니다. 메시지는 모든 브로커의 구독자에게 전달됩니다. 다른 브로커로 다시 접속해도 세션이 이어집니다. 브로커 세 대 중 한 대를 잃어도 세션, 구독, retained 메시지, 쌓여 있던 메시지는 사라지지 않습니다.
-- **오래 돌려도 문제없는 기본 제한.** Mosquitto의 기본 설정에서는 누군가 정리할 때까지 세션, 큐, 로그가 계속 늘어납니다. MQExtended는 기본으로 제한을 둡니다. 쓰지 않는 세션은 만료되고, 오프라인 큐에는 상한이 있고, 손상된 데이터는 따로 치워 두며, 브로커가 자기 디스크를 보호하고 로그 파일을 순환합니다. 클라이언트는 오랫동안 접속하지 않았거나 메시지가 많이 밀렸을 때만 차이를 느낍니다. 바꿀 수 있는 설정은 [기본값](reference/mosquitto-compatibility.md#기본값)에 있습니다.
-- **원하면 쓰는 AWS IoT 인터페이스.** 별도의 TLS 엔드포인트로 AWS SDK 요청과 AWS IoT 기기의 접속을 받을 수 있습니다. 기본으로는 꺼져 있고, 일반 MQTT 리스너에는 AWS IoT 권한이 적용되지 않습니다. [AWS IoT 호환](aws-iot/README.md)을 참고하세요.
+```text
+                            ┌─ broker 1 ─┐
+clients ── service address ─┤            ├─ writable SQL database
+                            └─ broker 2 ─┘
+```
 
-## 하지 않는 것
+로드 밸런서나 Kubernetes Service는 [준비된 브로커](operate/monitoring.md)에 새 연결을 보냅니다. 장애가 나면 기존 TCP 연결은 끊깁니다. 클라이언트가 같은 ID로 재접속해 세션을 재개해야 다른 브로커에서 이어받습니다. Clean Start는 기존 세션을 지웁니다. 브로커가 클라이언트 대신 재접속할 수는 없습니다.
 
-- 클러스터를 쉽게 만들려고 클라이언트를 바꾸게 하지 않습니다. 리디렉션도, MQTT 5가 있어야 하는 기능도, 재접속 설정 강제도 없습니다.
-- 부하 분산을 하지 않습니다. 접속이 어느 브로커로 갈지는 클러스터 앞의 네트워크가 정합니다.
-- Mosquitto C 플러그인을 불러오지 않습니다. [정해진 플러그인](reference/mosquitto-compatibility.md#플러그인)이 내장되어 있습니다.
+DB에 연결할 수 있으면 브로커 한 대만으로도 동작합니다. DB 장애가 나면 서로 다른 상태를 로컬에 기록하는 대신 서비스를 중단합니다. DB의 고가용성과 백업도 준비하세요. [Linux](install/linux.md)와 [Kubernetes](install/kubernetes.md) 모두 [같은 DB 설정](operate/cluster.md)을 씁니다.
 
-## 어떻게 동작하나요
+## DB 없이 한 대만 실행
 
-클러스터의 모든 브로커는 공유 데이터 전체의 사본을 갖습니다. 세션, 구독, retained 메시지, 쌓인 메시지가 여기에 들어갑니다. 변경 사항은 공유 로그에 기록하고, 브로커 과반이 받은 뒤에 반영합니다. 그래서 장애가 나도 남은 브로커가 확정된 내용을 모두 갖고 있습니다. 자세한 내용은 [아키텍처](internals/architecture.md)와 [데이터 모델](internals/data-model.md)에 있습니다.
+[로컬 예제](../../README.ko.md#db-없이-실행해-보기)는 임시 실행용입니다. 재시작 후에도 데이터를 남기려면 [파일 저장](operate/backup-and-restore.md#단독-브로커)을 켜세요. 비정상 종료 시 마지막 저장 이후 변경분은 유실될 수 있습니다. 파일 하나를 두 프로세스에서 공유하지 마세요.
+
+`standalone`을 바꿔도 `.mqx` 파일과 SQL 사이에서 데이터가 이동하지 않습니다. [Mosquitto 가져오기](install/migrate-from-mosquitto.md#5-데이터-이전)는 Mosquitto DB 전용입니다.
+
+## Mosquitto에서 이전
+
+클라이언트의 프로토콜과 주소를 유지하면서 `mosquitto.conf`를 [JSON으로 바꾸고](operate/configuration.md) [기본 제한](reference/mosquitto-compatibility.md#기본값)이 오프라인 사용 패턴에 맞는지 확인하세요. 비밀번호, ACL, Dynamic Security 파일은 읽지만 임의의 C 플러그인은 로드하지 않습니다. 전환 전에 [이전 절차](install/migrate-from-mosquitto.md)를 확인하세요.

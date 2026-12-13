@@ -1,94 +1,113 @@
-# Linux에 설치
+# Linux에 설치하기
 
-이 문서는 Linux 서버 한 대에 MQExtended 브로커 하나를 설치합니다. 세 단계로 진행합니다.
+서버와 맞는 배포 파일을 사용하면 대상 장비에 Rust가 필요 없습니다. 제공하는 systemd 유닛은 브로커 한 대를 실행합니다. 서버를 추가할 때는 `node_id`를 다르게 지정하세요. 이미 설치했다면 [업그레이드](../operate/upgrades.md)를 따릅니다.
 
-1. 프로그램을 [빌드](#linux-브로커-빌드)하고 번들로 묶습니다.
-2. 내 계정으로 실행해 [번들을 확인](#준비한-번들-확인)합니다. 이 단계는 건너뛰어도 됩니다.
-3. 번들을 systemd 서비스로 [설치](#단독-linux-서비스-설치)합니다.
+## 배포 파일 선택
 
-다른 경우에는 다음 문서를 보세요. 서버 여러 대를 묶으려면 [클러스터](../operate/cluster.md), 쓰던 Mosquitto를 바꾸려면 [Mosquitto에서 마이그레이션](migrate-from-mosquitto.md), 새 버전을 설치하려면 [업그레이드](../operate/upgrades.md)입니다.
+| 대상 | 파일 또는 요구 사항 |
+| --- | --- |
+| 구형 glibc 포함 x86-64 | `mqextended-x86_64-linux-static.tar.gz` |
+| ARM64(`aarch64`) | `mqextended-aarch64-linux-static.tar.gz` |
+| ARMv7 하드 플로트(`armv7l`) | `mqextended-armv7-linux-static.tar.gz` |
+| Oracle | CPU, libc, OpenSSL 3가 맞는 네이티브 빌드와 Oracle Instant Client Basic |
 
-## Linux 브로커 빌드
+`uname -m`으로 CPU를 확인하세요. 정적 배포 파일은 musl과 OpenSSL을 포함하고 시스템 glibc에 링크하지 않습니다. glibc 2.12, 커널 `2.6.32-754.el6`인 CentOS 6.10 x86-64에서 발행·구독·종료를 확인했습니다. 실제 장비의 커널에서도 확인하세요. 제공한 유닛은 systemd 245 이상이 필요하지만 실행 파일 자체에는 필요하지 않습니다. 구형 환경은 일반 계정으로 `bin/mqextended -c /etc/mqextended/mqextended.json`을 실행하도록 프로세스 관리자를 설정하세요.
 
-Rust 툴체인, C 컴파일러와 링커, `make`, `pkg-config`, OpenSSL 3.x 개발 헤더, CA 인증서가 필요합니다. Debian이나 Ubuntu의 패키지 이름은 `build-essential`, `pkg-config`, `libssl-dev`, `ca-certificates`입니다. CMake와 Mosquitto 빌드는 필요 없습니다. C 도구가 필요한 이유는 빌드 과정에서 `tikv-jemallocator`가 jemalloc을 컴파일하기 때문입니다.
+`-lite.tar.gz`에도 SQL, TLS, 파일 인증, Dynamic Security가 포함됩니다. `auth-plug`, `go-auth`, `mqext_kms.so`는 빠져 있어 해당 설정을 거부합니다. 신뢰하는 CA 인증서는 별도로 제공하세요. 포함된 라이브러리를 갱신하려면 바이너리를 교체합니다.
 
-프로그램을 빌드하세요.
+## 배포 파일 검증
 
-```sh
-cargo build --locked --release -p mqx-server --bin mqextended
-target/release/mqextended --version
-```
-
-그런 다음 `./scripts/stage-linux.sh /path/to/new-bundle`로 번들을 만드세요. 이 스크립트는 릴리스 빌드를 다시 실행하고, 프로그램, 예제 JSON 설정, systemd 유닛, `SHA256SUMS` 파일을 새 디렉터리에 넣습니다. 상위 디렉터리는 있어야 하고 대상 디렉터리는 없어야 합니다. 번들 디렉터리는 통째로 옮길 수 있습니다. 번들 안의 유닛은 [단독 Linux 서비스 설치](#단독-linux-서비스-설치)에서 쓰는 경로를 기준으로 합니다.
-
-지원하려는 가장 오래된 Linux에서, 또는 서버와 같은 배포판에서 빌드하세요. 프로그램은 실행되는 시스템의 C 라이브러리와 OpenSSL 3.x(`libssl.so.3`, `libcrypto.so.3`)를 불러옵니다. 락파일은 Rust 의존성만 고정하고 컴파일러나 시스템 라이브러리는 고정하지 않습니다. 나중에 같은 릴리스를 다시 빌드하려면 소스 리비전, `rustc -vV` 출력, 빌드 환경을 적어 두세요.
-
-## 준비한 번들 확인
-
-설치하기 전에 일반 사용자 계정으로 번들을 실행해 볼 수 있습니다. 저장소 루트에서 임시 디렉터리에 번들을 만드세요.
+[릴리즈](https://github.com/emotionbug/MQExtended/releases)에서 압축 파일과 `SHA256SUMS`를 받습니다. 개발용 x86-64 빌드는 신뢰하는 main CI의 `mqextended-x86_64-linux-static-<커밋>` 결과물을 쓰거나 [직접 빌드](#linux-브로커-빌드)하세요. 압축을 풀기 전에 외부에서 받은 신뢰할 수 있는 해시와 대조합니다. 묶음 안의 해시는 손상만 확인합니다.
 
 ```sh
-work=$(mktemp -d "$HOME/mqx-stage.XXXXXX")
-bundle="$work/bundle"
-./scripts/stage-linux.sh "$bundle"
+sha256sum mqextended-x86_64-linux-static.tar.gz
+tar -xzf mqextended-x86_64-linux-static.tar.gz
+bundle=$(cd mqextended-x86_64-linux-static && pwd)
 (cd "$bundle" && sha256sum --check --strict SHA256SUMS)
 "$bundle/bin/mqextended" --version
-"$bundle/bin/mqextended" --test-config -c "$bundle/etc/mqextended.json"
 ```
 
-systemd 유닛을 설치하지 않고 검사하세요. 아래에서 만드는 사본은 시작 명령만 번들 안을 가리키도록 바꾼 것입니다.
+네이티브 빌드는 `bundle`을 절대 경로로 설정하고 마지막 두 검사를 실행하세요. 라이선스 고지는 함께 보관합니다.
 
-```sh
-sed "s|^ExecStart=.*|ExecStart=\"$bundle/bin/mqextended\" -c \"$bundle/etc/mqextended.json\"|" \
-    "$bundle/lib/systemd/system/mqextended.service" > "$work/mqextended-stage-check.service"
-systemd-analyze verify "$work/mqextended-stage-check.service"
-```
+## Linux 서비스 설치
 
-1024보다 큰 빈 포트(여기서는 28883)에서 브로커를 실행하세요. `jq`로 예제 설정 사본의 포트를 바꿉니다. 브로커에는 읽기 전용 설정 파일과 전용 작업 디렉터리를 줍니다. 이 디렉터리가 systemd가 만들어 줄 상태 디렉터리 역할을 합니다.
+**새로 설치할 때만** 사용하세요. `mqextended` 계정, 그룹, 유닛 또는 `/opt/mqextended`, `/etc/mqextended`, `/var/lib/mqextended`, `/var/lib/private/mqextended`가 이미 있으면 심볼릭 링크라도 중단하세요. `127.0.0.1:1883`이 비어 있어야 합니다.
 
-```sh
-mkdir -m 0700 "$work/state"
-jq '.listeners[0].port = 28883' "$bundle/etc/mqextended.json" > "$work/smoke.json"
-chmod 0444 "$work/smoke.json"
-(
-    cd "$work/state" || exit
-    umask 077
-    unset MOSQUITTO_PERSISTENCE_LOCATION UMASK_SET NOTIFY_SOCKET
-    exec "$bundle/bin/mqextended" -c "$work/smoke.json"
-)
-```
+### 1. 파일 설치
 
-MQTT 클라이언트로 `127.0.0.1:28883`에 접속한 다음 Ctrl-C로 브로커를 멈추세요. 브로커가 정상적으로 종료하고 `test -s "$work/state/mqextended.db.mqx"`가 성공해야 합니다. 이렇게 하면 브로커가 권한 없는 사용자로도 파일을 읽고 쓸 수 있는지 확인됩니다. `systemd-analyze verify`는 유닛 파일만 검사하고, 실행 중인 서비스의 샌드박스는 검사하지 않습니다.
-
-## 단독 Linux 서비스 설치
-
-이 절차는 **새로** 설치할 때 씁니다. 다음 중 하나라도 이미 있으면(심볼릭 링크 포함) 멈추세요. `mqextended.service`, `mqextended` 사용자나 그룹, `/opt/mqextended`, `/etc/mqextended`, `/var/lib/mqextended`, `/var/lib/private/mqextended`입니다. 예제 설정의 포트가 비어 있는지도 확인하세요.
-
-서버에는 systemd 245 이상과, 프로그램을 빌드할 때 쓴 것과 맞는 [런타임 라이브러리](#linux-브로커-빌드)가 있어야 합니다. 설치하기 전에 해시를 확인하세요. 다른 사람에게 번들을 받았다면 `SHA256SUMS`의 다이제스트를 믿을 수 있는 사본과 비교하세요. 번들 안의 파일로는 손상 여부만 알 수 있고, 번들의 출처는 확인할 수 없습니다.
-
-`bundle`에 번들 경로를, `release`에 이 릴리스의 이름을 넣으세요. 이름에는 슬래시를 쓰지 않으며, 소스 커밋 해시 같은 값을 쓰면 됩니다. 서버에서 관리자 권한으로 실행하세요.
+위의 `bundle` 값을 유지하고 `release`에 커밋 ID처럼 슬래시가 없는 고유 디렉터리 이름을 지정합니다. 같은 셸에서 실행하세요.
 
 ```sh
 (
     set -eu
-    cd "$bundle"
+    : "${release:?set release}"
+    cd "${bundle:?set bundle}"
     sha256sum --check --strict SHA256SUMS
     sudo mkdir -m 0755 /opt/mqextended /etc/mqextended
     sudo mkdir -m 0755 /opt/mqextended/releases "/opt/mqextended/releases/$release"
     sudo install -D -m 0755 bin/mqextended "/opt/mqextended/releases/$release/bin/mqextended"
+    sudo install -m 0644 LICENSE THIRD-PARTY-NOTICES RUST-COPYRIGHT.html "/opt/mqextended/releases/$release/"
     sudo install -m 0644 etc/mqextended.json /etc/mqextended/mqextended.json
     sudo install -m 0644 lib/systemd/system/mqextended.service /etc/systemd/system/mqextended.service
     sudo ln -s "releases/$release" /opt/mqextended/current
 )
 ```
 
-그런 다음 서비스를 시작하세요.
+[유닛](../../../packaging/linux/mqextended.service)은 동적 계정과 전용 작업 디렉터리 `/var/lib/mqextended`를 만듭니다. 계정을 직접 만들거나 디렉터리 소유자를 변경하지 마세요. 서비스는 홈 디렉터리를 읽거나 `/etc`에 쓸 수 없습니다.
 
-1. `sudo systemctl daemon-reload`를 실행합니다.
-2. `sudo systemctl start mqextended.service`를 실행합니다.
-3. `systemctl status mqextended.service`를 확인하고, 서버 안에서 MQTT 클라이언트로 접속해 봅니다.
-4. 잘 동작하면 `sudo systemctl enable mqextended.service`로 부팅 시 자동 시작을 켭니다.
+### 2. 저장 방식 선택
 
-서비스용 계정과 전용 상태 디렉터리는 systemd가 만듭니다. 계정을 직접 만들거나 디렉터리 소유자를 바꾸지 마세요. 서비스는 root 소유인 `/etc/mqextended/mqextended.json`을 읽고, 데이터를 `/var/lib/mqextended` 아래의 `mqextended.db.mqx`에 저장합니다.
+**기본 SQL 모드**: [예제 JSON](../../../packaging/linux/mqextended.json)은 PostgreSQL, `schema_mode: auto`, 노드 ID 1, `/etc/mqextended/database.conf`를 씁니다. [연결 파일](../operate/cluster.md#연결-파일)을 만들고 엔진, CA, ID를 맞추세요. [RDS IAM](../operate/cluster.md#aws)은 비밀번호를 뺍니다. DBA가 관리하면 [DDL을 먼저 적용](../reference/database.md)하고 `manual`을 사용합니다.
 
-예제 설정은 익명 클라이언트를 받으므로 그 리스너는 루프백에만 두세요. 자격 증명과 TLS 키를 추가할 때는 파일을 누구나 읽을 수 있게 만들지 말고, 서비스만 읽을 수 있게 하세요.
+동적 계정에 전용 그룹으로 읽기 권한을 줍니다. 현재 디렉터리에 연결 파일을 준비하고 새 그룹을 만드는 예입니다.
+
+```sh
+sudo groupadd --system mqx-db
+sudo install -o root -g mqx-db -m 0640 database.conf /etc/mqextended/database.conf
+sudo install -d -m 0755 /etc/systemd/system/mqextended.service.d
+printf '[Service]\nSupplementaryGroups=mqx-db\n' | sudo tee /etc/systemd/system/mqextended.service.d/database.conf >/dev/null
+```
+
+**DB를 쓰지 않을 때**: 연결 파일 대신 `shared_database` 객체 전체를 제거하고 최상위에 `"standalone": true`를 넣습니다. [로컬 저장](../operate/backup-and-restore.md#단독-브로커)은 `"persistence": true`로 켭니다. 기본 파일은 `/var/lib/mqextended/mosquitto.db.mqx`입니다. SQL 모드는 이 파일을 쓰지 않습니다.
+
+### 3. 시작과 확인
+
+```sh
+sudo /opt/mqextended/current/bin/mqextended --test-config -c /etc/mqextended/mqextended.json
+sudo systemctl daemon-reload
+sudo systemctl start mqextended.service
+systemctl status mqextended.service
+sudo journalctl -u mqextended.service -n 50 --no-pager
+```
+
+root의 `--test-config`는 서비스 계정의 파일 권한이나 DB 로그인을 확인하지 않습니다. 브로커 계정으로 [스키마를 확인](../operate/cluster.md#연결-확인)하고 서버에서 Mosquitto 클라이언트로 테스트합니다.
+
+```sh
+mosquitto_pub -h 127.0.0.1 -t install/check -q 1 -r -m ok
+mosquitto_sub -h 127.0.0.1 -t install/check -C 1 -W 5
+mosquitto_pub -h 127.0.0.1 -t install/check -q 1 -r -n
+```
+
+`ok`가 나와야 합니다. 마지막 명령은 테스트 값을 지웁니다. 부팅 시 시작하려면 `sudo systemctl enable mqextended.service`를 실행하세요. 예제에는 진단 포트가 없습니다. 필요하면 [로컬 HTTP 리스너](../operate/monitoring.md#http-api)를 추가하세요. 외부 접속 전에 [TLS와 인증](../operate/configuration.md#클라이언트-접근-제어)을 설정하고 서버는 [한 대씩 추가](../operate/cluster.md#브로커-추가와-제거)합니다.
+
+## 서비스 동작
+
+- 유닛은 `Type=notify`, `Restart=on-failure`, `TimeoutStartSec=30min`, `WatchdogSec=5min`을 사용합니다. 시작 완료 시 `READY=1`을 보냅니다. 75초마다 로컬 생존 상태를 확인한 후 watchdog에 알립니다. 패닉이 나면 프로세스가 종료됩니다.
+- Unix에서는 파일 디스크립터 소프트 한도를 상속한 하드 한도까지 올립니다. 유닛의 `LimitNOFILE`은 1048576입니다. 내부 작업과 HTTP 연결 몫은 별도로 확보합니다. 한도에 도달하면 새 연결은 대기열에서 기다립니다.
+- 사용자 정의 유닛에서 root로 시작하면 일반적으로 JSON을 읽은 후 키와 인증 파일, 리스너를 열기 전에 `user`(기본 `mosquitto`)로 전환합니다. 숫자 `PUID`, `PGID`로 바꿀 수 있습니다. 전환 후 권한을 확인하세요. 제공한 유닛은 처음부터 일반 권한입니다.
+- [설정 반영 방법](../operate/configuration.md#다시-읽기와-재시작)을 확인하세요. `systemctl daemon-reload`는 유닛을 다시 읽을 뿐 JSON은 읽지 않습니다.
+
+## Linux 브로커 빌드
+
+메모리가 부족한 장비 대신 **빌드용 컴퓨터**에서 준비하세요. [Rust 도구](../contributing/development.md#빌드-도구)를 설치한 Debian 또는 Ubuntu에서 x86-64 정적 파일을 만들려면 저장소 루트에서 새 출력 경로를 사용합니다.
+
+```sh
+sudo apt-get install build-essential musl-tools perl python3
+rustup target add x86_64-unknown-linux-musl
+./scripts/stage-linux.sh --static mqextended-x86_64-linux-static
+tar -czf mqextended-x86_64-linux-static.tar.gz mqextended-x86_64-linux-static
+```
+
+ARM은 Rust 타깃을 설치하고 musl 1.2 크로스 컴파일러를 `PATH`에 추가한 뒤 `MQX_STATIC_TARGET`을 지정합니다. `aarch64-unknown-linux-musl`은 `aarch64-linux-musl-gcc`, `armv7-unknown-linux-musleabihf`는 `arm-linux-musleabihf-gcc`를 씁니다. [릴리즈 워크플로](../../../.github/workflows/release.yml)에 도구와 QEMU 검증 방법이 있습니다.
+
+네이티브 빌드는 `build-essential`, `pkg-config`, `libssl-dev`, `python3`를 설치하고 `./scripts/stage-linux.sh mqextended-native`를 실행합니다. 대상에는 `libssl.so.3`와 `libcrypto.so.3`가 필요합니다. 두 방식 모두 출력 경로 앞에 `--lite`를 붙이면 작은 배포 파일을 만듭니다.

@@ -10,7 +10,7 @@ aws iot describe-event-configurations \
   --endpoint-url https://127.0.0.1:8843 --ca-bundle ca.pem
 ```
 
-`PATCH /event-configurations`는 지정한 옵션만 변경합니다. 키는 정확히 `Enabled`로 쓰세요. `GET /event-configurations`는 모든 AWS 이벤트 유형을 반환하며, 첫 변경 이후에는 생성 및 최종 수정 타임스탬프도 표시합니다. 설정은 IoT 엔드포인트와 같은 계정 및 리전에 속하며 스냅샷과 재생 과정에서도 유지됩니다.
+`PATCH /event-configurations`는 지정한 옵션만 변경합니다. 키는 정확히 `Enabled`로 쓰세요. `GET /event-configurations`는 이벤트 유형을 반환하며 첫 변경 후 생성·수정 시각도 표시합니다. 설정은 엔드포인트의 계정과 리전에 속합니다. SQL이나 파일 저장을 켠 단독 모드에서는 재시작 후에도 유지되고 메모리 모드에서는 사라집니다.
 
 | 옵션 | `$aws/events/` 아래 토픽 |
 | --- | --- |
