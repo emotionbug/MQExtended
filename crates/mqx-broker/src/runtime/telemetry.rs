@@ -138,7 +138,12 @@ impl Broker {
     fn sample_local(&self, initial: bool) {
         let mut runtime = self.0.runtime.lock().unwrap();
         let traffic = runtime.transport_sample(self.0.traffic.snapshot());
-        let Runtime { local, live, .. } = &mut *runtime;
+        let Runtime {
+            local,
+            live,
+            queues,
+            ..
+        } = &mut *runtime;
         let local = local.as_mut().unwrap();
         if initial && local.state.sys.wall.is_some() {
             return;
@@ -162,7 +167,7 @@ impl Broker {
                 cluster_store: None,
             },
             &mut effects,
-            |store| collect_transient(live, store),
+            |store| queues.collect_transient(live, store),
         );
         let reschedule = old_expiry != local.state.next_expiry();
         runtime.dispatch(effects, &self.0.config.load(), Owner::LOCAL, || None);
@@ -172,10 +177,11 @@ impl Broker {
     }
 
     pub(super) fn sample_node(&self, owner: Owner) -> NodeSample {
-        let runtime = self.0.runtime.lock().unwrap();
+        let mut runtime = self.0.runtime.lock().unwrap();
         let mut traffic = runtime.transport_sample(self.0.traffic.snapshot());
         let mut store = Store::default();
-        collect_transient(&runtime.live, &mut store);
+        let Runtime { live, queues, .. } = &mut *runtime;
+        queues.collect_transient(live, &mut store);
         traffic.set(Metric::Stored, store.count());
         traffic.set(Metric::StoredBytes, store.bytes());
         NodeSample {
@@ -185,7 +191,8 @@ impl Broker {
     }
 
     async fn sample_cluster(&self, log: &ReplicatedLog, wall: u64, interval: u64) {
-        log.cluster.sample(self.sample_node(log.owner));
+        let local = self.sample_node(log.owner);
+        log.cluster.sample(local);
         if log.cluster.coordinator() != Some(log.owner.node) || log.clock_anchor().is_none() {
             return;
         }
@@ -195,7 +202,7 @@ impl Broker {
             return;
         }
         let mut nodes = log.cluster.samples();
-        nodes.insert(log.owner.node, self.sample_node(log.owner));
+        nodes.insert(log.owner.node, local);
         let started = Instant::now();
         let cluster_store = Some(
             log.cluster
@@ -241,12 +248,11 @@ impl Runtime {
     }
 }
 
-fn collect_transient(live: &HashMap<Epoch, Arc<Live>>, store: &mut Store<'_>) {
-    for inbox in live.values().filter_map(|live| live.inbox.as_ref()) {
-        inbox
-            .lock()
-            .unwrap()
-            .visit_messages(|message| store.visit(message));
+impl LiveQueues {
+    fn collect_transient(&mut self, live: &HashMap<Epoch, Arc<Live>>, store: &mut Store<'_>) {
+        self.visit_transient(live, |_, inbox| {
+            inbox.visit_messages(|message| store.visit(message))
+        });
     }
 }
 

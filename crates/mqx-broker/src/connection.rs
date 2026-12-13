@@ -1349,6 +1349,7 @@ impl Active<'_> {
             }
             Some(message) if qos == QoS::ExactlyOnce => {
                 let mut inbox = inbox.lock().unwrap();
+                let empty = inbox.next_expiry().is_none();
                 match inbox.receive(id, message, config) {
                     Receive::Quota => {
                         self.broker.0.traffic.add(Metric::Dropped, 1);
@@ -1360,7 +1361,14 @@ impl Active<'_> {
                         }
                     }
                     Receive::Duplicate => Reply::ProtocolError,
-                    Receive::Accepted => Reply::NoChange,
+                    Receive::Accepted => {
+                        if empty {
+                            // Runtime locks before inboxes, never the reverse.
+                            drop(inbox);
+                            self.broker.track_transient_incoming(self.live.lease.epoch);
+                        }
+                        Reply::NoChange
+                    }
                 }
             }
             Some(message) => {

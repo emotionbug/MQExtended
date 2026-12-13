@@ -161,6 +161,7 @@ struct LocalLog {
 struct Runtime {
     local: Option<LocalLog>,
     live: HashMap<Epoch, Arc<Live>>,
+    queues: LiveQueues,
     pending: HashMap<ClaimToken, Pending>,
     // Only failed or cancelled attempts enter cleanup. Active disconnects
     // still fence snapshot recovery but the retry worker never scans them.
@@ -175,6 +176,52 @@ struct Runtime {
     verdict_resolver: Option<external::Resolver>,
     queue_expiry_running: bool,
     iot_confirmations: HashMap<[u8; 16], Option<oneshot::Sender<()>>>,
+}
+
+// Socket workers can drain a queue without locking Runtime. Index the
+// first packet, then prune empty queues at the next sample or expiry pass.
+#[derive(Default)]
+struct LiveQueues {
+    transient: BTreeSet<Epoch>,
+    reserved: BTreeSet<Epoch>,
+}
+
+impl LiveQueues {
+    fn visit_transient(
+        &mut self,
+        live: &HashMap<Epoch, Arc<Live>>,
+        mut visit: impl FnMut(&Live, &mut Inbox),
+    ) {
+        self.transient.retain(|epoch| {
+            let socket = &live[epoch];
+            let mut inbox = socket.inbox.as_ref().unwrap().lock().unwrap();
+            if inbox.next_expiry().is_none() {
+                return false;
+            }
+            visit(socket, &mut inbox);
+            inbox.next_expiry().is_some()
+        });
+    }
+
+    fn expire(&mut self, live: &HashMap<Epoch, Arc<Live>>, now: Duration, config: &BrokerConfig) {
+        self.visit_transient(live, |socket, inbox| {
+            if inbox
+                .next_expiry()
+                .is_some_and(|time| time.saturating_sub(Duration::from_secs(3600)) <= now)
+                && inbox.expire(now) != 0
+            {
+                if inbox.has_outbound(config) {
+                    socket.ready.notify_one();
+                }
+                socket.drained.notify_waiters();
+            }
+        });
+        self.reserved.retain(|epoch| {
+            let mut outbox = live[epoch].outbox.lock().unwrap();
+            outbox.expire(now);
+            !outbox.packets.is_empty()
+        });
+    }
 }
 
 struct PendingIotConfirmation<'a> {
@@ -1058,6 +1105,13 @@ impl Broker {
                 .get_or_insert_with(|| watch::Sender::new(local.state.persistence_changes))
                 .subscribe(),
         )
+    }
+
+    pub(super) fn track_transient_incoming(&self, epoch: Epoch) {
+        let mut runtime = self.0.runtime.lock().unwrap();
+        if runtime.live.contains_key(&epoch) {
+            runtime.queues.transient.insert(epoch);
+        }
     }
 
     pub(super) fn count_transient_ack(&self, ack: crate::inbox::Ack) {
@@ -2309,6 +2363,9 @@ impl Machine {
             }
         });
         shrink_registry(&mut runtime.live);
+        let Runtime { live, queues, .. } = &mut *runtime;
+        queues.transient.retain(|epoch| live.contains_key(epoch));
+        queues.reserved.retain(|epoch| live.contains_key(epoch));
         runtime
             .cleanup
             .retain(|_, disconnect| self.state.owns(self.owner, &disconnect.lease));
@@ -2352,6 +2409,8 @@ impl Machine {
 impl Runtime {
     fn remove_live(&mut self, epoch: Epoch) -> Option<Arc<Live>> {
         let live = self.live.remove(&epoch);
+        self.queues.transient.remove(&epoch);
+        self.queues.reserved.remove(&epoch);
         shrink_registry(&mut self.live);
         live
     }
@@ -2488,6 +2547,7 @@ impl Runtime {
                         outbox.packets.push_back(packet);
                         drop(outbox);
                         if first {
+                            self.queues.reserved.insert(owner);
                             live.ready.notify_one();
                         }
                     }
@@ -2504,6 +2564,9 @@ impl Runtime {
                     };
                     if outbox.interrupted || outbox.packets.len() >= maximum {
                         continue;
+                    }
+                    if outbox.packets.is_empty() {
+                        self.queues.reserved.insert(owner);
                     }
                     outbox.packets.push_back(Outbound::Publish {
                         delivery: packet,
@@ -2559,7 +2622,11 @@ impl Runtime {
             if packet.dedup_id.is_some() && inbox.receive_maximum.is_some() {
                 packet.dedup_id = None;
             }
+            let empty = inbox.next_expiry().is_none();
             let result = inbox.offer(packet, true, QoS::ExactlyOnce, config);
+            if empty && matches!(result, Offer::Ready | Offer::Queued) {
+                self.queues.transient.insert(epoch);
+            }
             if matches!(result, Offer::Queued | Offer::FirstDrop | Offer::Dropped)
                 && let Some(local) = &mut self.local
                 && local.backlogged_recipient.is_none()
@@ -2773,23 +2840,8 @@ async fn expire_live_queues(inner: Weak<Inner>, mut shutdown: watch::Receiver<bo
         if let Some(local) = &mut runtime.local {
             local.prune_security_watches(false);
         }
-        let config = broker.0.config.startup();
-        for live in runtime.live.values() {
-            if let Some(inbox) = &live.inbox {
-                let mut inbox = inbox.lock().unwrap();
-                if inbox
-                    .next_expiry()
-                    .is_some_and(|time| time.saturating_sub(Duration::from_secs(3600)) <= now)
-                    && inbox.expire(now) != 0
-                {
-                    if inbox.has_outbound(config) {
-                        live.ready.notify_one();
-                    }
-                    live.drained.notify_waiters();
-                }
-            }
-            live.outbox.lock().unwrap().expire(now);
-        }
+        let Runtime { live, queues, .. } = &mut *runtime;
+        queues.expire(live, now, broker.0.config.startup());
     }
 }
 
@@ -3335,6 +3387,53 @@ mod tests {
         broker.shutdown_cluster().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn transient_qos2_counts_until_release_or_expiry_and_can_refill() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let broker = Broker::new(BrokerConfig {
+            allow_anonymous: true,
+            ..Default::default()
+        });
+        let (mut peer, server) = tokio::io::duplex(128);
+        let serving = broker.clone();
+        let task =
+            tokio::spawn(async move { serving.serve(server, ConnectionInfo::default()).await });
+        let stored = || {
+            broker
+                .sample_node(Owner::LOCAL)
+                .traffic
+                .get(Metric::StoredBytes)
+        };
+        let mut reply = [0; 4];
+        peer.write_all(b"\x10\x0f\x00\x04MQTT\x04\x02\x00\x00\x00\x03src")
+            .await
+            .unwrap();
+        peer.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [0x20, 2, 0, 0]);
+        for expire in [false, true] {
+            peer.write_all(b"\x34\x09\x00\x01q\x00\x01held")
+                .await
+                .unwrap();
+            peer.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [0x50, 2, 0, 1]);
+            assert_eq!(stored(), 4);
+            if expire {
+                let now = broker.now() + crate::inbox::MAX_MESSAGE_AGE + Duration::from_secs(3600);
+                let mut runtime = broker.0.runtime.lock().unwrap();
+                let Runtime { live, queues, .. } = &mut *runtime;
+                queues.expire(live, now, broker.0.config.startup());
+            }
+            assert_eq!(stored(), if expire { 0 } else { 4 });
+            peer.write_all(b"\x62\x02\x00\x01").await.unwrap();
+            peer.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [0x70, 2, 0, 1]);
+            assert_eq!(stored(), 0);
+        }
+        peer.write_all(b"\xe0\x00").await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     #[test]
     fn reserved_send_effect_releases_payload_but_preserves_its_reply_slot() {
         let message = Publication::legacy(
@@ -3497,6 +3596,13 @@ mod tests {
                     Reply::PublishReason(R::NO_MATCHING_SUBSCRIBERS.0),
                     Reply::PublishReason(R::SUCCESS.0),
                 ]
+            );
+            assert_eq!(
+                broker
+                    .sample_node(Owner::LOCAL)
+                    .traffic
+                    .get(Metric::StoredBytes),
+                if persistent { 0 } else { 8 }
             );
             for (mid, payload) in [(1, &b"one"[..]), (2, &b"three"[..])] {
                 assert!(matches!(
