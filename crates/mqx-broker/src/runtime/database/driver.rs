@@ -123,6 +123,7 @@ impl Driver {
     pub(super) async fn connect(
         db: SharedDatabaseConfig,
         settings: Settings,
+        journal: bool,
     ) -> ResultDb<(Self, Wake)> {
         match settings {
             Settings::Postgres(mut config, tls) => {
@@ -152,13 +153,16 @@ impl Driver {
                     Ok(())
                 });
                 let wake = Wake::Listen(notify, reader);
-                client.batch_execute("SET synchronous_commit=on; SET statement_timeout='4s'; SET idle_in_transaction_session_timeout='4s'; LISTEN mqextended_changed").await?;
-                client
-                    .query_one(
-                        "SELECT set_config('mqx.node_id', $1, false)",
-                        &[&db.node_id.to_string()],
-                    )
-                    .await?;
+                client.batch_execute("SET synchronous_commit=on; SET statement_timeout='4s'; SET idle_in_transaction_session_timeout='4s'").await?;
+                if journal {
+                    client.batch_execute("LISTEN mqextended_changed").await?;
+                    client
+                        .query_one(
+                            "SELECT set_config('mqx.node_id', $1, false)",
+                            &[&db.node_id.to_string()],
+                        )
+                        .await?;
+                }
                 Ok((Self::Postgres(client), wake))
             }
             Settings::Mysql(mut opts) => {

@@ -14,7 +14,7 @@ use driver::{
 };
 pub use settings::{Engine, SchemaMode, SharedDatabaseConfig};
 use std::io;
-use tokio::time::{interval, timeout, timeout_at};
+use tokio::time::{timeout, timeout_at};
 const HEARTBEAT: Duration = Duration::from_secs(1);
 // Stop locally before PostgreSQL can replace the owner (six seconds).
 const LOCAL_LEASE: Duration = Duration::from_secs(4);
@@ -40,6 +40,10 @@ enum Error {
     Encode(#[from] rmp_serde::encode::Error),
     #[error("invalid database record: {0}")]
     Decode(#[from] rmp_serde::decode::Error),
+    #[error("shared database lease renewal timed out")]
+    LeaseTimeout,
+    #[error("shared database journal deadline exceeded")]
+    JournalTimeout,
     #[error("shared database lease lost")]
     Fenced,
     #[error("gap in shared database journal after position {0}")]
@@ -57,6 +61,7 @@ enum Entry {
 enum Request {
     Append(Box<Command>, bool, oneshot::Sender<Option<Applied>>),
     Refresh(oneshot::Sender<()>),
+    Coordinator(oneshot::Sender<bool>),
     Visible(i64, oneshot::Sender<bool>),
     Stop(oneshot::Sender<()>),
 }
@@ -89,23 +94,29 @@ impl SharedDatabaseConfig {
         Ok(version)
     }
 
-    async fn open(self) -> Result<(Driver, driver::Wake), ClusterError> {
-        let engine = self.engine;
-        let mode = self.schema_mode;
+    async fn connect(self, journal: bool) -> Result<(Driver, driver::Wake), ClusterError> {
         let (config, settings) =
             tokio::task::spawn_blocking(move || self.settings().map(|s| (self, s)))
                 .await
                 .map_err(io::Error::other)??;
-        let (mut client, wake) =
-            timeout(Duration::from_secs(20), Driver::connect(config, settings))
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "database connection or AWS credentials timeout",
-                    )
-                })?
-                .map_err(io::Error::other)?;
+        timeout(
+            Duration::from_secs(20),
+            Driver::connect(config, settings, journal),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "database connection or AWS credentials timeout",
+            )
+        })?
+        .map_err(|e| io::Error::other(e).into())
+    }
+
+    async fn open(self) -> Result<(Driver, driver::Wake), ClusterError> {
+        let engine = self.engine;
+        let mode = self.schema_mode;
+        let (mut client, wake) = self.connect(true).await?;
         // No lease exists yet. A cold MySQL install can spend several seconds
         // committing individual CREATE TABLEs before the first broker registers.
         let schema_timeout = match mode {
@@ -129,21 +140,28 @@ impl Database {
         config: SharedDatabaseConfig,
         machine: Machine,
     ) -> Result<Self, ClusterError> {
-        let (client, mut wake) = config.open().await?;
+        // No lease is registered until all three sessions are ready. Only the
+        // journal connection listens for peer writes or installs the schema.
+        let ((client, mut wake), heartbeat, projection) = tokio::try_join!(
+            config.clone().open(),
+            config.clone().connect(false),
+            config.connect(false)
+        )?;
+        let applied = machine.applied.subscribe();
         let owner = machine.owner;
         let view = Arc::new(View {
             machine: RwLock::new(machine),
             members: RwLock::default(),
         });
         let (renew, lease) = watch::channel(None);
-        let (sender, mut rx) = mpsc::channel(128);
+        let (sender, rx) = mpsc::channel(128);
         let mut worker = Worker {
             client,
             id: owner.node as i64,
             token: owner.incarnation,
             view: view.clone(),
             applied: 0,
-            renew,
+            renew: renew.clone(),
         };
         match timeout(TIMEOUT, worker.initialize()).await {
             Ok(Ok(())) => (),
@@ -155,28 +173,41 @@ impl Database {
                 );
             }
         }
+        let mut tasks = tokio::task::JoinSet::new();
+        let id = worker.id;
+        tasks.spawn(renew_lease(
+            heartbeat,
+            view.clone(),
+            id,
+            worker.token,
+            applied,
+            renew.clone(),
+        ));
+        tasks.spawn(projection::run(projection, view.clone(), id));
         tokio::spawn(async move {
-            let mut beat = interval(HEARTBEAT);
-            beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                let deadline = worker.renew.borrow().expect("registered database lease");
-                let step = async {
-                    tokio::select! {
-                        biased;
-                        _ = beat.tick() => worker.heartbeat().await.map(|()| true),
-                        request = rx.recv() => worker.handle(request).await,
-                        result = wake.next() => { result?; worker.refresh().await.map(|()| true) },
+            let result = tokio::select! {
+                biased;
+                ended = tasks.join_next() => match ended.expect("two maintenance tasks") {
+                    Err(e) => Err(Error::Join(e)),
+                    Ok(Err(e)) => Err(e),
+                    Ok(Ok(())) => Err(Error::Fenced),
+                },
+                result = worker.run(rx, &mut wake) => result,
+            };
+            // Never race renewal against retiring this incarnation or have two
+            // local writers racing the final journal drain.
+            tasks.shutdown().await;
+            match result {
+                Ok(reply) => {
+                    if let Err(error) = worker.stop().await {
+                        tracing::error!(%error, "shared database shutdown failed");
+                    } else if let Some(tx) = reply {
+                        let _ = tx.send(());
                     }
-                };
-                match timeout_at(deadline, step).await {
-                    Ok(Ok(true)) => continue,
-                    Ok(Ok(false)) => break,
-                    Ok(Err(error)) => tracing::error!(%error, "shared database stopped"),
-                    Err(_) => tracing::error!("shared database lease renewal timed out"),
                 }
-                break;
+                Err(error) => tracing::error!(%error, "shared database stopped"),
             }
-            worker.renew.send_replace(None);
+            renew.send_replace(None);
         });
         Ok(Self {
             view,
@@ -212,10 +243,6 @@ impl Database {
             .unwrap()
             .coordinator
             .filter(|_| self.serving())
-    }
-
-    pub(super) fn alive(&self, node: u64) -> bool {
-        self.view.members.read().unwrap().nodes.contains_key(&node)
     }
 
     pub(super) fn sample(&self, sample: NodeSample) {
@@ -267,6 +294,10 @@ impl Database {
             .await?;
         Ok(applied.expect("ordinary writes do not require the coordinator"))
     }
+    pub(super) async fn confirm_coordinator(&self) -> Result<bool, ClusterError> {
+        self.request(Request::Coordinator).await
+    }
+
     pub(super) async fn submit_if_coordinator(
         &self,
         command: Command,
@@ -290,6 +321,51 @@ impl Database {
 
     pub(super) async fn shutdown(&self) -> Result<(), ClusterError> {
         self.request(Request::Stop).await
+    }
+}
+
+// Isolate renewal from journal locks, replay and projection I/O. A local
+// deadline can only move forward after this token's update is committed.
+async fn renew_lease(
+    (mut client, _guard): (Driver, driver::Wake),
+    view: Arc<View>,
+    id: i64,
+    token: [u8; 16],
+    applied: watch::Receiver<u64>,
+    renew: watch::Sender<Option<Instant>>,
+) -> ResultDb<()> {
+    let mut deadline = renew.borrow().expect("registered database lease");
+    let mut beat = tokio::time::interval_at(deadline - (LOCAL_LEASE - HEARTBEAT), HEARTBEAT);
+    beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        beat.tick().await;
+        let started = Instant::now();
+        if started >= deadline {
+            return Err(Error::LeaseTimeout);
+        }
+        let position = *applied.borrow() as i64;
+        let sample = view
+            .members
+            .read()
+            .unwrap()
+            .sample
+            .map(|s| rmp_serde::to_vec(&s))
+            .transpose()?;
+        let updated = timeout_at(deadline, async {
+            // A visibility fence can already have recorded a newer position.
+            let count = client.exec("UPDATE {db}nodes SET expires={expires},applied=GREATEST(applied,?),{sample}=? WHERE id=? AND token=? AND expires>{now}",
+                vec![Int(position), Data(sample), Int(id), Token(token)]).await?;
+            client.flush_oracle().await?;
+            Ok::<_, Error>(count)
+        }).await.map_err(|_| Error::LeaseTimeout)??;
+        if updated != 1 {
+            return Err(Error::Fenced);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::LeaseTimeout);
+        }
+        deadline = started + LOCAL_LEASE;
+        renew.send_replace(Some(deadline));
     }
 }
 
@@ -342,7 +418,7 @@ impl Worker {
         let expired = self
             .client
             .query(
-                "SELECT id FROM {db}nodes WHERE expires<={now} OR id=? ORDER BY id",
+                "SELECT id FROM {db}nodes WHERE expires<={now} OR id=? ORDER BY id FOR UPDATE",
                 vec![Int(leaving)],
             )
             .await?;
@@ -459,28 +535,41 @@ impl Worker {
         self.renew.send_replace(Some(deadline));
         Ok(())
     }
-    async fn members(&mut self) -> ResultDb<()> {
+    // Live IDs are strictly positive. Let the database clock mark expired
+    // peers in the same read that determines who should retire them.
+    async fn members(&mut self) -> ResultDb<bool> {
         let rows = self
             .client
             .query(
-                "SELECT id,{sample} FROM {db}nodes WHERE expires>{now}",
-                vec![],
+                "SELECT CASE WHEN expires>{now} THEN id ELSE 0 END,{sample}
+                 FROM {db}nodes WHERE id<>? OR token=?",
+                vec![Int(self.id), Token(self.token)],
             )
             .await?;
         let mut nodes = BTreeMap::new();
+        let mut expired = false;
         for mut row in rows {
+            let id = row.number(0)?;
+            if id == 0 {
+                expired = true;
+                continue;
+            }
             nodes.insert(
-                row.number(0)? as u64,
+                id as u64,
                 row.bytes(1)?
                     .as_deref()
                     .map(rmp_serde::from_slice)
                     .transpose()?,
             );
         }
+        let local = self.id as u64;
+        if !nodes.contains_key(&local) {
+            return Err(Error::Fenced);
+        }
         let mut members = self.view.members.write().unwrap();
         members.coordinator = nodes.keys().next().copied();
         members.nodes = nodes;
-        Ok(())
+        Ok(expired && members.coordinator == Some(local))
     }
     async fn check_owner(&mut self, coordinator: bool) -> ResultDb<bool> {
         let rows = self
@@ -506,55 +595,201 @@ impl Worker {
             .number(0)?
             == 0)
     }
-    async fn handle(&mut self, request: Option<Request>) -> ResultDb<bool> {
-        match request {
-            Some(Request::Append(command, coordinator, reply)) => {
-                if reply.is_closed() {
-                    return Ok(true);
+    async fn run(
+        &mut self,
+        mut rx: mpsc::Receiver<Request>,
+        wake: &mut driver::Wake,
+    ) -> ResultDb<Option<oneshot::Sender<()>>> {
+        let mut beat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+        beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut pending = None;
+        loop {
+            // Only a blocked operation, not an idle client, has a deadline.
+            let request = tokio::select! {
+                biased;
+                _ = beat.tick() => {
+                    timeout(TIMEOUT, self.heartbeat()).await.map_err(|_| Error::JournalTimeout)??;
+                    continue;
                 }
-                let entry = Entry::Command(command);
-                let pos = self.lock().await?;
-                if !self.check_owner(coordinator).await? {
-                    self.client.finish(false).await?;
-                    let _ = reply.send(None);
-                    return Ok(true);
+                r = async { match pending.take() { Some(r) => Some(r), None => rx.recv().await } } => r,
+                result = wake.next() => {
+                    result?;
+                    timeout(TIMEOUT, self.refresh()).await.map_err(|_| Error::JournalTimeout)??;
+                    continue;
                 }
-                self.append(pos + 1, &entry).await?;
-                self.client.finish(true).await?;
-                self.catch_up(pos).await?;
-                let result = self.apply(pos + 1, entry)?;
-                let _ = reply.send(result);
-            }
-            Some(Request::Refresh(reply)) => {
-                self.refresh().await?;
-                let _ = reply.send(());
-            }
-            Some(Request::Visible(index, reply)) => {
-                let waiting=self.client.one("SELECT COUNT(*) FROM {db}nodes WHERE id<>? AND applied<? AND expires>{now}",vec![Int(self.id),Int(index)]).await?.number(0)?;
-                let _ = reply.send(waiting == 0);
-            }
-            stop @ (Some(Request::Stop(_)) | None) => {
-                let now = self.now();
-                let pos = self.lock().await?;
-                self.check_owner(false).await?;
-                let end = self.retire(pos, self.id, now).await?;
-                let last = self
-                    .client
-                    .one("SELECT COUNT(*) FROM {db}nodes", vec![])
-                    .await?
-                    .number(0)?
-                    == 0;
-                self.client.finish(true).await?;
-                if last {
-                    self.materialize(Some(end)).await?;
+            };
+            let request = match request {
+                Some(Request::Stop(reply)) => return Ok(Some(reply)),
+                None => return Ok(None),
+                Some(request) => request,
+            };
+            timeout(TIMEOUT, async {
+                match request {
+                    Request::Append(_, _, _) => {
+                        pending = self.commit_batch(request, &mut rx).await?;
+                    }
+                    Request::Refresh(reply) => {
+                        self.refresh().await?;
+                        let _ = reply.send(());
+                    }
+                    Request::Coordinator(reply) => {
+                        let _ = reply.send(self.check_owner(true).await?);
+                    }
+                    Request::Visible(index, reply) => {
+                        let waiting = self.client.one("SELECT COUNT(*) FROM {db}nodes WHERE id<>? AND applied<? AND expires>{now}", vec![Int(self.id),Int(index)]).await?.number(0)?;
+                        let _ = reply.send(waiting == 0);
+                    }
+                    Request::Stop(_) => unreachable!(),
                 }
-                if let Some(Request::Stop(tx)) = stop {
-                    let _ = tx.send(());
+                Ok::<_, Error>(())
+            }).await.map_err(|_| Error::JournalTimeout)??;
+        }
+    }
+
+    // A read, visibility barrier, shutdown or change in required ownership ends
+    // the batch. Keep a journal position per command for replay and fences.
+    async fn commit_batch(
+        &mut self,
+        first: Request,
+        rx: &mut mpsc::Receiver<Request>,
+    ) -> ResultDb<Option<Request>> {
+        const MAX_ENTRIES: usize = 32;
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        let Request::Append(command, coordinator, reply) = first else {
+            unreachable!()
+        };
+        if reply.is_closed() {
+            return Ok(None);
+        }
+        let first = Entry::Command(command);
+        let data = rmp_serde::to_vec_named(&first)?;
+        let mut size = data.len();
+        let mut encoded = vec![data];
+        let mut entries = vec![(first, reply)];
+        let mut pending = None;
+        // Serialize before taking the global ordering lock. Give other ready
+        // publishers one scheduling turn without waiting on a batching timer.
+        if rx.is_empty() && !coordinator {
+            tokio::task::yield_now().await;
+        }
+        while entries.len() < MAX_ENTRIES && size < MAX_BYTES {
+            match rx.try_recv() {
+                Ok(Request::Append(cmd, required, tx)) if required == coordinator => {
+                    if tx.is_closed() {
+                        continue;
+                    }
+                    let entry = Entry::Command(cmd);
+                    let data = rmp_serde::to_vec_named(&entry)?;
+                    size += data.len();
+                    encoded.push(data);
+                    entries.push((entry, tx));
                 }
-                return Ok(false);
+                other => {
+                    pending = other.ok();
+                    break;
+                }
             }
         }
-        Ok(true)
+        let base = if let Driver::Postgres(client) = &self.client {
+            let Some(base) =
+                Self::commit_postgres(client, self.id, &self.token, coordinator, &encoded).await?
+            else {
+                for (_, reply) in entries {
+                    let _ = reply.send(None);
+                }
+                return Ok(pending);
+            };
+            base
+        } else {
+            let pos = self.lock().await?;
+            if !self.check_owner(coordinator).await? {
+                self.client.finish(false).await?;
+                for (_, reply) in entries {
+                    let _ = reply.send(None);
+                }
+                return Ok(pending);
+            }
+            let end = pos + encoded.len() as i64;
+            self.client
+                .exec("UPDATE {db}head SET pos=?", vec![Int(end)])
+                .await?;
+            let rows = encoded
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| [Int(pos + i as i64 + 1), Data(Some(data))])
+                .collect();
+            self.client.insert_rows("journal (pos,data)", rows).await?;
+            self.client.finish(true).await?;
+            pos
+        };
+        self.catch_up(base).await?;
+        for (i, (entry, tx)) in entries.into_iter().enumerate() {
+            let result = self.apply(base + i as i64 + 1, entry)?;
+            let _ = tx.send(result);
+        }
+        Ok(pending)
+    }
+
+    // tokio-postgres sends queries in first-poll order. Pipeline these three
+    // commands on one connection, but keep the ownership check in a separate
+    // statement: READ COMMITTED needs a fresh snapshot after the lock wait.
+    async fn commit_postgres(
+        client: &tokio_postgres::Client,
+        id: i64,
+        token: &[u8; 16],
+        coordinator: bool,
+        encoded: &[Vec<u8>],
+    ) -> ResultDb<Option<i64>> {
+        use tokio_postgres::types::{ToSql, Type};
+        let params: &[(&(dyn ToSql + Sync), Type)] = &[
+            (&id, Type::INT8),
+            (token, Type::BYTEA),
+            (&encoded, Type::BYTEA_ARRAY),
+            (&coordinator, Type::BOOL),
+        ];
+        let ((), rows, ()) = tokio::try_join!(
+            biased;
+            client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pos FROM mqextended.head FOR UPDATE"),
+            client.query_typed("WITH owner AS (
+                SELECT NOT $4 OR NOT EXISTS (
+                    SELECT 1 FROM mqextended.nodes WHERE id < $1 AND expires > clock_timestamp()
+                ) AS eligible
+                FROM mqextended.nodes WHERE id=$1 AND token=$2 AND expires>clock_timestamp()
+            ), advanced AS (
+                UPDATE mqextended.head SET pos=pos+cardinality($3)
+                WHERE (SELECT eligible FROM owner)
+                RETURNING pos-cardinality($3) AS base
+            ), written AS (
+                INSERT INTO mqextended.journal (pos,data)
+                SELECT base + n, data FROM advanced, unnest($3) WITH ORDINALITY AS batch(data,n)
+            ) SELECT base, CASE WHEN base IS NOT NULL THEN
+                pg_notify('mqextended_changed',current_setting('mqx.node_id'))
+            END FROM owner LEFT JOIN advanced ON true", params),
+            client.batch_execute("COMMIT"),
+        )?;
+        let row = rows.first().ok_or(Error::Fenced)?;
+        match row.try_get(0)? {
+            None if !coordinator => Err(Error::BadRow),
+            position => Ok(position),
+        }
+    }
+
+    async fn stop(&mut self) -> ResultDb<()> {
+        let now = self.now();
+        let pos = self.lock().await?;
+        self.check_owner(false).await?;
+        let end = self.retire(pos, self.id, now).await?;
+        let last = self
+            .client
+            .one("SELECT COUNT(*) FROM {db}nodes", vec![])
+            .await?
+            .number(0)?
+            == 0;
+        self.client.finish(true).await?;
+        if last {
+            self.drain_rows(end).await?;
+        }
+        Ok(())
     }
     fn now(&self) -> Duration {
         self.view
@@ -607,7 +842,7 @@ impl Worker {
         if fence {
             self.client
                 .exec(
-                    "UPDATE {db}nodes SET applied=? WHERE id=? AND token=?",
+                    "UPDATE {db}nodes SET applied=GREATEST(applied,?) WHERE id=? AND token=?",
                     vec![Int(end), Int(self.id), Token(self.token)],
                 )
                 .await?;
@@ -616,6 +851,15 @@ impl Worker {
         Ok(())
     }
     fn apply(&mut self, index: i64, entry: Entry) -> ResultDb<Option<Applied>> {
+        // The lease task and journal run independently. Do not dispatch
+        // effects if a stalled commit returns after the local deadline.
+        if self
+            .renew
+            .borrow()
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            return Err(Error::LeaseTimeout);
+        }
         if index != self.applied + 1 {
             return Err(Error::Gap(self.applied));
         }
@@ -639,30 +883,14 @@ impl Worker {
     }
 
     async fn heartbeat(&mut self) -> ResultDb<()> {
-        let deadline = Instant::now() + LOCAL_LEASE;
-        let now = self.now();
-        let sample = self
-            .view
-            .members
-            .read()
-            .unwrap()
-            .sample
-            .map(|s| rmp_serde::to_vec(&s))
-            .transpose()?;
-        let pos = self.lock().await?;
-        if self.client.exec("UPDATE {db}nodes SET expires={expires},applied=?,{sample}=? WHERE id=? AND token=? AND expires>{now}",vec![Int(self.applied),Data(sample),Int(self.id),Token(self.token)]).await?==0 {
-            return Err(Error::Fenced);
+        if self.members().await? {
+            // Registration may have changed during lock acquisition. Retire
+            // only rows still expired after we hold the ordering lock.
+            let pos = self.lock().await?;
+            self.check_owner(false).await?;
+            self.retire(pos, 0, self.now()).await?;
+            self.client.finish(true).await?;
         }
-        self.retire(pos, 0, now).await?;
-        self.client.finish(true).await?;
-        self.renew.send_replace(Some(deadline));
-        self.members().await?;
-        self.refresh().await?;
-        if self.view.members.read().unwrap().coordinator == Some(self.id as u64) {
-            self.materialize(None).await?;
-        } else {
-            self.follow_materialization().await?;
-        }
-        Ok(())
+        self.refresh().await
     }
 }

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Weak};
 
 use crate::ClusterError;
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
@@ -170,16 +171,26 @@ impl Proposal {
 }
 
 pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposal>) {
+    // Pipeline only groups already waiting in the same burst. Requests that
+    // arrive during a commit coalesce in the channel instead of occupying
+    // every pipeline slot with a single operation.
+    const PIPELINE: usize = 4;
+    let mut inflight = FuturesOrdered::new();
     let mut next = None;
     loop {
-        let Some(first) = (match next.take() {
-            Some(next) => Some(next),
-            None => requests.recv().await,
-        }) else {
-            return;
+        let first = if let Some(next) = next.take() {
+            next
+        } else if let Ok(request) = requests.try_recv() {
+            request
+        } else {
+            while inflight.next().await.is_some() {}
+            let Some(request) = requests.recv().await else {
+                break;
+            };
+            request
         };
         let Some(inner) = inner.upgrade() else {
-            return;
+            break;
         };
         let Log::Replicated(log) = &inner.log else {
             unreachable!()
@@ -208,8 +219,16 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
             output += more_output;
             group.push(request);
         }
-        // One transaction at a time; group requests arriving during the commit.
-        submit(inner, group, eager).await;
+        if eager && (!inflight.is_empty() || next.is_some() || !requests.is_empty()) {
+            inflight.push_back(submit(inner, group, true));
+            if inflight.len() == PIPELINE {
+                while inflight.next().await.is_some() {}
+            }
+        } else {
+            // Control operations are barriers, including their peer fences.
+            while inflight.next().await.is_some() {}
+            submit(inner, group, eager).await;
+        }
     }
 }
 

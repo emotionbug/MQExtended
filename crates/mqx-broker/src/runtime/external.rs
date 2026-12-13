@@ -357,14 +357,16 @@ impl Runtime {
 }
 
 fn responsible(inner: &Inner, target: VerdictTarget) -> bool {
-    let owner = target.owner();
     match &inner.log {
         Log::Local { .. } => true,
         Log::Replicated(log) => {
+            // Membership samples can predate a client's claim. Only an
+            // ordered disconnect or node loss makes its session ownerless.
             log.clock_anchor().is_some()
-                && (owner == Some(log.owner)
-                    || (log.cluster.coordinator() == Some(log.owner.node)
-                        && owner.is_none_or(|owner| !log.cluster.alive(owner.node))))
+                && match target.owner() {
+                    Some(owner) => owner == log.owner,
+                    None => log.cluster.coordinator() == Some(log.owner.node),
+                }
         }
     }
 }
@@ -436,6 +438,15 @@ async fn run(
                 let plugins = plugins.clone();
                 let inner = inner.clone();
                 tasks.spawn(async move {
+                    // A lower-ID broker might have registered since our last
+                    // heartbeat. Check before contacting the offline ACL backend.
+                    if target.owner().is_none()
+                        && let Log::Replicated(log) = &node.log
+                        && !matches!(log.cluster.confirm_coordinator().await, Ok(true))
+                    {
+                        return (target, keys);
+                    }
+                    drop(node);
                     let now = || inner.upgrade().map(|node| Broker(node).now());
                     let mut verdicts = Vec::with_capacity(keys.len());
                     for key in &*keys {

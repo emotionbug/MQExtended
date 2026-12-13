@@ -392,7 +392,7 @@ impl Broker {
         }))
     }
 
-    /// Open one database session. Supply external policy handles before journal replay.
+    /// Start a shared broker. Supply external policy handles before journal replay.
     pub async fn shared_database(
         config: BrokerConfig,
         database: SharedDatabaseConfig,
@@ -2090,10 +2090,14 @@ impl ReplicatedLog {
         let fence = Self::needs_fence(&command);
         // Never retry a write after the commit outcome becomes uncertain.
         let started = Instant::now();
-        let applied = if matches!(&command, Command::IotLogging(_, Some(_), _)) {
-            // The prior local binding check must never survive a redirect.
+        let offline_acl =
+            matches!(&command, Command::ResolveVerdicts { target, .. } if target.owner().is_none());
+        let applied = if offline_acl || matches!(&command, Command::IotLogging(_, Some(_), _)) {
+            // Never commit a predecessor's callback result. The new coordinator
+            // redrives parked ACL checks, while logging reports the redirect.
             match self.cluster.submit_if_coordinator(command).await {
                 Ok(Some(applied)) => Ok(applied),
+                Ok(None) if offline_acl => return Ok(Reply::NoChange),
                 Ok(None) => return Ok(Reply::Iot(Box::new(iot_logging::not_logging_leader()))),
                 Err(error) => Err(error),
             }

@@ -6,6 +6,8 @@ Start with one broker. Add a second if clients need to reconnect while the first
 
 Create a separate database for each deployment (a user schema on Oracle). By default, `schema_mode` is `auto`: the broker applies missing SQL on startup. It needs permission to create tables and, on PostgreSQL, the `mqextended` schema. If a DBA manages the database, [use manual mode](#apply-the-sql-yourself).
 
+Allow three database connections per broker: one for the journal, one for lease renewal and one for MQTT rows. Allow extra connections for rolling upgrades and `--check-schema`.
+
 Put the connection details in a file readable only by the broker. For `/etc/mqextended/database.conf`, choose **one** line:
 
 | `engine` | File contents |
@@ -73,7 +75,7 @@ Use this on RDS or any installation where the broker must not create tables. The
 
 ## Inspect MQTT data
 
-Use read-only queries. The coordinator updates these tables on its heartbeat, so the newest commits may still be in the journal. Compare `mqtt_state.applied` with `head.pos` to see how far the rows have caught up.
+Use read-only queries. The coordinator updates these tables in the background, normally once per second. The newest commits may still be in the journal. Compare `mqtt_state.applied` with `head.pos` to see how far the rows have caught up.
 
 PostgreSQL examples:
 

@@ -2,18 +2,18 @@
 //! coordinator writes rows. Its row lock fences concurrent handovers without
 //! holding the journal writer lock while copying a busy client's queue.
 use super::{
-    Driver, Error, ResultDb, State, Worker,
+    Driver, Error, ResultDb, State, View, Worker,
     driver::{Param, Row},
 };
 use crate::{
     inbox::{Message, rows::Packet},
-    state::rows::{FilterRow, Metadata, SessionRow},
+    state::rows::{Client, FilterRow, Metadata, SessionRow},
 };
 use Param::{Data, Int, Key, Label, Text};
 use mqx_codec::{PacketId, QoS};
 use openssl::sha::{Sha256, sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -39,105 +39,210 @@ impl Publication {
     }
 }
 
-// Replacing a client and its children is atomic. Publications are immutable:
-// even a large fan-out writes the bytes only once, not once per delivery.
+// A client header is independent of its subscriptions and its inbox. Never
+// delete a live session merely to update it: both child tables cascade.
+const SESSIONS: &str =
+    "client_key,epoch,owner_node,persistent,expires_at,delivery_count,attributes,client_id";
+const FILTERS: &str =
+    "client_key,sub_order,topic_filter,qos,bridge,no_local,retain_as_published,identifier";
+const PACKETS: &str =
+    "client_key,seq_no,queue_kind,packet_id,qos,phase,duplicate_flag,message_key,attributes";
+const RETAINED: &str = "topic_key,message_key,path_order,topic";
+
+type Topic = Option<(Vec<u64>, Arc<Message>)>;
+struct Capture {
+    position: i64,
+    metadata: Metadata,
+    clients: Vec<(Digest, Option<Client>)>,
+    topics: Vec<(Digest, Topic)>,
+}
+impl Capture {
+    fn read(view: &View, through: i64) -> ResultDb<Option<Self>> {
+        let machine = view.machine.read().unwrap();
+        let state = &machine.state;
+        let position = state.applied as i64;
+        if position <= through {
+            return Ok(None);
+        }
+        let mut clients = Vec::new();
+        for (id, client) in state.changed_clients(through) {
+            clients.push((sha256(id.as_bytes()), client?));
+        }
+        let topics = state
+            .changed_retained(through)
+            .map(|(topic, value)| (sha256(topic.as_bytes()), value))
+            .collect();
+        Ok(Some(Self {
+            position,
+            metadata: state.metadata()?,
+            clients,
+            topics,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Prior {
+    header: Option<Row>,
+    filters: HashMap<i64, Row>,
+    packets: BTreeMap<i64, (Option<Digest>, Row)>,
+}
+
 #[derive(Default)]
 struct Changes {
-    clients: Vec<Digest>,
-    topics: Vec<Digest>,
     sessions: Vec<[Param; 8]>,
     subscriptions: Vec<[Param; 8]>,
     deliveries: Vec<[Param; 9]>,
     retained: Vec<[Param; 4]>,
+    removed_sessions: Vec<Digest>,
+    removed_filters: Vec<(Digest, i64)>,
+    removed_packets: Vec<(Digest, i64)>,
+    removed_topics: Vec<Digest>,
     messages: HashMap<Digest, Publication>,
+    obsolete: HashSet<Digest>,
+    seen: HashMap<usize, Digest>,
 }
 
 impl Changes {
-    fn collect(state: &State, after: i64) -> ResultDb<Self> {
-        let mut changes = Self::default();
-        let mut seen = HashMap::new();
-        let mut intern = |message: Arc<Message>| -> ResultDb<Digest> {
-            let ptr = Arc::as_ptr(&message);
-            if let Some(key) = seen.get(&ptr) {
-                return Ok(*key);
-            }
-            let id = message.publication_id.get().ok_or(Error::BadRow)?;
-            let attributes = rmp_serde::to_vec(&(
-                id,
-                &message.source,
-                &message.properties,
-                message.expires,
-                message.broker_expires,
-            ))?;
-            let publication = Publication {
-                message,
-                attributes,
-            };
-            let key = publication.key();
-            changes.messages.entry(key).or_insert(publication);
-            seen.insert(ptr, key);
-            Ok(key)
+    fn intern(&mut self, message: Arc<Message>) -> ResultDb<Digest> {
+        // Each entry in messages holds its Arc until we finish comparing all
+        // clients, so the allocation cannot be reused during this pass.
+        let ptr = Arc::as_ptr(&message) as usize;
+        if let Some(key) = self.seen.get(&ptr) {
+            return Ok(*key);
+        }
+        let id = message.publication_id.get().ok_or(Error::BadRow)?;
+        let attributes = rmp_serde::to_vec(&(
+            id,
+            &message.source,
+            &message.properties,
+            message.expires,
+            message.broker_expires,
+        ))?;
+        let publication = Publication {
+            message,
+            attributes,
         };
-        for (id, client) in state.changed_clients(after) {
-            let key = sha256(id.as_bytes());
-            changes.clients.push(key);
-            let Some(client) = client? else {
-                continue;
-            };
-            let s = client.session;
-            changes.sessions.push([
+        let key = publication.key();
+        self.messages.entry(key).or_insert(publication);
+        self.seen.insert(ptr, key);
+        Ok(key)
+    }
+
+    fn client(&mut self, key: Digest, client: Option<Client>, mut old: Prior) -> ResultDb<()> {
+        let Some(client) = client else {
+            if old.header.is_some() {
+                self.removed_sessions.push(key);
+                self.obsolete
+                    .extend(old.packets.into_values().filter_map(|(msg, _)| msg));
+            }
+            return Ok(());
+        };
+        let s = client.session;
+        let count = client.packets.len() as i64;
+        let header = [
+            Key(Some(key)),
+            Int(s.epoch as i64),
+            Int(s.owner_node as i64),
+            Int(i64::from(s.persistent)),
+            Int(s.expires_at as i64),
+            Int(count),
+            Data(Some(s.attributes)),
+            Text(s.client_id.to_string()),
+        ];
+        let changed = match old.header {
+            Some(mut previous) => !previous.matches(1, &header[1..])?,
+            None => true,
+        };
+        if changed {
+            self.sessions.push(header);
+        }
+        for f in client.filters {
+            let order = f.order as i64;
+            let filter = [
                 Key(Some(key)),
-                Text(s.client_id.to_string()),
-                Int(s.epoch as i64),
-                Int(s.owner_node as i64),
-                Int(i64::from(s.persistent)),
-                Int(s.expires_at as i64),
-                Int(client.packets.len() as i64),
-                Data(Some(s.attributes)),
-            ]);
-            for filter in client.filters {
-                changes.subscriptions.push([
-                    Key(Some(key)),
-                    Text(filter.filter.to_string()),
-                    Int(filter.order as i64),
-                    Int(filter.qos as i64),
-                    Int(i64::from(filter.bridge)),
-                    Int(i64::from(filter.no_local)),
-                    Int(i64::from(filter.retain_as_published)),
-                    Int(i64::from(filter.identifier)),
-                ]);
+                Int(order),
+                Text(f.filter.to_string()),
+                Int(f.qos as i64),
+                Int(i64::from(f.bridge)),
+                Int(i64::from(f.no_local)),
+                Int(i64::from(f.retain_as_published)),
+                Int(i64::from(f.identifier)),
+            ];
+            if let Some(mut previous) = old.filters.remove(&order)
+                && previous.matches(2, &filter[2..])?
+            {
+                continue;
             }
-            for (seq, packet) in client.packets.into_iter().enumerate() {
-                let message_key = packet.message.map(&mut intern).transpose()?;
-                changes.deliveries.push([
-                    Key(Some(key)),
-                    Int(seq as i64),
-                    Label(packet.kind),
-                    Int(packet.id.map_or(0, |id| i64::from(id.get()))),
-                    Int(packet.qos as i64),
-                    Label(packet.phase),
-                    Int(i64::from(packet.duplicate)),
-                    Key(message_key),
-                    Data(Some(packet.attributes)),
-                ]);
-            }
+            self.subscriptions.push(filter);
         }
-        for (topic, value) in state.changed_retained(after) {
-            let key = sha256(topic.as_bytes());
-            changes.topics.push(key);
-            if let Some((path, message)) = value {
-                changes.retained.push([
-                    Key(Some(key)),
-                    Text(topic.into()),
-                    Key(Some(intern(message)?)),
-                    Data(Some(rmp_serde::to_vec(&path)?)),
-                ]);
+        self.removed_filters
+            .extend(old.filters.into_keys().map(|order| (key, order)));
+
+        // Use sparse, ordered slots, not Vec indices. A PUBACK removing the
+        // front packet must not renumber every other queued delivery. Reuse
+        // slots left to right, including repeated copies of a publication.
+        let slots = old
+            .packets
+            .iter()
+            .map(|(&n, (msg, _))| (*msg, n))
+            .collect::<BTreeSet<_>>();
+        let last = old.packets.last_key_value().map_or(-1, |(&n, _)| n);
+        let mut next = 0;
+        for packet in client.packets {
+            let message = packet.message.map(|msg| self.intern(msg)).transpose()?;
+            let seq = match slots.range((message, next)..).next() {
+                Some(&(k, n)) if k == message => n,
+                _ if next > last => next.saturating_add(4095),
+                _ => next,
+            };
+            next = seq.checked_add(1).ok_or(Error::BadRow)?;
+            let row = [
+                Key(Some(key)),
+                Int(seq),
+                Label(packet.kind),
+                Int(packet.id.map_or(0, |p| i64::from(p.get()))),
+                Int(packet.qos as i64),
+                Label(packet.phase),
+                Int(i64::from(packet.duplicate)),
+                Key(message),
+                Data(Some(packet.attributes)),
+            ];
+            if let Some((old_key, mut previous)) = old.packets.remove(&seq) {
+                if old_key != message {
+                    self.obsolete.extend(old_key);
+                } else if previous.matches(2, &row[2..7])? && previous.matches(8, &row[8..])? {
+                    continue;
+                }
             }
+            self.deliveries.push(row);
         }
-        Ok(changes)
+        for (seq, (msg, _)) in old.packets {
+            self.removed_packets.push((key, seq));
+            self.obsolete.extend(msg);
+        }
+        Ok(())
     }
 }
 
+impl Row {
+    // The digest keys and order columns were already consumed by the lookup.
+    fn matches(&mut self, start: usize, fields: &[Param]) -> ResultDb<bool> {
+        for (col, field) in (start..).zip(fields) {
+            let same = match field {
+                Int(n) => self.number(col)? == *n,
+                Text(s) => self.text(col)? == *s,
+                Label(s) => self.text(col)? == *s,
+                Data(bytes) => self.bytes(col)? == *bytes,
+                _ => unreachable!("keys are compared separately"),
+            };
+            if !same {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
 fn qos(n: i64) -> ResultDb<QoS> {
     match n {
         0 => Ok(QoS::AtMostOnce),
@@ -161,10 +266,88 @@ fn markers(n: usize) -> String {
 }
 
 impl Driver {
-    async fn insert_rows<const N: usize>(
+    pub(super) async fn insert_rows<const N: usize>(
         &mut self,
         table: &str,
         rows: Vec<[Param; N]>,
+    ) -> ResultDb<()> {
+        self.bulk_insert(table, rows, "").await
+    }
+
+    // The primary key is the leading column(s). Column names and table names
+    // come only from the constants above; all client input stays in binds.
+    async fn merge_rows<const N: usize>(
+        &mut self,
+        table: &str,
+        columns: &str,
+        keys: usize,
+        rows: Vec<[Param; N]>,
+    ) -> ResultDb<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<_> = columns.split(',').collect();
+        debug_assert_eq!(names.len(), N);
+        let update = &names[keys..];
+        let suffix = match self {
+            Self::Postgres(_) => {
+                let assignments = update
+                    .iter()
+                    .map(|c| format!("{c}=EXCLUDED.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    " ON CONFLICT ({}) DO UPDATE SET {assignments}",
+                    names[..keys].join(",")
+                )
+            }
+            Self::Mysql(_) => {
+                let assignments = update
+                    .iter()
+                    .map(|c| format!("{c}=VALUES({c})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(" ON DUPLICATE KEY UPDATE {assignments}")
+            }
+            Self::Oracle(_) => {
+                let source = names
+                    .iter()
+                    .map(|c| format!("? AS {c}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let condition = names[..keys]
+                    .iter()
+                    .map(|c| format!("t.{c}=s.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let assignments = update
+                    .iter()
+                    .map(|c| format!("t.{c}=s.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let values = names
+                    .iter()
+                    .map(|c| format!("s.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!("MERGE INTO {{db}}{table} t USING (SELECT {source} FROM dual) s ON ({condition})
+                    WHEN MATCHED THEN UPDATE SET {assignments}
+                    WHEN NOT MATCHED THEN INSERT ({columns}) VALUES ({values})");
+                for row in rows {
+                    self.exec(&sql, row.into()).await?;
+                }
+                return Ok(());
+            }
+        };
+        self.bulk_insert(&format!("{table} ({columns})"), rows, &suffix)
+            .await
+    }
+
+    async fn bulk_insert<const N: usize>(
+        &mut self,
+        table: &str,
+        rows: Vec<[Param; N]>,
+        suffix: &str,
     ) -> ResultDb<()> {
         if rows.is_empty() {
             return Ok(());
@@ -184,7 +367,7 @@ impl Driver {
                 .collect::<Vec<_>>()
                 .join(",");
             self.exec(
-                &format!("INSERT INTO {{db}}{table} VALUES {values}"),
+                &format!("INSERT INTO {{db}}{table} VALUES {values}{suffix}"),
                 rows.by_ref().take(count).flatten().collect(),
             )
             .await?;
@@ -192,43 +375,162 @@ impl Driver {
         Ok(())
     }
 
-    async fn replace_rows(
+    async fn remove_rows(&mut self, table: &str, column: &str, keys: &[Digest]) -> ResultDb<()> {
+        for batch in keys.chunks(BATCH) {
+            self.exec(
+                &format!(
+                    "DELETE FROM {{db}}{table} WHERE {column} IN ({})",
+                    markers(batch.len())
+                ),
+                bind_keys(batch),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_children(
         &mut self,
-        mut rows: Changes,
-        metadata: Metadata,
-        pos: i64,
+        table: &str,
+        column: &str,
+        removed: &[(Digest, i64)],
     ) -> ResultDb<()> {
-        let mut obsolete = HashSet::new();
-        // Capture just the old references being removed, not the entire store.
-        // The foreign keys cascade a session deletion to its filters and inbox.
-        for (keys, source, target, column) in [
-            (&rows.clients, "deliveries", "sessions", "client_key"),
-            (
-                &rows.topics,
-                "retained_messages",
-                "retained_messages",
-                "topic_key",
-            ),
-        ] {
-            for keys in keys.chunks(BATCH) {
-                let markers = markers(keys.len());
-                let condition = format!("{column} IN ({markers})");
-                let sql = format!(
-                    "SELECT DISTINCT message_key FROM {{db}}{source} WHERE {condition} AND message_key IS NOT NULL"
-                );
-                for mut row in self.query(&sql, bind_keys(keys)).await? {
-                    let key = row.key(0)?;
-                    if !rows.messages.contains_key(&key) {
-                        obsolete.insert(key);
-                    }
-                }
-                self.exec(
-                    &format!("DELETE FROM {{db}}{target} WHERE {condition}"),
-                    bind_keys(keys),
-                )
-                .await?;
+        for batch in removed.chunks(BATCH) {
+            let pairs = vec!["(?,?)"; batch.len()].join(",");
+            let params = batch
+                .iter()
+                .flat_map(|(key, n)| [Key(Some(*key)), Int(*n)])
+                .collect();
+            self.exec(
+                &format!("DELETE FROM {{db}}{table} WHERE (client_key,{column}) IN ({pairs})"),
+                params,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    // Compare against the committed cursor, not a local cache that could be
+    // stale after a coordinator handoff. Never read payloads for comparison.
+    async fn prior_clients(&mut self, keys: &[Digest]) -> ResultDb<HashMap<Digest, Prior>> {
+        let mut clients = HashMap::<Digest, Prior>::new();
+        let condition = format!("WHERE client_key IN ({})", markers(keys.len()));
+        for mut row in self
+            .query(
+                &format!("SELECT {SESSIONS} FROM {{db}}sessions {condition}"),
+                bind_keys(keys),
+            )
+            .await?
+        {
+            let key = row.key(0)?;
+            clients.entry(key).or_default().header = Some(row);
+        }
+        if clients.is_empty() {
+            return Ok(clients);
+        }
+        for mut row in self
+            .query(
+                &format!("SELECT {FILTERS} FROM {{db}}subscriptions {condition}"),
+                bind_keys(keys),
+            )
+            .await?
+        {
+            let client = clients.get_mut(&row.key(0)?).ok_or(Error::BadRow)?;
+            client.filters.insert(row.number(1)?, row);
+        }
+        for mut row in self
+            .query(
+                &format!("SELECT {PACKETS} FROM {{db}}deliveries {condition}"),
+                bind_keys(keys),
+            )
+            .await?
+        {
+            let client = clients.get_mut(&row.key(0)?).ok_or(Error::BadRow)?;
+            let msg = row
+                .bytes(7)?
+                .map(|v| v.try_into().map_err(|_| Error::BadRow))
+                .transpose()?;
+            client.packets.insert(row.number(1)?, (msg, row));
+        }
+        Ok(clients)
+    }
+
+    async fn changes(&mut self, capture: Capture, through: i64) -> ResultDb<()> {
+        let Capture {
+            position: pos,
+            metadata,
+            clients,
+            topics,
+        } = capture;
+        let mut rows = Changes::default();
+        let mut clients = clients.into_iter();
+        while clients.len() != 0 {
+            let n = clients.len().min(BATCH);
+            let mut prior = if through == 0 {
+                HashMap::new()
+            } else {
+                let keys = clients.as_slice()[..n]
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .collect::<Vec<_>>();
+                self.prior_clients(&keys).await?
+            };
+            for (key, client) in clients.by_ref().take(n) {
+                rows.client(key, client, prior.remove(&key).unwrap_or_default())?;
             }
         }
+        let mut topics = topics.into_iter();
+        while topics.len() != 0 {
+            let n = topics.len().min(BATCH);
+            let mut prior = HashMap::new();
+            if through != 0 {
+                let keys = topics.as_slice()[..n]
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .collect::<Vec<_>>();
+                let sql = format!(
+                    "SELECT topic_key,message_key,path_order FROM {{db}}retained_messages WHERE topic_key IN ({})",
+                    markers(n)
+                );
+                for mut row in self.query(&sql, bind_keys(&keys)).await? {
+                    prior.insert(row.key(0)?, (row.key(1)?, row.data(2)?));
+                }
+            }
+            for (key, topic) in topics.by_ref().take(n) {
+                let old = prior.remove(&key);
+                if let Some((path, msg)) = topic {
+                    let path = rmp_serde::to_vec(&path)?;
+                    let topic = msg.topic.to_string();
+                    let message = rows.intern(msg)?;
+                    if let Some((prev, order)) = old {
+                        if prev == message && path == order {
+                            continue;
+                        }
+                        rows.obsolete.insert(prev);
+                    }
+                    rows.retained.push([
+                        Key(Some(key)),
+                        Key(Some(message)),
+                        Data(Some(path)),
+                        Text(topic),
+                    ]);
+                } else if let Some((prev, _)) = old {
+                    rows.obsolete.insert(prev);
+                    rows.removed_topics.push(key);
+                }
+            }
+        }
+        drop(rows.seen);
+        let mut obsolete = rows.obsolete;
+        obsolete.retain(|k| !rows.messages.contains_key(k));
+        self.remove_rows("sessions", "client_key", &rows.removed_sessions)
+            .await?;
+        self.remove_rows("retained_messages", "topic_key", &rows.removed_topics)
+            .await?;
+        self.remove_children("subscriptions", "sub_order", &rows.removed_filters)
+            .await?;
+        self.remove_children("deliveries", "seq_no", &rows.removed_packets)
+            .await?;
         // Existing data can be shared with unchanged sessions and retained topics.
         let keys = rows.messages.keys().copied().collect::<Vec<_>>();
         for batch in keys.chunks(BATCH) {
@@ -263,14 +565,14 @@ impl Driver {
             ]);
         }
         self.insert_rows(MESSAGES, publications).await?;
-        self.insert_rows("sessions (client_key,client_id,epoch,owner_node,persistent,expires_at,delivery_count,attributes)", rows.sessions).await?;
-        self.insert_rows("subscriptions (client_key,topic_filter,sub_order,qos,bridge,no_local,retain_as_published,identifier)", rows.subscriptions).await?;
-        self.insert_rows("deliveries (client_key,seq_no,queue_kind,packet_id,qos,phase,duplicate_flag,message_key,attributes)", rows.deliveries).await?;
-        self.insert_rows(
-            "retained_messages (topic_key,topic,message_key,path_order)",
-            rows.retained,
-        )
-        .await?;
+        self.merge_rows("sessions", SESSIONS, 1, rows.sessions)
+            .await?;
+        self.merge_rows("subscriptions", FILTERS, 2, rows.subscriptions)
+            .await?;
+        self.merge_rows("deliveries", PACKETS, 2, rows.deliveries)
+            .await?;
+        self.merge_rows("retained_messages", RETAINED, 1, rows.retained)
+            .await?;
         for batch in obsolete.into_iter().collect::<Vec<_>>().chunks(BATCH) {
             let markers = markers(batch.len());
             self.exec(&format!("DELETE FROM {{db}}messages WHERE message_key IN ({markers})
@@ -282,7 +584,6 @@ impl Driver {
                 Data(Some(metadata.telemetry)), Data(Some(metadata.iot))]).await?;
         Ok(())
     }
-
     async fn load_rows(&mut self, pos: u64, mut meta: Row) -> ResultDb<State> {
         let mut state = State::default();
         let mut clients = HashMap::new();
@@ -338,7 +639,7 @@ impl Driver {
         }
         for mut row in self.query("SELECT client_key,seq_no,queue_kind,packet_id,qos,phase,duplicate_flag,message_key,attributes FROM {db}deliveries ORDER BY client_key,seq_no", vec![]).await? {
             let (client, _, next) = clients.get_mut(&row.key(0)?).ok_or(Error::BadRow)?;
-            if row.number(1)? != *next { return Err(Error::BadRow); }
+            if row.number(1)? < 0 { return Err(Error::BadRow); }
             *next += 1;
             let message = row.bytes(7)?.map(|key| messages.get(key.as_slice()).cloned().ok_or(Error::BadRow)).transpose()?;
             let id = PacketId::new(row.number(3)?.try_into().map_err(|_| Error::BadRow)?);
@@ -401,66 +702,71 @@ impl Worker {
         Ok(())
     }
 
-    fn forget_rows(&self, through: i64) {
-        self.view
-            .machine
-            .write()
-            .unwrap()
-            .state
-            .materialized(through);
-    }
-
-    async fn write_rows(&mut self, after: i64) -> ResultDb<()> {
-        let (changes, metadata) = {
-            let machine = self.view.machine.read().unwrap();
-            (
-                Changes::collect(&machine.state, after)?,
-                machine.state.metadata()?,
-            )
-        };
-        self.client
-            .replace_rows(changes, metadata, self.applied)
-            .await
-    }
-
-    pub(super) async fn materialize(&mut self, last: Option<i64>) -> ResultDb<()> {
-        self.client.begin().await?;
-        let through = self
-            .client
-            .one(
-                "SELECT applied FROM {db}mqtt_state WHERE singleton=1 FOR UPDATE",
-                vec![],
-            )
-            .await?
-            .number(0)?;
+    // At shutdown the last broker owns the final loss record. A new broker
+    // could already have advanced the durable cursor while we were stopping.
+    pub(super) async fn drain_rows(&mut self, end: i64) -> ResultDb<()> {
+        let through = self.client.lock_cursor().await?;
         if through <= self.applied {
-            // On final shutdown include the committed lease loss, disconnects
-            // and wills, not just the last publish before the broker stopped.
-            if let Some(end) = last {
-                self.replay(end).await?;
-            }
-            if through < self.applied {
-                self.write_rows(through).await?;
-            }
-            // A lagging live node still needs the actual delivery effects.
-            self.client.exec("DELETE FROM {db}journal WHERE pos<=? AND pos<=COALESCE((SELECT MIN(applied) FROM {db}nodes),?)",
-                vec![Int(self.applied), Int(self.applied)]).await?;
+            self.replay(end).await?;
         }
-        self.client.finish(true).await?;
-        self.forget_rows(self.applied);
-        Ok(())
+        self.client.project(&self.view, through).await
+    }
+}
+
+impl Driver {
+    async fn cursor(&mut self, lock: bool) -> ResultDb<i64> {
+        let sql = if lock {
+            "SELECT applied FROM {db}mqtt_state WHERE singleton=1 FOR UPDATE"
+        } else {
+            "SELECT applied FROM {db}mqtt_state WHERE singleton=1"
+        };
+        self.one(sql, vec![]).await?.number(0)
     }
 
-    pub(super) async fn follow_materialization(&mut self) -> ResultDb<()> {
-        let through = self
-            .client
-            .one(
-                "SELECT applied FROM {db}mqtt_state WHERE singleton=1",
-                vec![],
-            )
-            .await?
-            .number(0)?;
-        self.forget_rows(through);
+    async fn lock_cursor(&mut self) -> ResultDb<i64> {
+        self.begin().await?;
+        self.cursor(true).await
+    }
+
+    async fn project(&mut self, view: &Arc<View>, through: i64) -> ResultDb<()> {
+        let source = view.clone();
+        let capture =
+            tokio::task::spawn_blocking(move || Capture::read(&source, through)).await??;
+        let mut position = through;
+        if let Some(capture) = capture {
+            position = capture.position;
+            self.changes(capture, through).await?;
+        }
+        // A lagging broker still needs the original command's effects. Never
+        // remove commands beyond this transaction's captured state.
+        self.exec("DELETE FROM {db}journal WHERE pos<=? AND pos<=COALESCE((SELECT MIN(applied) FROM {db}nodes),?)",
+            vec![Int(position),Int(position)]).await?;
+        self.finish(true).await?;
+        view.machine.write().unwrap().state.materialized(position);
         Ok(())
+    }
+}
+
+pub(super) async fn run(
+    (mut client, _guard): (Driver, super::driver::Wake),
+    view: Arc<View>,
+    id: i64,
+) -> ResultDb<()> {
+    let mut beat = tokio::time::interval_at(
+        tokio::time::Instant::now() + super::HEARTBEAT,
+        super::HEARTBEAT,
+    );
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        beat.tick().await;
+        // A slow writer coalesces ticks, never queues snapshots of the state.
+        let coordinator = view.members.read().unwrap().coordinator;
+        if coordinator == Some(id as u64) {
+            let through = client.lock_cursor().await?;
+            client.project(&view, through).await?;
+        } else {
+            let through = client.cursor(false).await?;
+            view.machine.write().unwrap().state.materialized(through);
+        }
     }
 }

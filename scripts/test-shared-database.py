@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -171,6 +172,44 @@ def schema_lifecycle(root):
             binaries() / 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-h', root, '-U', 'mqx', '-d', 'postgres',
         ], input=statement, text=True).strip()
 
+    def eventually(predicate):
+        deadline = time.monotonic() + 6
+        while sql('SELECT ' + predicate) != 't':
+            assert time.monotonic() < deadline, predicate
+            time.sleep(.04)
+
+    @contextlib.contextmanager
+    def hold(table):
+        # Confirm the database owns the lock before sending any test traffic.
+        with subprocess.Popen([
+            binaries() / 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-h', root, '-U', 'mqx', '-d', 'postgres',
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as session:
+            try:
+                session.stdin.write(f'BEGIN; SELECT 1 FROM mqextended.{table} FOR UPDATE;\n')
+                session.stdin.flush()
+                assert select.select([session.stdout], [], [], 5)[0] and session.stdout.readline().strip() == '1'
+                yield
+            finally:
+                session.stdin.close()
+                session.wait(timeout=5)
+
+    def independent_progress(mqtt):
+        with connect(mqtt, b'lock-test', clean=True) as pub:
+            with hold('mqtt_state'):
+                publish(pub, b'locked', b'before')
+                eventually("""EXISTS (SELECT FROM pg_stat_activity WHERE application_name='mqextended'
+                              AND wait_event_type='Lock' AND query LIKE '%mqtt_state%FOR UPDATE%')""")
+                # A blocked row writer must not hold up journal commits.
+                publish(pub, b'locked', b'after')
+                assert sql('SELECT applied < pos FROM mqextended.mqtt_state CROSS JOIN mqextended.head') == 't'
+            with hold('head'):
+                expiry = sql('SELECT expires FROM mqextended.nodes WHERE id=1')
+                send(pub, 0x32, field(b'locked') + b'\x00\x02pending')
+                eventually(f"(SELECT expires > '{expiry}'::timestamptz FROM mqextended.nodes WHERE id=1)")
+                # Renewal proceeds without the journal lock, but a PUBACK must not.
+                assert not select.select([pub], [], [], 0)[0]
+            assert read(pub, 4) == b'\x40\x02\x00\x02'
+
     def check(expected=None):
         # Even with auto configured, the preflight command must never apply DDL.
         config = root / 'check.json'
@@ -218,6 +257,7 @@ def schema_lifecycle(root):
         sql('ALTER TABLE mqextended.deliveries RENAME COLUMN unexpected TO packet_id')
         assert sql('SELECT (SELECT count(*) FROM mqextended.head) + (SELECT count(*) FROM mqextended.nodes)') == '0'
         with server(root, 1, mode='manual') as (mqtt, _):
+            independent_progress(mqtt)
             for name in (b'first', b'second'):
                 with connect(mqtt, name) as sub:
                     subscribe(sub, b'devices/#')
@@ -246,13 +286,31 @@ def schema_lifecycle(root):
                       LEFT JOIN mqextended.retained_messages r USING(message_key) WHERE m.topic='devices/1'""") == '4|2|2|00ff'
         assert sql("SELECT packet_id FROM mqextended.deliveries WHERE phase='await_pubrel'") == '7'
         assert sql('SELECT count(*) FROM mqextended.journal') == '0'
+        pinned = """SELECT d.seq_no, d.xmin, f.xmin FROM mqextended.deliveries d
+                    JOIN mqextended.subscriptions f USING (client_key)
+                    JOIN mqextended.messages m USING (message_key) WHERE m.topic='devices/1'
+                    ORDER BY d.client_key, d.seq_no"""
+        stable = sql(pinned)
         with server(root, 1, mode='manual') as (mqtt, _):
             with connect(mqtt, b'writer', resume=True) as pub:
                 send(pub, 0x62, b'\x00\x07')
                 assert read(pub, 4) == b'\x70\x02\x00\x07'
+            eventually("""(SELECT count(*) FROM mqextended.deliveries d JOIN mqextended.messages m USING (message_key)
+                          WHERE m.topic='devices/2') = 2""")
+            # Appending to each offline queue must leave its existing deliveries
+            # and subscription untouched, even across a coordinator restart.
+            assert sql(pinned) == stable
+            queue = "FROM mqextended.deliveries d JOIN mqextended.sessions s USING (client_key) WHERE s.client_id='first'"
+            tail = f'SELECT d.seq_no, d.xmin {queue} ORDER BY d.seq_no DESC LIMIT 1'
             for name in (b'first', b'second'):
                 with connect(mqtt, name, resume=True) as sub:
+                    if name == b'first':
+                        eventually(f"(SELECT count(*) {queue} AND phase='await_puback') = 3")
+                        last_packet = sql(tail)
                     receive(sub, b'devices/1', b'\x00\xff')
+                    if name == b'first':
+                        eventually(f"(SELECT count(*) {queue}) = 2")
+                        assert sql(tail) == last_packet
                     receive(sub, b'devices/1', b'\x00\xff')
                     receive(sub, b'devices/2', b'pending')
                     ping(sub)
@@ -267,7 +325,7 @@ def schema_lifecycle(root):
         with server(root, 1, mode='auto') as (mqtt, _), connect(mqtt, b'read', clean=True) as sub:
             subscribe(sub, b'schema')
             receive(sub, b'schema', b'persisted', retained=True)
-        print('postgresql: DBA install, preflight, live MQTT rows, QoS 2 restart, fan-out and cleanup passed')
+        print('postgresql: DBA install, independent renewal and commits, incremental MQTT rows, QoS 2 restart and cleanup passed')
 
 def exercise(root):
     if ENGINE != 'postgresql':
