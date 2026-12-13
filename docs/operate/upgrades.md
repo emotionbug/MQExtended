@@ -14,6 +14,10 @@ SQL schema versions are separate from the broker state format. If the new schema
 
 [State versions](#state-versions) explains the rules behind these points.
 
+### SQL schema 1 to 2
+
+Stop all brokers before you upgrade from schema 1. If a broker crashed, wait for its six-second lease to expire. Do not mix old and new brokers: older builds cannot read parallel journal writes. Back up the database, then apply `002_parallel_journal.sql` or let the first new broker apply it in automatic mode. For manual installs, grant the broker the [same table permissions](cluster.md#apply-the-sql-yourself) on `journal_lanes` as on `journal`. Check the schema before starting the other brokers.
+
 ## Standalone broker
 
 Stop the broker, replace the binary and start it. The new release reads the saved `.mqx` file and from then on saves it in its own format.

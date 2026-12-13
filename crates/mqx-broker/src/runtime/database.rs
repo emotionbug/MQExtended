@@ -2,6 +2,8 @@
 //! same journal. Notifications only reduce latency, never determine correctness.
 mod auth;
 mod driver;
+mod journal;
+use journal::{Cut, MAX_ENTRIES};
 mod projection;
 mod schema;
 mod settings;
@@ -13,7 +15,7 @@ use driver::{
     Param::{Data, Int, Token},
 };
 pub use settings::{Engine, SchemaMode, SharedDatabaseConfig};
-use std::io;
+use std::{io, sync::atomic::AtomicI64};
 use tokio::time::{timeout, timeout_at};
 const HEARTBEAT: Duration = Duration::from_secs(1);
 // Stop locally before PostgreSQL can replace the owner (six seconds).
@@ -75,6 +77,8 @@ struct Members {
 
 struct View {
     machine: RwLock<Machine>,
+    // Updated and sampled under the same machine lock as the sparse position.
+    applied_count: AtomicI64,
     members: RwLock<Members>,
 }
 
@@ -151,6 +155,7 @@ impl Database {
         let owner = machine.owner;
         let view = Arc::new(View {
             machine: RwLock::new(machine),
+            applied_count: AtomicI64::new(0),
             members: RwLock::default(),
         });
         let (renew, lease) = watch::channel(None);
@@ -369,6 +374,11 @@ async fn renew_lease(
     }
 }
 
+struct LocalBatch {
+    base: i64,
+    entries: Vec<(Entry, oneshot::Sender<Option<Applied>>)>,
+}
+
 struct Worker {
     client: Driver,
     id: i64,
@@ -379,29 +389,23 @@ struct Worker {
 }
 
 impl Worker {
-    // Lock before checking ownership. Sequence numbers alone can commit in
-    // reverse order and let another broker skip a transaction during replay.
-    async fn lock(&mut self) -> ResultDb<i64> {
-        self.client.begin().await?;
-        self.client
-            .one("SELECT pos FROM {db}head FOR UPDATE", vec![])
-            .await?
-            .number(0)
-    }
     async fn append(&mut self, pos: i64, entry: &Entry) -> ResultDb<()> {
         let bytes = rmp_serde::to_vec_named(entry)?;
         if let Driver::Postgres(client) = &self.client {
             client
                 .execute(
-                    "WITH next AS (UPDATE mqextended.head SET pos=pos+1 RETURNING pos)
+                    "WITH next AS (UPDATE mqextended.head SET pos=$2,written=written+1 RETURNING pos)
                 INSERT INTO mqextended.journal SELECT pos,$1 FROM next
                 RETURNING pg_notify('mqextended_changed',current_setting('mqx.node_id'))",
-                    &[&bytes],
+                    &[&bytes, &pos],
                 )
                 .await?;
         } else {
             self.client
-                .exec("UPDATE {db}head SET pos=?", vec![Int(pos)])
+                .exec(
+                    "UPDATE {db}head SET pos=?,written=written+1",
+                    vec![Int(pos)],
+                )
                 .await?;
             self.client
                 .exec(
@@ -414,7 +418,7 @@ impl Worker {
     }
     // Called under the head lock. No new incarnation can register between
     // removing a lease and committing its ordered will and disconnect effects.
-    async fn retire(&mut self, mut pos: i64, leaving: i64, now: Duration) -> ResultDb<i64> {
+    async fn retire(&mut self, mut pos: Cut, leaving: i64, now: Duration) -> ResultDb<Cut> {
         let expired = self
             .client
             .query(
@@ -427,9 +431,9 @@ impl Worker {
             self.client
                 .exec("DELETE FROM {db}nodes WHERE id=?", vec![Int(id)])
                 .await?;
-            pos += 1;
+            pos.advance(1)?;
             self.append(
-                pos,
+                pos.pos,
                 &Entry::Lost {
                     node: id as u64,
                     now,
@@ -479,9 +483,9 @@ impl Worker {
             }
         }
         let stmt = if matches!(self.client, Driver::Postgres(_)) {
-            "SELECT version::bigint,settings,pos FROM {db}head FOR UPDATE"
+            "SELECT version::bigint,settings FROM {db}head FOR UPDATE"
         } else {
-            "SELECT version,settings,pos FROM {db}head FOR UPDATE"
+            "SELECT version,settings FROM {db}head FOR UPDATE"
         };
         let mut head = self.client.one(stmt, vec![]).await?;
         if head.number(0)? != i64::from(STATE_VERSION)
@@ -492,13 +496,13 @@ impl Worker {
             )
             .into());
         }
-        let mut pos = head.number(2)?;
         drop(head);
+        let mut pos = self.register_lane().await?;
         self.restore_rows(pos).await?;
-        if pos == 0 {
-            pos += 1;
+        if pos.pos == 0 {
+            pos.advance(1)?;
             self.append(
-                pos,
+                pos.pos,
                 &Entry::Command(Box::new(Command::ReloadLimits(limits))),
             )
             .await?;
@@ -653,7 +657,6 @@ impl Worker {
         first: Request,
         rx: &mut mpsc::Receiver<Request>,
     ) -> ResultDb<Option<Request>> {
-        const MAX_ENTRIES: usize = 32;
         const MAX_BYTES: usize = 2 * 1024 * 1024;
         let Request::Append(command, coordinator, reply) = first else {
             unreachable!()
@@ -667,7 +670,7 @@ impl Worker {
         let mut encoded = vec![data];
         let mut entries = vec![(first, reply)];
         let mut pending = None;
-        // Serialize before taking the global ordering lock. Give other ready
+        // Serialize before taking any database locks. Give other ready
         // publishers one scheduling turn without waiting on a batching timer.
         if rx.is_empty() && !coordinator {
             tokio::task::yield_now().await;
@@ -690,90 +693,19 @@ impl Worker {
                 }
             }
         }
-        let base = if let Driver::Postgres(client) = &self.client {
-            let Some(base) =
-                Self::commit_postgres(client, self.id, &self.token, coordinator, &encoded).await?
-            else {
-                for (_, reply) in entries {
-                    let _ = reply.send(None);
-                }
-                return Ok(pending);
-            };
-            base
-        } else {
-            let pos = self.lock().await?;
-            if !self.check_owner(coordinator).await? {
-                self.client.finish(false).await?;
-                for (_, reply) in entries {
-                    let _ = reply.send(None);
-                }
-                return Ok(pending);
-            }
-            let end = pos + encoded.len() as i64;
-            self.client
-                .exec("UPDATE {db}head SET pos=?", vec![Int(end)])
+        let parallel = !coordinator && entries.iter().all(|(entry,_)| {
+            matches!(entry, Entry::Command(cmd) if matches!(**cmd, Command::EagerBatch(_)))
+        });
+        if let Some((base, cut)) = self.write_batch(encoded, parallel, coordinator).await? {
+            self.catch_up(cut, Some(LocalBatch { base, entries }))
                 .await?;
-            let rows = encoded
-                .into_iter()
-                .enumerate()
-                .map(|(i, data)| [Int(pos + i as i64 + 1), Data(Some(data))])
-                .collect();
-            self.client.insert_rows("journal (pos,data)", rows).await?;
-            self.client.finish(true).await?;
-            pos
-        };
-        self.catch_up(base).await?;
-        for (i, (entry, tx)) in entries.into_iter().enumerate() {
-            let result = self.apply(base + i as i64 + 1, entry)?;
-            let _ = tx.send(result);
+        } else {
+            for (_, reply) in entries {
+                let _ = reply.send(None);
+            }
         }
         Ok(pending)
     }
-
-    // tokio-postgres sends queries in first-poll order. Pipeline these three
-    // commands on one connection, but keep the ownership check in a separate
-    // statement: READ COMMITTED needs a fresh snapshot after the lock wait.
-    async fn commit_postgres(
-        client: &tokio_postgres::Client,
-        id: i64,
-        token: &[u8; 16],
-        coordinator: bool,
-        encoded: &[Vec<u8>],
-    ) -> ResultDb<Option<i64>> {
-        use tokio_postgres::types::{ToSql, Type};
-        let params: &[(&(dyn ToSql + Sync), Type)] = &[
-            (&id, Type::INT8),
-            (token, Type::BYTEA),
-            (&encoded, Type::BYTEA_ARRAY),
-            (&coordinator, Type::BOOL),
-        ];
-        let ((), rows, ()) = tokio::try_join!(
-            biased;
-            client.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pos FROM mqextended.head FOR UPDATE"),
-            client.query_typed("WITH owner AS (
-                SELECT NOT $4 OR NOT EXISTS (
-                    SELECT 1 FROM mqextended.nodes WHERE id < $1 AND expires > clock_timestamp()
-                ) AS eligible
-                FROM mqextended.nodes WHERE id=$1 AND token=$2 AND expires>clock_timestamp()
-            ), advanced AS (
-                UPDATE mqextended.head SET pos=pos+cardinality($3)
-                WHERE (SELECT eligible FROM owner)
-                RETURNING pos-cardinality($3) AS base
-            ), written AS (
-                INSERT INTO mqextended.journal (pos,data)
-                SELECT base + n, data FROM advanced, unnest($3) WITH ORDINALITY AS batch(data,n)
-            ) SELECT base, CASE WHEN base IS NOT NULL THEN
-                pg_notify('mqextended_changed',current_setting('mqx.node_id'))
-            END FROM owner LEFT JOIN advanced ON true", params),
-            client.batch_execute("COMMIT"),
-        )?;
-        let row = rows.first().ok_or(Error::Fenced)?;
-        match row.try_get(0)? {
-            None if !coordinator => Err(Error::BadRow),
-            position => Ok(position),
-        }
-    }
-
     async fn stop(&mut self) -> ResultDb<()> {
         let now = self.now();
         let pos = self.lock().await?;
@@ -801,49 +733,93 @@ impl Worker {
     }
 
     async fn refresh(&mut self) -> ResultDb<()> {
-        let end = self
-            .client
-            .one("SELECT pos FROM {db}head", vec![])
-            .await?
-            .number(0)?;
-        self.catch_up(end).await
+        let end = self.sealed().await?;
+        self.catch_up(end, None).await
     }
-    async fn replay(&mut self, end: i64) -> ResultDb<bool> {
-        if end < self.applied {
+
+    // A committed local range is contiguous within its reserved block. Merge
+    // it between earlier and later peer rows without fetching our own payloads.
+    async fn replay(&mut self, end: Cut, mut local: Option<LocalBatch>) -> ResultDb<bool> {
+        let count = self.view.applied_count.load(Ordering::Relaxed);
+        let (base, last) = local.as_ref().map_or((0, 0), |batch| {
+            (batch.base, batch.base + batch.entries.len() as i64)
+        });
+        if end.pos < self.applied
+            || end.written < count
+            || last > end.pos
+            || (local.is_some() && base < self.applied)
+        {
             return Err(Error::Gap(self.applied));
         }
-        let mut fence = false;
-        while self.applied < end {
-            let until = end.min(self.applied.saturating_add(64));
-            let rows = self
+        let mut remaining = end.written - count - (last - base);
+        if remaining < 0 {
+            return Err(Error::Gap(self.applied));
+        }
+        // Check longer backlogs before dispatching their first page. A short
+        // backlog is verified by the page length itself.
+        const PAGE: i64 = 64;
+        if remaining > PAGE {
+            let actual = self
                 .client
-                .query(
-                    "SELECT pos,data FROM {db}journal WHERE pos>? AND pos<=? ORDER BY pos",
-                    vec![Int(self.applied), Int(until)],
+                .one(
+                    "SELECT COUNT(*) FROM {db}journal WHERE pos>? AND pos<=?",
+                    vec![Int(self.applied), Int(end.pos)],
                 )
-                .await?;
-            for mut row in rows {
-                let data = row.bytes(1)?.ok_or(Error::BadRow)?;
-                let entry = rmp_serde::from_slice(&data)?;
-                fence |= matches!(&entry,Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
-                let applied = self.apply(row.number(0)?, entry)?;
-                fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());
-            }
-            if self.applied != until {
+                .await?
+                .number(0)?;
+            if actual != end.written - count {
                 return Err(Error::Gap(self.applied));
             }
         }
+        let mut fence = false;
+        while remaining > 0 {
+            let rows = self.peer_page(end.pos, base, last).await?;
+            if rows.len() as i64 != remaining.min(PAGE) {
+                return Err(Error::Gap(self.applied));
+            }
+            remaining -= rows.len() as i64;
+            for mut row in rows {
+                let pos = row.number(0)?;
+                if pos > last
+                    && let Some(batch) = local.take()
+                {
+                    self.apply_local(batch)?;
+                }
+                let entry = match &row {
+                    driver::Row::Postgres(pg) => rmp_serde::from_slice(pg.try_get(1)?)?,
+                    _ => rmp_serde::from_slice(&row.data(1)?)?,
+                };
+                fence |= matches!(&entry,Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
+                let applied = self.apply(pos, entry)?;
+                fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());
+            }
+        }
+        if let Some(batch) = local {
+            self.apply_local(batch)?;
+        }
+        if self.applied != end.pos {
+            return Err(Error::Gap(self.applied));
+        }
         Ok(fence)
     }
-    async fn catch_up(&mut self, end: i64) -> ResultDb<()> {
-        let fence = self.replay(end).await?;
+
+    fn apply_local(&mut self, batch: LocalBatch) -> ResultDb<()> {
+        for (i, (entry, tx)) in batch.entries.into_iter().enumerate() {
+            let result = self.apply(batch.base + i as i64 + 1, entry)?;
+            let _ = tx.send(result);
+        }
+        Ok(())
+    }
+
+    async fn catch_up(&mut self, end: Cut, local: Option<LocalBatch>) -> ResultDb<()> {
+        let fence = self.replay(end, local).await?;
         // Only visibility fences need an immediate acknowledgement. Ordinary
         // progress is saved by the heartbeat before journal truncation.
         if fence {
             self.client
                 .exec(
                     "UPDATE {db}nodes SET applied=GREATEST(applied,?) WHERE id=? AND token=?",
-                    vec![Int(end), Int(self.id), Token(self.token)],
+                    vec![Int(end.pos), Int(self.id), Token(self.token)],
                 )
                 .await?;
             self.client.flush_oracle().await?;
@@ -860,7 +836,7 @@ impl Worker {
         {
             return Err(Error::LeaseTimeout);
         }
-        if index != self.applied + 1 {
+        if index <= self.applied {
             return Err(Error::Gap(self.applied));
         }
         let mut machine = self.view.machine.write().unwrap();
@@ -878,6 +854,7 @@ impl Worker {
                 None
             }
         };
+        self.view.applied_count.fetch_add(1, Ordering::Relaxed);
         self.applied = index;
         Ok(reply)
     }

@@ -179,13 +179,13 @@ def schema_lifecycle(root):
             time.sleep(.04)
 
     @contextlib.contextmanager
-    def hold(table):
+    def hold(statement):
         # Confirm the database owns the lock before sending any test traffic.
         with subprocess.Popen([
             binaries() / 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-h', root, '-U', 'mqx', '-d', 'postgres',
         ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as session:
             try:
-                session.stdin.write(f'BEGIN; SELECT 1 FROM mqextended.{table} FOR UPDATE;\n')
+                session.stdin.write(f'BEGIN; {statement};\n')
                 session.stdin.flush()
                 assert select.select([session.stdout], [], [], 5)[0] and session.stdout.readline().strip() == '1'
                 yield
@@ -195,20 +195,65 @@ def schema_lifecycle(root):
 
     def independent_progress(mqtt):
         with connect(mqtt, b'lock-test', clean=True) as pub:
-            with hold('mqtt_state'):
+            with hold('SELECT 1 FROM mqextended.mqtt_state FOR UPDATE'):
                 publish(pub, b'locked', b'before')
                 eventually("""EXISTS (SELECT FROM pg_stat_activity WHERE application_name='mqextended'
                               AND wait_event_type='Lock' AND query LIKE '%mqtt_state%FOR UPDATE%')""")
                 # A blocked row writer must not hold up journal commits.
                 publish(pub, b'locked', b'after')
-                assert sql('SELECT applied < pos FROM mqextended.mqtt_state CROSS JOIN mqextended.head') == 't'
-            with hold('head'):
+                assert sql('SELECT applied < (SELECT max(pos) FROM mqextended.journal_lanes) FROM mqextended.mqtt_state') == 't'
+            with hold('SELECT 1 FROM mqextended.head FOR UPDATE'):
+                # MQTT data writes no longer take the control row's lock.
+                publish(pub, b'locked', b'parallel')
+            with hold('SELECT 1 FROM mqextended.journal_lanes WHERE lane=1 FOR UPDATE'):
                 expiry = sql('SELECT expires FROM mqextended.nodes WHERE id=1')
                 send(pub, 0x32, field(b'locked') + b'\x00\x02pending')
                 eventually(f"(SELECT expires > '{expiry}'::timestamptz FROM mqextended.nodes WHERE id=1)")
                 # Renewal proceeds without the journal lock, but a PUBACK must not.
                 assert not select.select([pub], [], [], 0)[0]
             assert read(pub, 4) == b'\x40\x02\x00\x02'
+
+    def parallel_writers(a, b):
+        # Pause the earlier lane *at commit*, after it has chosen its position.
+        # The other writer must be durable but neither can expose the hole.
+        sql("""CREATE FUNCTION pause_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF position(convert_to('blocked-first','UTF8') IN NEW.data)>0 THEN
+                    PERFORM pg_advisory_xact_lock(110413);
+                    IF position(convert_to('abort','UTF8') IN NEW.data)>0 THEN
+                        RAISE EXCEPTION 'reject the delayed transaction';
+                    END IF;
+                END IF;
+                RETURN NEW;
+            END$$;
+            CREATE CONSTRAINT TRIGGER pause_writer AFTER INSERT ON mqextended.journal
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pause_writer();""")
+        try:
+            with connect(a, b'lane-a', clean=True) as low, connect(b, b'lane-b', clean=True) as high, \
+                    connect(b, b'ordered-output', clean=True) as sink:
+                subscribe(sink, b'parallel/#')
+                for n, abort in enumerate([False, True], 1):
+                    mid = n.to_bytes(2, 'big')
+                    earlier = b'blocked-first-abort' if abort else b'blocked-first'
+                    later = f'committed-second-{n}'.encode()
+                    with hold('SELECT 1 FROM pg_advisory_xact_lock(110413)'):
+                        send(low, 0x32, field(b'parallel/a') + mid + earlier)
+                        eventually("""EXISTS (SELECT FROM pg_stat_activity WHERE application_name='mqextended'
+                                           AND wait_event='advisory')""")
+                        send(high, 0x32, field(b'parallel/b') + mid + later)
+                        eventually(f"""EXISTS (SELECT FROM mqextended.journal
+                            WHERE position(convert_to('{later.decode()}','UTF8') IN data)>0)""")
+                        assert not select.select([low, high, sink], [], [], 0)[0]
+                    if abort:
+                        assert not low.recv(1), 'ACK on deferred rollback'
+                    else:
+                        assert read(low, 4) == b'\x40\x02' + mid
+                        receive(sink, b'parallel/a', earlier)
+                    assert read(high, 4) == b'\x40\x02' + mid
+                    receive(sink, b'parallel/b', later)
+                    ping(sink)
+        finally:
+            sql('DROP TRIGGER pause_writer ON mqextended.journal; DROP FUNCTION pause_writer()')
 
     def check(expected=None):
         # Even with auto configured, the preflight command must never apply DDL.
@@ -229,11 +274,18 @@ def schema_lifecycle(root):
             pass
         assert sql("SELECT count(*) FROM pg_namespace WHERE nspname='mqextended'") == '0'
         ddl = subprocess.check_output([BINARY, '--print-schema', 'postgresql'], text=True)
+        sql((Path(__file__).resolve().parents[1] / 'sql/postgresql/001_initial.sql').read_text())
+        sql("INSERT INTO mqextended.nodes (id,token,applied,expires) VALUES (7,'test',0,now()+interval '1 minute')")
+        with server(root, 1, mode='auto', error=b'stop schema 1 brokers'):
+            pass
+        assert sql('SELECT max(version) FROM mqextended.schema_migrations') == '1'
+        sql('DELETE FROM mqextended.nodes WHERE id=7')
         sql(ddl)
         version = int(sql('SELECT max(version) FROM mqextended.schema_migrations'))
         sql('''CREATE ROLE broker LOGIN;
                GRANT USAGE ON SCHEMA mqextended TO broker;
                GRANT SELECT, INSERT, UPDATE, DELETE ON mqextended.head, mqextended.journal, mqextended.nodes,
+                   mqextended.journal_lanes,
                    mqextended.sessions, mqextended.messages, mqextended.subscriptions, mqextended.deliveries,
                    mqextended.mqtt_state, mqextended.retained_messages TO broker;''')
         connection = root / 'database.conf'
@@ -325,7 +377,10 @@ def schema_lifecycle(root):
         with server(root, 1, mode='auto') as (mqtt, _), connect(mqtt, b'read', clean=True) as sub:
             subscribe(sub, b'schema')
             receive(sub, b'schema', b'persisted', retained=True)
-        print('postgresql: DBA install, independent renewal and commits, incremental MQTT rows, QoS 2 restart and cleanup passed')
+        with server(root, 1, mode='manual') as (a, first), server(root, 2, mode='manual') as (b, _):
+            parallel_writers(a, b)
+            assert first.wait(timeout=6) != 0
+        print('postgresql: DBA install, parallel commits, rollback, independent renewal, incremental MQTT rows, QoS 2 restart and cleanup passed')
 
 def exercise(root):
     if ENGINE != 'postgresql':
@@ -368,7 +423,9 @@ def exercise(root):
         if pg:
             saved = materialized(root)
             assert saved > 0
-        with server(root, 1) as (a, _), server(root, 2) as (b, _):
+        # Deliberately reuse a lane. Distinct brokers still own separate
+        # leases and must serialize on that lane without dropping a command.
+        with server(root, 1) as (a, _), server(root, 65) as (b, _):
             concurrent_writers(a, b)
         if pg:
             assert materialized(root) > saved, 'last broker did not persist MQTT rows on shutdown'

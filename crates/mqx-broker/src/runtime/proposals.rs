@@ -171,23 +171,23 @@ impl Proposal {
 }
 
 pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposal>) {
-    // Pipeline only groups already waiting in the same burst. Requests that
-    // arrive during a commit coalesce in the channel instead of occupying
-    // every pipeline slot with a single operation.
+    // Overlap sustained multi-packet bursts. With sparse traffic, let
+    // arrivals coalesce in the channel while a single group commits.
     const PIPELINE: usize = 4;
     let mut inflight = FuturesOrdered::new();
     let mut next = None;
     loop {
         let first = if let Some(next) = next.take() {
             next
-        } else if let Ok(request) = requests.try_recv() {
-            request
         } else {
-            while inflight.next().await.is_some() {}
-            let Some(request) = requests.recv().await else {
-                break;
-            };
-            request
+            tokio::select! {
+                biased;
+                _ = inflight.next(), if !inflight.is_empty() => continue,
+                request = requests.recv() => match request {
+                    Some(request) => request,
+                    None => break,
+                },
+            }
         };
         let Some(inner) = inner.upgrade() else {
             break;
@@ -219,7 +219,14 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
             output += more_output;
             group.push(request);
         }
-        if eager && (!inflight.is_empty() || next.is_some() || !requests.is_empty()) {
+        if eager
+            && (!inflight.is_empty()
+                || next.is_some()
+                || !requests.is_empty()
+                || group
+                    .iter()
+                    .any(|p| matches!(&p.entry, BatchEntry::Act(a) if a.operations.len() > 1)))
+        {
             inflight.push_back(submit(inner, group, true));
             if inflight.len() == PIPELINE {
                 while inflight.next().await.is_some() {}
@@ -230,6 +237,7 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
             submit(inner, group, eager).await;
         }
     }
+    while inflight.next().await.is_some() {}
 }
 
 async fn submit(inner: Arc<Inner>, mut group: Vec<Proposal>, eager: bool) {

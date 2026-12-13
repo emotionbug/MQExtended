@@ -52,6 +52,7 @@ const RETAINED: &str = "topic_key,message_key,path_order,topic";
 type Topic = Option<(Vec<u64>, Arc<Message>)>;
 struct Capture {
     position: i64,
+    applied_count: i64,
     metadata: Metadata,
     clients: Vec<(Digest, Option<Client>)>,
     topics: Vec<(Digest, Topic)>,
@@ -74,6 +75,9 @@ impl Capture {
             .collect();
         Ok(Some(Self {
             position,
+            applied_count: view
+                .applied_count
+                .load(std::sync::atomic::Ordering::Relaxed),
             metadata: state.metadata()?,
             clients,
             topics,
@@ -458,6 +462,7 @@ impl Driver {
     async fn changes(&mut self, capture: Capture, through: i64) -> ResultDb<()> {
         let Capture {
             position: pos,
+            applied_count,
             metadata,
             clients,
             topics,
@@ -579,8 +584,8 @@ impl Driver {
                 AND NOT EXISTS (SELECT 1 FROM {{db}}deliveries d WHERE d.message_key={{db}}messages.message_key)
                 AND NOT EXISTS (SELECT 1 FROM {{db}}retained_messages r WHERE r.message_key={{db}}messages.message_key)"), bind_keys(batch)).await?;
         }
-        self.exec("UPDATE {db}mqtt_state SET applied=?,runtime_data=?,security_data=?,telemetry_data=?,iot_data=? WHERE singleton=1",
-            vec![Int(pos), Data(Some(metadata.runtime)), Data(Some(metadata.security)),
+        self.exec("UPDATE {db}mqtt_state SET applied=?,applied_count=?,runtime_data=?,security_data=?,telemetry_data=?,iot_data=? WHERE singleton=1",
+            vec![Int(pos), Int(applied_count), Data(Some(metadata.runtime)), Data(Some(metadata.security)),
                 Data(Some(metadata.telemetry)), Data(Some(metadata.iot))]).await?;
         Ok(())
     }
@@ -686,28 +691,36 @@ impl Driver {
 }
 
 impl Worker {
-    // Called under the head lock before admitting the new reader. The state
+    // All writers are fenced until the new reader is registered. The state
     // cursor protects all child tables from a concurrent projection commit.
-    pub(super) async fn restore_rows(&mut self, head: i64) -> ResultDb<()> {
-        let meta = self.client.one("SELECT applied,runtime_data,security_data,telemetry_data,iot_data FROM {db}mqtt_state WHERE singleton=1 FOR UPDATE", vec![]).await?;
+    pub(super) async fn restore_rows(&mut self, head: super::Cut) -> ResultDb<()> {
+        let meta = self.client.one("SELECT applied,runtime_data,security_data,telemetry_data,iot_data,applied_count FROM {db}mqtt_state WHERE singleton=1 FOR UPDATE", vec![]).await?;
         let position = meta.number(0)?;
-        if !(0..=head).contains(&position) {
+        let count = meta.number(5)?;
+        if !(0..=head.pos).contains(&position)
+            || !(0..=head.written).contains(&count)
+            || (count == 0) != (position == 0)
+            || count > position
+        {
             return Err(Error::BadRow);
         }
         if position > 0 {
             let state = self.client.load_rows(position as u64, meta).await?;
             self.view.machine.write().unwrap().install(state)?;
             self.applied = position;
+            self.view
+                .applied_count
+                .store(count, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
 
     // At shutdown the last broker owns the final loss record. A new broker
     // could already have advanced the durable cursor while we were stopping.
-    pub(super) async fn drain_rows(&mut self, end: i64) -> ResultDb<()> {
+    pub(super) async fn drain_rows(&mut self, end: super::Cut) -> ResultDb<()> {
         let through = self.client.lock_cursor().await?;
         if through <= self.applied {
-            self.replay(end).await?;
+            self.replay(end, None).await?;
         }
         self.client.project(&self.view, through).await
     }

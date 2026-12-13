@@ -7,13 +7,18 @@ impl Engine {
     /// Ordered, append-only migration scripts. File 001 installs version 1.
     pub fn schema_migrations(self) -> &'static [&'static str] {
         match self {
-            Self::Postgresql => &[include_str!(
-                "../../../../../sql/postgresql/001_initial.sql"
-            )],
-            Self::Mysql | Self::Mariadb => {
-                &[include_str!("../../../../../sql/mysql/001_initial.sql")]
-            }
-            Self::Oracle => &[include_str!("../../../../../sql/oracle/001_initial.sql")],
+            Self::Postgresql => &[
+                include_str!("../../../../../sql/postgresql/001_initial.sql"),
+                include_str!("../../../../../sql/postgresql/002_parallel_journal.sql"),
+            ],
+            Self::Mysql | Self::Mariadb => &[
+                include_str!("../../../../../sql/mysql/001_initial.sql"),
+                include_str!("../../../../../sql/mysql/002_parallel_journal.sql"),
+            ],
+            Self::Oracle => &[
+                include_str!("../../../../../sql/oracle/001_initial.sql"),
+                include_str!("../../../../../sql/oracle/002_parallel_journal.sql"),
+            ],
         }
     }
 }
@@ -70,6 +75,14 @@ impl Driver {
         let mut installed = self.schema_version(required).await?;
         if installed < required && mode == SchemaMode::Auto {
             for (index, sql) in migrations.iter().enumerate().skip(installed) {
+                // Schema 1 brokers assume dense journal positions. Do not
+                // enable parallel writers while one still holds a live lease.
+                if index == 1 && self.one(
+                    "SELECT COUNT(*) FROM {db}nodes WHERE expires>{now} AND NOT EXISTS (SELECT 1 FROM {db}schema_migrations WHERE version=2)",
+                    vec![],
+                ).await?.number(0)? != 0 {
+                    return Err(Error::Schema("stop schema 1 brokers and wait for their leases to expire before upgrading to schema 2".into()));
+                }
                 self.apply_migration(sql).await.map_err(|err| Error::Schema(format!(
                     "migration {} failed: {err}; for DBA-managed installations apply the SQL separately and set shared_database.schema_mode to manual", index + 1
                 )))?;
@@ -83,15 +96,15 @@ impl Driver {
         }
         // Do not seed the head or register a lease on an incomplete installation.
         self.query(
-            "SELECT h.singleton, h.version, h.settings, h.pos,
+            "SELECT h.singleton, h.version, h.settings, h.pos, h.written, l.lane, l.pos, l.written,
                     j.pos, j.data, n.id, n.token, n.applied, n.expires, n.{sample},
-                    b.singleton, b.applied, b.runtime_data, b.security_data, b.telemetry_data, b.iot_data,
+                    b.singleton, b.applied, b.applied_count, b.runtime_data, b.security_data, b.telemetry_data, b.iot_data,
                     s.client_key, s.client_id, s.epoch, s.owner_node, s.persistent, s.expires_at, s.delivery_count, s.attributes,
                     f.client_key, f.topic_filter, f.sub_order, f.qos, f.bridge, f.no_local, f.retain_as_published, f.identifier,
                     m.message_key, m.topic, m.qos, m.retain_flag, m.payload, m.attributes,
                     r.topic_key, r.topic, r.message_key, r.path_order,
                     d.client_key, d.seq_no, d.queue_kind, d.packet_id, d.qos, d.phase, d.duplicate_flag, d.message_key, d.attributes
-             FROM {db}head h CROSS JOIN {db}journal j CROSS JOIN {db}nodes n CROSS JOIN {db}mqtt_state b
+             FROM {db}head h CROSS JOIN {db}journal_lanes l CROSS JOIN {db}journal j CROSS JOIN {db}nodes n CROSS JOIN {db}mqtt_state b
                 CROSS JOIN {db}sessions s CROSS JOIN {db}subscriptions f CROSS JOIN {db}messages m
                 CROSS JOIN {db}retained_messages r CROSS JOIN {db}deliveries d WHERE 1=0",
             vec![],

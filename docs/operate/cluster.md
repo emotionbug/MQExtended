@@ -44,13 +44,13 @@ Without `shared_database`, the defaults are PostgreSQL, node ID `1` and `/etc/mq
 Use this on RDS or any installation where the broker must not create tables. The DBA and broker can use different accounts. IAM controls login, not SQL permissions.
 
 1. Set `"schema_mode": "manual"` inside `shared_database` on **every** broker. For Helm, set `database.schemaMode: manual`.
-2. For a new database, give the DBA the `001_initial.sql` file for [PostgreSQL](../../sql/postgresql/001_initial.sql), [MySQL and MariaDB](../../sql/mysql/001_initial.sql) or [Oracle](../../sql/oracle/001_initial.sql) from the **target release**. The Linux bundle has the same directories under `share/mqextended/sql/` and the image under `/usr/share/mqextended/sql/`. To export the SQL without a login, run:
+2. For a new database, give the DBA the numbered scripts for [PostgreSQL](../../sql/postgresql/), [MySQL and MariaDB](../../sql/mysql/) or [Oracle](../../sql/oracle/) from the **target release**. The Linux bundle has the same directories under `share/mqextended/sql/` and the image under `/usr/share/mqextended/sql/`. To export the SQL without a login, run:
 
    ```sh
    mqextended --print-schema postgresql > mqextended.sql
    ```
 
-   Use `postgresql`, `mysql`, `mariadb` or `oracle`. On a fresh database, run the full script in a dedicated session. Stop on the first error. For example: `psql -X -v ON_ERROR_STOP=1 -d mqtt -f mqextended.sql`. For Oracle, run the block including its final `/` in SQL*Plus. For an upgrade, [apply only missing files](upgrades.md#before-you-upgrade).
+   Use `postgresql`, `mysql`, `mariadb` or `oracle`. On a fresh database, run all scripts in number order in a dedicated session. Stop on the first error. For example: `psql -X -v ON_ERROR_STOP=1 -d mqtt -f mqextended.sql`. For Oracle, run each block including its final `/` in SQL*Plus. For an upgrade, [apply only missing files](upgrades.md#before-you-upgrade).
 
 3. Give the broker read access to the migration history and read/write access to the broker tables. For PostgreSQL, with an existing login `mqx`:
 
@@ -58,7 +58,8 @@ Use this on RDS or any installation where the broker must not create tables. The
    GRANT USAGE ON SCHEMA mqextended TO mqx;
    GRANT SELECT ON mqextended.schema_migrations TO mqx;
    GRANT SELECT, INSERT, UPDATE, DELETE ON
-       mqextended.head, mqextended.journal, mqextended.nodes, mqextended.mqtt_state,
+       mqextended.head, mqextended.journal, mqextended.journal_lanes,
+       mqextended.nodes, mqextended.mqtt_state,
        mqextended.sessions, mqextended.subscriptions, mqextended.messages,
        mqextended.retained_messages, mqextended.deliveries TO mqx;
    ```
@@ -75,11 +76,15 @@ Use this on RDS or any installation where the broker must not create tables. The
 
 ## Inspect MQTT data
 
-Use read-only queries. The coordinator updates these tables in the background, normally once per second. The newest commits may still be in the journal. Compare `mqtt_state.applied` with `head.pos` to see how far the rows have caught up.
+Use read-only queries. The coordinator updates these tables in the background, normally once per second. The newest commits may still be in the journal. Journal positions can have gaps. To count commands waiting for the MQTT tables, add `head.written` to the sum of `journal_lanes.written` and subtract `mqtt_state.applied_count`.
 
 PostgreSQL examples:
 
 ```sql
+SELECT h.written + COALESCE((SELECT sum(written) FROM mqextended.journal_lanes), 0)
+       - s.applied_count AS pending_commands
+FROM mqextended.head h CROSS JOIN mqextended.mqtt_state s;
+
 SELECT s.client_id, s.owner_node, f.topic_filter, f.qos
 FROM mqextended.sessions s
 LEFT JOIN mqextended.subscriptions f USING (client_key)
