@@ -26,7 +26,7 @@ const DEFAULT_ACL_TYPES: [&str; 4] = [
     "unsubscribe",
 ];
 
-/// Plugin state. The Raft encoding retains the resolved model; `to_json` writes
+/// Plugin state. The journal encoding retains the resolved model; `to_json` writes
 /// the Mosquitto file format, including the group-to-client membership lists.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(from = "SavedPolicy")]

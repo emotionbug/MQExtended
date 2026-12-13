@@ -714,7 +714,7 @@ impl TestPki {
         let mut listener = self.listener_tls(options);
         listener["port"] = json!(0);
         listener["unix_socket_path"] = json!(socket);
-        json!({"user":"root","allow_anonymous":true,"listeners":[listener]})
+        json!({"standalone":true,"user":"root","allow_anonymous":true,"listeners":[listener]})
     }
 
     fn dated_client(

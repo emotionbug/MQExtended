@@ -3,7 +3,7 @@
 
 use std::{cell::RefCell, collections::HashMap, fmt, sync::Arc, thread::LocalKey};
 
-use mqx_cluster::ClusterError;
+use crate::ClusterError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{inbox::Message, state::State};

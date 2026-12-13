@@ -306,8 +306,7 @@ pub(super) async fn migrate_cluster(
     broker: &Broker,
     config: &ServerConfig,
 ) -> Result<(), ServerError> {
-    if config.persistence.enabled
-        && broker.can_import_persistence()
+    if broker.can_import_persistence()
         && let Load::Restored(image) = read_mosquitto(config, false).await?
     {
         let counts = image.counts();

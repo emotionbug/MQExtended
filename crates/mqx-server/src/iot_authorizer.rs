@@ -136,7 +136,7 @@ impl Client {
             .http_authorization(broker, connection, &definition, event)
             .await?;
         // The packet payload is the only body accepted here. Authentication
-        // headers never enter the broker, and strip auth fields before Raft.
+        // headers never enter the broker, and strip auth fields before journaling.
         broker
             .iot_authorizer_publish(request, authorization)
             .await

@@ -570,7 +570,7 @@ fn dynsec_cluster_credential_updates_and_kicks() {
     let reference = Reference::new();
     let ctrl = Ctrl::new(&reference);
     let mut h = start_cluster(&reference, &ctrl);
-    let leader = h.wait_for_leader(CONVERGENCE).unwrap();
+    let leader = 1;
     let follower = leader % 3 + 1;
     let other = follower % 3 + 1;
 
@@ -604,7 +604,7 @@ fn dynsec_cluster_acl_updates_reach_live_and_rejoining_nodes() {
     let reference = Reference::new();
     let ctrl = Ctrl::new(&reference);
     let mut h = start_cluster(&reference, &ctrl);
-    let leader = h.wait_for_leader(CONVERGENCE).unwrap();
+    let leader = 1;
     let follower = leader % 3 + 1;
     let rejoining = follower % 3 + 1;
 

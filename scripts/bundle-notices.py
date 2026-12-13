@@ -12,10 +12,9 @@ SUPPLEMENTS = ROOT / "packaging/licenses"
 LICENSE_NAME = re.compile(r"^(licen[cs]e|copying|copyright|notices?|unlicense)(?:$|[._-])", re.I)
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index#"
 SHARED_LICENSE = {
+    "base64-simd": "simd",
+    "vsimd": "simd",
     "mongodb-internal-macros": "mongodb",
-    "openraft-macros": "openraft",
-    "openraft-rt": "openraft",
-    "openraft-rt-tokio": "openraft",
 }
 
 

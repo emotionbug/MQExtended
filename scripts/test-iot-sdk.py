@@ -13,6 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from test_postgres import postgres
 import boto3
 import paho.mqtt.client as mqtt
 from botocore.config import Config
@@ -196,20 +197,21 @@ def exercise_cluster(directory, session, options):
                 raise
 
     with contextlib.ExitStack() as cleanup:
+        database = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="mqx-iot-", dir="/tmp")))
+        cleanup.enter_context(postgres(database))
         reserved = []
         for _ in range(3):
             ports = []
-            for _ in range(3):
+            for _ in range(2):
                 sock = cleanup.enter_context(socket.socket())
                 sock.bind(("127.0.0.1", 0))
                 ports.append((sock, sock.getsockname()[1]))
             reserved.append(ports)
-        peers = {str(i): f"127.0.0.1:{ports[2][1]}" for i, ports in enumerate(reserved, 1)}
         nodes, clients = [], []
         for i, ports in enumerate(reserved, 1):
             node = directory / f"node-{i}"
             node.mkdir()
-            mqtt_port, https_port, _ = (p for _, p in ports)
+            mqtt_port, https_port = (p for _, p in ports)
             authority = f"127.0.0.1:{https_port}"
             iot = json.loads((directory / "iot.json").read_bytes())
             iot.update(bind=authority, endpoint_address=authority,
@@ -218,9 +220,8 @@ def exercise_cluster(directory, session, options):
             write_json(node / "iot.json", iot)
             write_json(node / "broker.json", {
                 "listeners": [{"host": "127.0.0.1", "port": mqtt_port}], "allow_anonymous": False,
-                "aws_iot_config": str(node / "iot.json"), "auto_recover": False,
-                "cluster": {"node_id": i, "bind": peers[str(i)], "peers": peers, "data_dir": str(node / "raft"),
-                            "storage_reserve": 0, "insecure_plaintext": True},
+                "aws_iot_config": str(node / "iot.json"),
+                "shared_database": {"node_id": i, "connection_file": str(database / "database.conf")},
             })
             for sock, _ in ports:
                 sock.close()
@@ -314,7 +315,7 @@ def run(directory):
                        "cafile": str(pem), "certfile": str(directory / "server.pem"), "keyfile": str(directory / "server.key"),
                        "require_certificate": True, "aws_iot_certificate": True}],
         "aws_iot_config": str(directory / "iot.json"), "persistence": True,
-        "persistence_location": str(directory), "auto_recover": False, "sys_interval": 0,
+        "persistence_location": str(directory), "standalone": True, "sys_interval": 0,
     })
     subprocess.run([BINARY, "--test-config", "-c", "broker.json"], cwd=directory, check=True)
     # Explicit credentials + endpoint and disabled metadata discovery; no AWS account lookup.

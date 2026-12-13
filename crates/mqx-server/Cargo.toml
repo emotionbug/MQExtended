@@ -19,7 +19,6 @@ mqx-auth.workspace = true
 mqx-atrest.workspace = true
 mqx-bridge = { path = "../mqx-bridge" }
 mqx-broker.workspace = true
-mqx-cluster = { path = "../mqx-cluster" }
 mqx-codec.workspace = true
 mqx-extauth = { workspace = true, optional = true }
 mqx-iot.workspace = true

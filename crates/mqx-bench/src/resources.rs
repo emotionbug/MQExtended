@@ -45,7 +45,7 @@ impl Sample {
         use nix::unistd::{SysconfVar, sysconf};
         use std::fs::read_to_string;
 
-        // A missing counter on even one voter makes that total unknown, not zero.
+        // A missing counter on even one broker makes that total unknown, not zero.
         let sum = |file: &str, parse: fn(&str) -> Option<u64>| {
             pids.clone().try_fold(0u64, |total, pid| {
                 let data = read_to_string(format!("/proc/{pid}/{file}")).ok()?;

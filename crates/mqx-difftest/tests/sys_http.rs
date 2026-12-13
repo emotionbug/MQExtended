@@ -323,12 +323,7 @@ fn scenario(kind: BrokerKind, mode: Mode, [mqtt, http]: [u16; 2]) -> Transcript 
         let prometheus = get("/metrics");
         assert_eq!(prometheus.status, 200);
         assert!(prometheus.body.contains("mqx_connections 0\n"));
-        assert!(!prometheus.body.contains("mqx_raft_state_version"));
-        assert!(
-            prometheus
-                .body
-                .contains("mqx_raft_proposal_duration_seconds_count 0\n")
-        );
+        assert!(!prometheus.body.contains("mqx_db_connected 1"));
     }
     Transcript {
         responses,
@@ -533,206 +528,30 @@ fn sighup_rotates_credentials_and_revokes_anonymous_sessions() {
     }
 }
 
-/// The `[mqtt, http, raft]` ports of a started cluster node.
-type NodePorts = [u16; 3];
-
-/// Start a three-node cluster with an HTTP API listener on each node.
-///
-/// Each node's ports stay reserved until that node spawns, and the next node
-/// starts only after this one has bound all three. A freed ephemeral port can
-/// still be taken by a running node's outbound peer dial or another test before
-/// the child binds it; the broker then exits (MQTT or cluster port) or skips
-/// the HTTP listener without a log line, as Mosquitto's `http_api__start` does.
-/// Those are test collisions, so retry them on fresh ports.
-fn start_http_cluster(root: &Path) -> (Vec<NodePorts>, Vec<(Process, PathBuf)>) {
-    const ATTEMPTS: usize = 5;
-    'attempt: for attempt in 0..ATTEMPTS {
-        let reserved: Vec<[TcpListener; 3]> = (0..3)
-            .map(|_| std::array::from_fn(|_| TcpListener::bind(("127.0.0.1", 0)).unwrap()))
-            .collect();
-        let ports: Vec<NodePorts> = reserved
-            .iter()
-            .map(|node| {
-                node.each_ref()
-                    .map(|socket| socket.local_addr().unwrap().port())
-            })
-            .collect();
-        let mut processes = Vec::new();
-        for (index, sockets) in reserved.into_iter().enumerate() {
-            let [mqtt, http, local] = ports[index];
-            let dir = root.join(format!("{attempt}-{index}"));
-            fs::create_dir(&dir).unwrap();
-            let id = index + 1;
-            let mut config = format!(
-                "allow_anonymous true\nsys_interval 1\nlistener {mqtt} 127.0.0.1\nlistener {http} 127.0.0.1\nprotocol http_api\n\
-                 cluster_node_id {id}\ncluster_bind 127.0.0.1:{local}\ncluster_data_dir raft\ncluster_storage_reserve 0\ncluster_insecure_plaintext true\n",
-            );
-            for (peer, [.., port]) in ports.iter().enumerate() {
-                use std::fmt::Write as _;
-                writeln!(config, "cluster_peer {} 127.0.0.1:{port}", peer + 1).unwrap();
-            }
-            drop(sockets);
-            let mut process = start(BrokerKind::MqExtended, &dir, config);
-            let log_path = dir.join("broker.log");
-            let http_opened = format!("Opening http api listen socket on port {http}.");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let log = fs::read_to_string(&log_path).unwrap_or_default();
-                if let Some(status) = process.0.try_wait().unwrap() {
-                    if log.contains("Address already in use") {
-                        continue 'attempt;
-                    }
-                    panic!("node {id} exited during startup ({status}):\n{log}");
-                }
-                if log.contains(&http_opened) {
-                    // Cluster::start binds the peer listener after the MQTT ones.
-                    if TcpStream::connect(("127.0.0.1", local)).is_ok() {
-                        break;
-                    }
-                } else if log.contains("INSECURE cluster transport") {
-                    // The HTTP listener was skipped because its port was taken.
-                    continue 'attempt;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "node {id} did not bind its listeners:\n{log}"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
-            processes.push((process, log_path));
-        }
-        return (ports, processes);
-    }
-    panic!("no free ports for the cluster after {ATTEMPTS} attempts");
-}
-
 #[test]
-#[ignore = "requires MQExtended"]
-fn cluster_http_reports_members_and_raft_progress() {
-    let temp = tempfile::tempdir().unwrap();
-    let (ports, mut processes) = start_http_cluster(temp.path());
-    let [m1, m2, m3] = std::array::from_fn(|index| ports[index][0]);
-    let http: [u16; 3] = std::array::from_fn(|index| ports[index][1]);
-    let raft: [u16; 3] = std::array::from_fn(|index| ports[index][2]);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let ready = |port| {
-        request(port, "GET", "/api/v1/mqx/ready", None).is_ok_and(|response| response.status == 200)
-    };
-    let snapshot = loop {
-        let snapshots: Vec<_> = http
-            .into_iter()
-            .filter(|&port| ready(port))
-            .filter_map(|port| request(port, "GET", "/api/v1/mqx/cluster", None).ok())
-            .map(|response| {
-                assert_eq!(response.status, 200);
-                serde_json::from_str::<Value>(&response.body).unwrap()
-            })
-            .collect();
-        if let Some(leader) = snapshots
-            .first()
-            .and_then(|node| node["raft"]["leader"].as_u64())
-            && snapshots.len() == 3
-            && snapshots.iter().all(|node| {
-                node["raft"]["leader"] == leader
-                    && node["membership"]["members"]
-                        .as_object()
-                        .is_some_and(|members| {
-                            members.len() == 3
-                                && members.values().all(|member| member["liveness"] == "Alive")
-                        })
-            })
-        {
-            break snapshots;
-        }
-        if Instant::now() >= deadline {
-            let nodes: Vec<_> = processes
-                .iter_mut()
-                .map(|(process, log)| {
-                    let exit = process.0.try_wait().ok().flatten();
-                    (exit, fs::read_to_string(log).unwrap_or_default())
-                })
-                .collect();
-            panic!("cluster not ready: {snapshots:?}\nnodes: {nodes:#?}");
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    for (offset, node) in snapshot.iter().enumerate() {
-        assert_eq!(node["mode"], "cluster");
-        assert_eq!(node["raft"]["node_id"], offset + 1);
-        assert!(node["raft"]["term"].as_u64().unwrap() > 0);
-        let active = node["membership"]["state_version"].as_u64().unwrap();
-        assert!(active > 0);
-        let commit = node["raft"]["committed_index"].as_u64().unwrap();
-        assert!(node["raft"]["applied_index"].as_u64().unwrap() <= commit);
-        for (peer, port) in raft.into_iter().enumerate() {
-            let member = &node["membership"]["members"][(peer + 1).to_string()];
-            assert_eq!(member["address"], format!("127.0.0.1:{port}"));
-            assert_eq!(member["role"], "Voter");
-            let range = member["state_versions"].as_array().unwrap();
-            assert_eq!(range.len(), 2);
-            let oldest = range[0].as_u64().unwrap();
-            let newest = range[1].as_u64().unwrap();
-            assert!((oldest..=newest).contains(&active));
-        }
+#[ignore = "requires mqextended and PostgreSQL"]
+fn database_status_stays_ready_with_only_one_broker() {
+    use mqx_difftest::{BrokerConfig, ClusterConfig, ClusterReadiness, Harness};
+    let mut brokers = Harness::start_cluster(
+        BrokerConfig {
+            conf: "allow_anonymous true",
+            ..Default::default()
+        },
+        ClusterConfig {
+            readiness: ClusterReadiness::HttpStatus,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(3);
+    for id in 1..=3 {
+        let status = brokers.node_cluster_status(id, timeout).unwrap().unwrap();
+        assert_eq!(status["mode"], "shared_database");
+        assert_eq!(status["node_id"], id);
+        assert_eq!(status["connected"], true);
+        assert!(status["applied_index"].as_u64().unwrap() > 0);
     }
-    let leader = snapshot[0]["raft"]["leader"].as_u64().unwrap() as usize - 1;
-    let mut publisher = TcpStream::connect(("127.0.0.1", [m1, m2, m3][leader])).unwrap();
-    publisher
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    publisher
-        .write_all(b"\x10\x0f\0\x04MQTT\x04\x02\0\0\0\x03sys")
-        .unwrap();
-    let mut ack = [0; 4];
-    publisher.read_exact(&mut ack).unwrap();
-    assert_eq!(ack, *b"\x20\x02\0\0");
-    let metrics = request(http[leader], "GET", "/metrics", None).unwrap();
-    assert_eq!(metrics.status, 200);
-    let version = &snapshot[leader]["membership"]["state_version"];
-    assert!(metrics.body.contains(&format!(
-        "# TYPE mqx_raft_state_version gauge\nmqx_raft_state_version {version}\n"
-    )));
-    assert!(
-        metrics
-            .body
-            .lines()
-            .any(|line| line.starts_with("mqx_raft_commit_index "))
-    );
-    assert!(
-        metrics
-            .body
-            .lines()
-            .any(|line| line.starts_with("mqx_raft_apply_index "))
-    );
-    for counter in [
-        "mqx_raft_proposal_duration_seconds_count ",
-        "mqx_raft_proposal_queue_seconds_count ",
-    ] {
-        assert!(
-            metrics.body.lines().any(|line| {
-                line.strip_prefix(counter)
-                    .is_some_and(|count| count.parse::<u64>().unwrap() > 0)
-            }),
-            "missing proposal after CONNECT: {counter}"
-        );
-    }
-    let readiness = || request(http[leader], "GET", "/api/v1/mqx/ready", None).unwrap();
-    assert_eq!(readiness().status, 200);
-    for (i, (process, _)) in processes.iter_mut().enumerate() {
-        if i != leader {
-            process.0.kill().unwrap();
-            process.0.wait().unwrap();
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while readiness().status != 503 {
-        assert!(Instant::now() < deadline, "isolated voter remained ready");
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(
-        request(http[leader], "GET", "/api/v1/mqx/cluster", None)
-            .unwrap()
-            .status,
-        200
-    );
+    brokers.kill_node(1).unwrap();
+    brokers.kill_node(2).unwrap();
+    assert_eq!(brokers.node_mqtt_ready(3, timeout).unwrap(), Some(true));
 }

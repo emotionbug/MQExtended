@@ -46,7 +46,7 @@ impl FailureLog {
     }
 }
 
-/// Only the local broker or currently serving Raft leader exposes a head.
+/// Only the local broker or currently active database coordinator exposes a head.
 /// A crash after provider acceptance and before commit can repeat a delivery.
 pub struct IotDispatch {
     connectors: Connectors,

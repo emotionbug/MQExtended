@@ -23,7 +23,7 @@ pub struct ControlListener {
     pub tls: bool,
 }
 
-/// Inventory is taken on the node that receives the request, not the Raft leader.
+/// Inventory is taken on the node that receives the request, not the coordinator.
 pub struct ControlInventory {
     listeners: Vec<ControlListener>,
     plugins: Vec<Plugin>,

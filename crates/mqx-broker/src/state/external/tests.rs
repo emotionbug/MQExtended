@@ -204,16 +204,7 @@ fn parked_deliveries_round_trip_and_do_not_let_cached_deliveries_overtake() {
             keys: vec![first.key.clone()],
         }]
     );
-    assert!(resolve(&mut state, vec![second.clone()]).effects.is_empty());
-    let packet = match receive("second", false) {
-        Operation::Receive(publication) => publication.packet,
-        _ => unreachable!(),
-    };
-    assert!(
-        state
-            .fast_route(Owner::LOCAL, &source, &packet, false, NOW)
-            .is_none()
-    );
+    assert!(resolve(&mut state, vec![second]).effects.is_empty());
     assert!(
         state
             .apply(Command::Act(source.clone(), receive("second", false)))
@@ -237,19 +228,22 @@ fn parked_deliveries_round_trip_and_do_not_let_cached_deliveries_overtake() {
     );
     assert!(state.pending_verdicts(NOW).is_empty());
     assert_eq!(state.verdicts.entries.len(), 1);
+    let cached = state.apply(Command::Act(source.clone(), receive("second", false)));
     assert!(
-        state
-            .fast_route(Owner::LOCAL, &source, &packet, false, NOW)
-            .is_some()
+        matches!(&cached.effects[..], [Effect::Deliver { owner, packet }]
+        if *owner == subscriber.epoch && packet.message.topic.as_ref() == "second")
     );
     let later = NOW + Duration::from_nanos(1);
-    assert!(
-        state
-            .fast_route(Owner::LOCAL, &source, &packet, false, later)
-            .is_none()
-    );
     state.apply(Command::Expire(later));
-    assert!(state.verdicts.entries.is_empty());
+    let mut next = receive("second", false);
+    if let Operation::Receive(publication) = &mut next {
+        publication.now = later;
+    }
+    let expired = state.apply(Command::Act(source, next));
+    assert!(matches!(
+        &expired.effects[..],
+        [Effect::NeedVerdicts { .. }]
+    ));
 }
 
 #[test]
@@ -836,7 +830,7 @@ fn parked_retained_source_uses_synthetic_identity_and_remembers_the_read_grant()
 }
 
 #[test]
-fn parked_wills_and_delivery_survive_raft_snapshot_but_not_standalone_persistence() {
+fn parked_wills_and_delivery_survive_database_snapshot_but_not_standalone_persistence() {
     let mut state = state(BrokerConfig::default());
     let source = connect(&mut state, claim("source", false, false));
     let subscriber = connect(&mut state, claim("subscriber", false, true));

@@ -1,20 +1,18 @@
-//! PostgreSQL is the sole authority. Each broker tails committed MQTT commands
-//! into the same state machine used by Raft. LISTEN is only a wakeup: recovery,
-//! delivery order and ownership never depend on a notification being received.
-
-use std::{future::poll_fn, io, path::PathBuf};
-
-use openssl::ssl::{SslConnector, SslMethod};
-use postgres_openssl::MakeTlsConnector;
-use tokio::time::{interval, timeout, timeout_at};
-use tokio_postgres::{
-    AsyncMessage, Client, Transaction,
-    config::{Host, SslMode},
-};
-
+//! A single database orders committed broker commands. Every broker tails the
+//! same journal. Notifications only reduce latency, never determine correctness.
+mod auth;
+mod driver;
+mod settings;
 use super::*;
 use crate::sys::NodeSample;
-
+pub use auth::Authentication;
+use driver::{
+    Driver,
+    Param::{Data, Int, Token},
+};
+pub use settings::{Engine, SharedDatabaseConfig};
+use std::io;
+use tokio::time::{interval, timeout, timeout_at};
 const HEARTBEAT: Duration = Duration::from_secs(1);
 // Stop locally before PostgreSQL can replace the owner (six seconds).
 const LOCAL_LEASE: Duration = Duration::from_secs(4);
@@ -22,74 +20,18 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 const SNAPSHOT_ENTRIES: i64 = 8192;
 const SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct SharedDatabaseConfig {
-    pub node_id: i64,
-    /// File containing a PostgreSQL URL or keyword/value connection string.
-    pub connection_file: PathBuf,
-    pub cafile: Option<PathBuf>,
-}
-
-impl SharedDatabaseConfig {
-    /// Check the connection file and trust roots without opening a connection.
-    pub fn validate(&self) -> Result<(), ClusterError> {
-        self.settings().map(|_| ())
-    }
-
-    fn settings(&self) -> Result<(tokio_postgres::Config, MakeTlsConnector), ClusterError> {
-        if self.node_id <= 0 {
-            return Err(ClusterError::InvalidConfig(
-                "shared_database.node_id must be positive".into(),
-            ));
-        }
-        let secret = std::fs::read_to_string(&self.connection_file).map_err(|error| {
-            ClusterError::InvalidConfig(format!(
-                "cannot read shared_database.connection_file: {error}"
-            ))
-        })?;
-        let mut config: tokio_postgres::Config = secret.trim().parse().map_err(|_| {
-            ClusterError::InvalidConfig("invalid PostgreSQL connection string".into())
-        })?;
-        if config.get_hosts().is_empty() || config.get_dbname().is_none_or(str::is_empty) {
-            return Err(ClusterError::InvalidConfig(
-                "PostgreSQL host and dbname are required".into(),
-            ));
-        }
-        if config.get_ssl_mode() == SslMode::Disable {
-            let local = config.get_hosts().iter().all(|host| match host {
-                Host::Tcp(host) => host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback()),
-                #[cfg(unix)]
-                Host::Unix(_) => true,
-            });
-            if !local
-                || config.get_hostaddrs().iter().any(|ip| !ip.is_loopback())
-                || self.cafile.is_some()
-            {
-                return Err(ClusterError::InvalidConfig(
-                    "sslmode=disable requires a loopback IP or Unix socket and no cafile".into(),
-                ));
-            }
-        } else {
-            config.ssl_mode(SslMode::Require);
-        }
-        let mut tls = SslConnector::builder(SslMethod::tls()).map_err(io::Error::other)?;
-        if let Some(path) = &self.cafile {
-            tls.set_ca_file(path).map_err(io::Error::other)?;
-        }
-        config
-            .application_name("mqextended")
-            .connect_timeout(TIMEOUT);
-        Ok((config, MakeTlsConnector::new(tls.build())))
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("PostgreSQL: {0}")]
     Postgres(#[from] tokio_postgres::Error),
+    #[error("MySQL/MariaDB: {0}")]
+    Mysql(#[from] mysql_async::Error),
+    #[error("Oracle: {0}")]
+    Oracle(#[from] oracle::Error),
+    #[error("database task failed: {0}")]
+    Join(#[from] tokio::task::JoinError),
+    #[error("missing or invalid database row")]
+    BadRow,
     #[error(transparent)]
     Broker(#[from] ClusterError),
     #[error("cannot encode database record: {0}")]
@@ -140,26 +82,20 @@ impl Database {
         config: SharedDatabaseConfig,
         machine: Machine,
     ) -> Result<Self, ClusterError> {
-        let (settings, tls) = tokio::task::spawn_blocking(move || config.settings())
-            .await
-            .map_err(io::Error::other)??;
-        let (client, mut connection) = timeout(TIMEOUT, settings.connect(tls))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PostgreSQL connect timeout"))?
-            .map_err(io::Error::other)?;
-        let wake = Arc::new(Notify::new());
-        let waker = wake.clone();
-        let local = machine.owner.node.to_string();
-        let reader = tokio::spawn(async move {
-            while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
-                if let AsyncMessage::Notification(notification) = message?
-                    && notification.payload() != local
-                {
-                    waker.notify_one();
-                }
-            }
-            Ok::<_, tokio_postgres::Error>(())
-        });
+        let (config, settings) =
+            tokio::task::spawn_blocking(move || config.settings().map(|s| (config, s)))
+                .await
+                .map_err(io::Error::other)??;
+        let (client, mut wake) =
+            timeout(Duration::from_secs(20), Driver::connect(config, settings))
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "database connection or AWS credentials timeout",
+                    )
+                })?
+                .map_err(io::Error::other)?;
         let owner = machine.owner;
         let view = Arc::new(View {
             machine: RwLock::new(machine),
@@ -183,26 +119,21 @@ impl Database {
             Ok(Err(error)) => return Err(io::Error::other(error).into()),
             Err(_) => {
                 return Err(
-                    io::Error::new(io::ErrorKind::TimedOut, "PostgreSQL startup timeout").into(),
+                    io::Error::new(io::ErrorKind::TimedOut, "database startup timeout").into(),
                 );
             }
         }
         tokio::spawn(async move {
             let mut beat = interval(HEARTBEAT);
             beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            let mut reader = reader;
             loop {
                 let deadline = worker.renew.borrow().expect("registered database lease");
                 let step = async {
                     tokio::select! {
                         biased;
-                        disconnected = &mut reader => match disconnected {
-                            Ok(Err(error)) => Err(Error::Postgres(error)),
-                            _ => Err(Error::Fenced),
-                        },
                         _ = beat.tick() => worker.heartbeat().await.map(|()| true),
                         request = rx.recv() => worker.handle(request).await,
-                        _ = wake.notified() => worker.refresh().await.map(|()| true),
+                        result = wake.next() => { result?; worker.refresh().await.map(|()| true) },
                     }
                 };
                 match timeout_at(deadline, step).await {
@@ -214,7 +145,6 @@ impl Database {
                 break;
             }
             worker.renew.send_replace(None);
-            reader.abort();
         });
         Ok(Self {
             view,
@@ -280,7 +210,7 @@ impl Database {
         }
         let (tx, rx) = oneshot::channel();
         let request = request(tx);
-        let uncertain = || ClusterError::WriteUncertain("PostgreSQL response lost".into());
+        let uncertain = || ClusterError::WriteUncertain("database response lost".into());
         timeout(TIMEOUT, async {
             self.sender
                 .send(request)
@@ -292,19 +222,26 @@ impl Database {
         .map_err(|_| uncertain())?
     }
 
-    pub(super) async fn submit(
+    pub(super) async fn linearizable_read<R>(
+        &self,
+        read: impl FnOnce(&Machine) -> R,
+    ) -> Result<R, ClusterError> {
+        self.request(Request::Refresh).await?;
+        Ok(self.read(read))
+    }
+    pub(super) async fn submit(&self, command: Command) -> Result<Applied, ClusterError> {
+        let applied = self
+            .request(|tx| Request::Append(Box::new(command), false, tx))
+            .await?;
+        Ok(applied.expect("ordinary writes do not require the coordinator"))
+    }
+    pub(super) async fn submit_if_coordinator(
         &self,
         command: Command,
-        coordinator: bool,
     ) -> Result<Option<Applied>, ClusterError> {
-        self.request(|reply| Request::Append(Box::new(command), coordinator, reply))
+        self.request(|tx| Request::Append(Box::new(command), true, tx))
             .await
     }
-
-    pub(super) async fn refresh(&self) -> Result<(), ClusterError> {
-        self.request(Request::Refresh).await
-    }
-
     pub(super) async fn fence(&self, index: u64) -> Result<(), ClusterError> {
         timeout(TIMEOUT + LOCAL_LEASE, async {
             while !self
@@ -325,7 +262,7 @@ impl Database {
 }
 
 struct Worker {
-    client: Client,
+    client: Driver,
     id: i64,
     token: [u8; 16],
     view: Arc<View>,
@@ -335,60 +272,78 @@ struct Worker {
     renew: watch::Sender<Option<Instant>>,
 }
 
-// Lock before checking the incarnation. A sequence alone would order allocation,
-// not commits, and could let a tailer skip an earlier uncommitted row.
-async fn lock(tx: &Transaction<'_>) -> ResultDb<()> {
-    tx.query_one("SELECT FROM mqextended.head FOR UPDATE", &[])
-        .await?;
-    Ok(())
-}
-
-async fn append(tx: &Transaction<'_>, data: &[u8]) -> ResultDb<i64> {
-    let row = tx
-        .query_one(
-            "WITH next AS (UPDATE mqextended.head SET pos=pos+1 RETURNING pos)
-             INSERT INTO mqextended.journal SELECT pos, $1 FROM next
-             RETURNING pos, pg_notify('mqextended_changed', current_setting('mqx.node_id'))",
-            &[&data],
-        )
-        .await?;
-    Ok(row.get(0))
-}
-
-// The node removal and its ordered disconnects (wills, offline queues, etc.)
-// commit together, before a new incarnation can claim the same node ID.
-async fn retire(tx: &Transaction<'_>, leaving: Option<i64>, now: Duration) -> ResultDb<()> {
-    let rows = tx
-        .query(
-            "DELETE FROM mqextended.nodes WHERE expires <= clock_timestamp() OR id=$1 RETURNING id",
-            &[&leaving],
-        )
-        .await?;
-    for row in rows {
-        let node = row.get::<_, i64>(0) as u64;
-        append(tx, &rmp_serde::to_vec_named(&Entry::Lost { node, now })?).await?;
-    }
-    Ok(())
-}
-
 impl Worker {
+    // Lock before checking ownership. Sequence numbers alone can commit in
+    // reverse order and let another broker skip a transaction during replay.
+    async fn lock(&mut self) -> ResultDb<i64> {
+        self.client.begin().await?;
+        self.client
+            .one("SELECT pos FROM {db}head FOR UPDATE", vec![])
+            .await?
+            .number(0)
+    }
+    async fn append(&mut self, pos: i64, entry: &Entry) -> ResultDb<usize> {
+        let bytes = rmp_serde::to_vec_named(entry)?;
+        let size = bytes.len();
+        if let Driver::Postgres(client) = &self.client {
+            client
+                .execute(
+                    "WITH next AS (UPDATE mqextended.head SET pos=pos+1 RETURNING pos)
+                INSERT INTO mqextended.journal SELECT pos,$1 FROM next
+                RETURNING pg_notify('mqextended_changed',current_setting('mqx.node_id'))",
+                    &[&bytes],
+                )
+                .await?;
+        } else {
+            self.client
+                .exec("UPDATE {db}head SET pos=?", vec![Int(pos)])
+                .await?;
+            self.client
+                .exec(
+                    "INSERT INTO {db}journal (pos,data) VALUES (?,?)",
+                    vec![Int(pos), Data(Some(bytes))],
+                )
+                .await?;
+        }
+        Ok(size)
+    }
+    // Called under the head lock. No new incarnation can register between
+    // removing a lease and committing its ordered will and disconnect effects.
+    async fn retire(&mut self, mut pos: i64, leaving: i64, now: Duration) -> ResultDb<()> {
+        let expired = self
+            .client
+            .query(
+                "SELECT id FROM {db}nodes WHERE expires<={now} OR id=? ORDER BY id",
+                vec![Int(leaving)],
+            )
+            .await?;
+        for row in expired {
+            let id = row.number(0)?;
+            self.client
+                .exec("DELETE FROM {db}nodes WHERE id=?", vec![Int(id)])
+                .await?;
+            pos += 1;
+            self.append(
+                pos,
+                &Entry::Lost {
+                    node: id as u64,
+                    now,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
     async fn initialize(&mut self) -> ResultDb<()> {
-        self.client
-            .batch_execute(
-                "SET synchronous_commit=on;
-             SET statement_timeout='4s';
-             SET idle_in_transaction_session_timeout='4s';
-             LISTEN mqextended_changed",
-            )
-            .await?;
-        self.client
-            .query_one(
-                "SELECT set_config('mqx.node_id', $1, false)",
-                &[&self.id.to_string()],
-            )
-            .await?;
-        let tx = self.client.transaction().await?;
-        tx.batch_execute(include_str!("database.sql")).await?;
+        // MySQL and Oracle implicitly commit DDL. PostgreSQL can serialize
+        // schema creation and registration in the same transaction.
+        if matches!(self.client, Driver::Postgres(_)) {
+            self.client.begin().await?;
+            self.client.schema().await?;
+        } else {
+            self.client.schema().await?;
+            self.client.begin().await?;
+        }
         let config = self.view.machine.read().unwrap().config.startup().clone();
         let limits = config.reloadable_limits();
         let settings = rmp_serde::to_vec(&(
@@ -402,52 +357,83 @@ impl Worker {
             config.check_retain_source,
             config.global_max_clients,
             config.sparkplug_aware,
+            &config.iot,
         ))?;
-        let version = i32::from(STATE_VERSION);
-        let first = tx.execute(
-            "INSERT INTO mqextended.head (version, settings) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-            &[&version, &settings],
-        ).await? != 0;
-        let head = tx
-            .query_one(
-                "SELECT version, settings, snapshot_pos, snapshot FROM mqextended.head FOR UPDATE",
-                &[],
+        let seed = match self.client {
+            Driver::Postgres(_) => {
+                "INSERT INTO {db}head (version,settings) VALUES (CAST(? AS BIGINT),?) ON CONFLICT DO NOTHING"
+            }
+            Driver::Mysql(_) => {
+                "INSERT INTO {db}head (singleton,version,settings) VALUES (1,?,?) ON DUPLICATE KEY UPDATE singleton=1"
+            }
+            Driver::Oracle(_) => "INSERT INTO {db}head (singleton,version,settings) VALUES (1,?,?)",
+        };
+        match self
+            .client
+            .exec(
+                seed,
+                vec![Int(i64::from(STATE_VERSION)), Data(Some(settings.clone()))],
             )
-            .await?;
-        if head.get::<_, i32>(0) != version || head.get::<_, &[u8]>(1) != settings {
+            .await
+        {
+            Err(Error::Oracle(err)) if err.oci_code() == Some(1) => (),
+            result => {
+                result?;
+            }
+        }
+        let stmt = if matches!(self.client, Driver::Postgres(_)) {
+            "SELECT version::bigint,settings,snapshot_pos,snapshot,pos FROM {db}head FOR UPDATE"
+        } else {
+            "SELECT version,settings,snapshot_pos,snapshot,pos FROM {db}head FOR UPDATE"
+        };
+        let mut head = self.client.one(stmt, vec![]).await?;
+        if head.number(0)? != i64::from(STATE_VERSION)
+            || head.bytes(1)?.as_deref() != Some(&settings)
+        {
             return Err(ClusterError::InvalidConfig(
-                "shared database state version or broker limits differ".into(),
+                "shared database state version or broker settings differ".into(),
             )
             .into());
         }
-        self.applied = head.get(2);
+        self.applied = head.number(2)?;
         self.snapshot_at = self.applied;
-        if first {
-            append(
-                &tx,
-                &rmp_serde::to_vec_named(&Entry::Command(Box::new(Command::ReloadLimits(limits))))?,
+        let snapshot = head.bytes(3)?;
+        let mut pos = head.number(4)?;
+        drop(head);
+        if pos == 0 {
+            pos += 1;
+            self.append(
+                pos,
+                &Entry::Command(Box::new(Command::ReloadLimits(limits))),
             )
             .await?;
         }
-        retire(&tx, None, wall_now()).await?;
-        let deadline = Instant::now() + LOCAL_LEASE;
-        if tx
-            .execute(
-                "INSERT INTO mqextended.nodes (id,token,applied,expires)
-             VALUES ($1,$2,$3,clock_timestamp()+interval '6 seconds') ON CONFLICT DO NOTHING",
-                &[&self.id, &&self.token[..], &self.applied],
+        self.retire(pos, 0, wall_now()).await?;
+        if self
+            .client
+            .one(
+                "SELECT COUNT(*) FROM {db}nodes WHERE id=?",
+                vec![Int(self.id)],
             )
             .await?
-            == 0
+            .number(0)?
+            != 0
         {
             return Err(ClusterError::InvalidConfig(
                 "shared_database.node_id already in use".into(),
             )
             .into());
         }
-        tx.commit().await?;
-        if let Some(snapshot) = head.get::<_, Option<&[u8]>>(3) {
-            self.view.machine.write().unwrap().restore(snapshot)?;
+        let deadline = Instant::now() + LOCAL_LEASE;
+        self.client
+            .exec(
+                "INSERT INTO {db}nodes (id,token,applied,expires) VALUES (?,?,?,{expires})",
+                vec![Int(self.id), Token(self.token), Int(self.applied)],
+            )
+            .await?;
+        self.client.finish(true).await?;
+        if let Some(snapshot) = snapshot {
+            self.view.machine.write().unwrap().restore(&snapshot)?;
         }
         self.refresh().await?;
         self.members().await?;
@@ -457,20 +443,20 @@ impl Worker {
         self.renew.send_replace(Some(deadline));
         Ok(())
     }
-
-    async fn members(&self) -> ResultDb<()> {
+    async fn members(&mut self) -> ResultDb<()> {
         let rows = self
             .client
             .query(
-                "SELECT id, sample FROM mqextended.nodes WHERE expires > clock_timestamp()",
-                &[],
+                "SELECT id,{sample} FROM {db}nodes WHERE expires>{now}",
+                vec![],
             )
             .await?;
         let mut nodes = BTreeMap::new();
-        for row in rows {
+        for mut row in rows {
             nodes.insert(
-                row.get::<_, i64>(0) as u64,
-                row.get::<_, Option<&[u8]>>(1)
+                row.number(0)? as u64,
+                row.bytes(1)?
+                    .as_deref()
                     .map(rmp_serde::from_slice)
                     .transpose()?,
             );
@@ -480,7 +466,30 @@ impl Worker {
         members.nodes = nodes;
         Ok(())
     }
-
+    async fn check_owner(&mut self, coordinator: bool) -> ResultDb<bool> {
+        let rows = self
+            .client
+            .query(
+                "SELECT id FROM {db}nodes WHERE id=? AND token=? AND expires>{now}",
+                vec![Int(self.id), Token(self.token)],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Err(Error::Fenced);
+        }
+        if !coordinator {
+            return Ok(true);
+        }
+        Ok(self
+            .client
+            .one(
+                "SELECT COUNT(*) FROM {db}nodes WHERE id<? AND expires>{now}",
+                vec![Int(self.id)],
+            )
+            .await?
+            .number(0)?
+            == 0)
+    }
     async fn handle(&mut self, request: Option<Request>) -> ResultDb<bool> {
         match request {
             Some(Request::Append(command, coordinator, reply)) => {
@@ -488,73 +497,49 @@ impl Worker {
                     return Ok(true);
                 }
                 let entry = Entry::Command(command);
-                let data = rmp_serde::to_vec_named(&entry)?;
-                let tx = self.client.transaction().await?;
-                lock(&tx).await?;
-                let row = tx.query_opt(
-                    "SELECT NOT $3 OR id=(SELECT min(id) FROM mqextended.nodes WHERE expires > clock_timestamp())
-                     FROM mqextended.nodes WHERE id=$1 AND token=$2 AND expires > clock_timestamp()",
-                    &[&self.id, &&self.token[..], &coordinator],
-                ).await?.ok_or(Error::Fenced)?;
-                if !row.get::<_, bool>(0) {
-                    tx.rollback().await?;
+                let pos = self.lock().await?;
+                if !self.check_owner(coordinator).await? {
+                    self.client.finish(false).await?;
                     let _ = reply.send(None);
                     return Ok(true);
                 }
-                let index = append(&tx, &data).await?;
-                let size = data.len();
-                drop(data);
-                tx.commit().await?;
-                self.catch_up(index - 1).await?;
-                let applied = self.apply(index, entry, size)?;
-                let _ = reply.send(applied);
+                let size = self.append(pos + 1, &entry).await?;
+                self.client.finish(true).await?;
+                self.catch_up(pos).await?;
+                let result = self.apply(pos + 1, entry, size)?;
+                let _ = reply.send(result);
             }
             Some(Request::Refresh(reply)) => {
                 self.refresh().await?;
                 let _ = reply.send(());
             }
             Some(Request::Visible(index, reply)) => {
-                let row = self
-                    .client
-                    .query_one(
-                        "SELECT NOT EXISTS (SELECT FROM mqextended.nodes
-                     WHERE id<>$1 AND applied<$2 AND expires > clock_timestamp())",
-                        &[&self.id, &index],
-                    )
-                    .await?;
-                let _ = reply.send(row.get(0));
+                let waiting=self.client.one("SELECT COUNT(*) FROM {db}nodes WHERE id<>? AND applied<? AND expires>{now}",vec![Int(self.id),Int(index)]).await?.number(0)?;
+                let _ = reply.send(waiting == 0);
             }
             stop @ (Some(Request::Stop(_)) | None) => {
                 let now = self.now();
-                let tx = self.client.transaction().await?;
-                lock(&tx).await?;
-                tx.query_opt(
-                    "SELECT id FROM mqextended.nodes WHERE id=$1 AND token=$2",
-                    &[&self.id, &&self.token[..]],
-                )
-                .await?
-                .ok_or(Error::Fenced)?;
-                retire(&tx, Some(self.id), now).await?;
-                // A rolling shutdown can retire several nodes between two
-                // heartbeats. Decide under the registration lock, not from the
-                // cached peer list. Keep snapshot serialization outside it.
-                let last = tx
-                    .query_opt("SELECT FROM mqextended.nodes LIMIT 1", &[])
+                let pos = self.lock().await?;
+                self.check_owner(false).await?;
+                self.retire(pos, self.id, now).await?;
+                let last = self
+                    .client
+                    .one("SELECT COUNT(*) FROM {db}nodes", vec![])
                     .await?
-                    .is_none();
-                tx.commit().await?;
+                    .number(0)?
+                    == 0;
+                self.client.finish(true).await?;
                 if last {
                     self.checkpoint().await?;
                 }
-                if let Some(Request::Stop(reply)) = stop {
-                    let _ = reply.send(());
+                if let Some(Request::Stop(tx)) = stop {
+                    let _ = tx.send(());
                 }
                 return Ok(false);
             }
         }
         Ok(true)
     }
-
     fn now(&self) -> Duration {
         self.view
             .machine
@@ -567,52 +552,49 @@ impl Worker {
     async fn refresh(&mut self) -> ResultDb<()> {
         let end = self
             .client
-            .query_one("SELECT pos FROM mqextended.head", &[])
+            .one("SELECT pos FROM {db}head", vec![])
             .await?
-            .get(0);
+            .number(0)?;
         self.catch_up(end).await
     }
-
     async fn catch_up(&mut self, end: i64) -> ResultDb<()> {
         if end < self.applied {
             return Err(Error::Gap(self.applied));
         }
-        if end == self.applied {
-            return Ok(());
-        }
-        let rows = self
-            .client
-            .query_raw(
-                "SELECT pos, data FROM mqextended.journal WHERE pos>$1 AND pos<=$2 ORDER BY pos",
-                [&self.applied, &end],
-            )
-            .await?;
-        tokio::pin!(rows);
         let mut fence = false;
-        while let Some(row) = rows.next().await {
-            let row = row?;
-            let data = row.get::<_, &[u8]>(1);
-            let entry = rmp_serde::from_slice(data)?;
-            fence |= matches!(&entry, Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
-            let applied = self.apply(row.get(0), entry, data.len())?;
-            fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());
-        }
-        if self.applied != end {
-            return Err(Error::Gap(self.applied));
-        }
-        // Only visibility fences need immediate acknowledgement. The lease
-        // renewal persists ordinary progress for safe checkpoint truncation.
-        if fence {
-            self.client
-                .execute(
-                    "UPDATE mqextended.nodes SET applied=$3 WHERE id=$1 AND token=$2",
-                    &[&self.id, &&self.token[..], &end],
+        while self.applied < end {
+            let until = end.min(self.applied.saturating_add(64));
+            let rows = self
+                .client
+                .query(
+                    "SELECT pos,data FROM {db}journal WHERE pos>? AND pos<=? ORDER BY pos",
+                    vec![Int(self.applied), Int(until)],
                 )
                 .await?;
+            for mut row in rows {
+                let data = row.bytes(1)?.ok_or(Error::BadRow)?;
+                let entry = rmp_serde::from_slice(&data)?;
+                fence |= matches!(&entry,Entry::Command(cmd) if ReplicatedLog::needs_fence(cmd));
+                let applied = self.apply(row.number(0)?, entry, data.len())?;
+                fence |= applied.is_some_and(|result| result.reply.dynamic_security_mutated());
+            }
+            if self.applied != until {
+                return Err(Error::Gap(self.applied));
+            }
+        }
+        // Only visibility fences need an immediate acknowledgement. Ordinary
+        // progress is saved by the heartbeat before journal truncation.
+        if fence {
+            self.client
+                .exec(
+                    "UPDATE {db}nodes SET applied=? WHERE id=? AND token=?",
+                    vec![Int(end), Int(self.id), Token(self.token)],
+                )
+                .await?;
+            self.client.flush_oracle().await?;
         }
         Ok(())
     }
-
     fn apply(&mut self, index: i64, entry: Entry, size: usize) -> ResultDb<Option<Applied>> {
         if index != self.applied + 1 {
             return Err(Error::Gap(self.applied));
@@ -621,15 +603,13 @@ impl Worker {
         let reply = match entry {
             Entry::Command(command) => Some(machine.apply(index as u64, *command)),
             Entry::Lost { node, now } => {
-                machine.on_node_event_with_time(
-                    NodeEvent {
-                        index: index as u64,
-                        node_id: node,
-                        status: NodeStatus::Down,
-                        occurred_at: now,
-                    },
-                    Some(now),
-                );
+                let effects = machine
+                    .state
+                    .node_event(index as u64, node, true, Some(now));
+                machine
+                    .state
+                    .remove_retired_storage_pressure(&BTreeSet::from([node]));
+                machine.emit(effects, false);
                 None
             }
         };
@@ -649,17 +629,12 @@ impl Worker {
             .sample
             .map(|s| rmp_serde::to_vec(&s))
             .transpose()?;
-        let tx = self.client.transaction().await?;
-        lock(&tx).await?;
-        if tx.execute(
-            "UPDATE mqextended.nodes SET expires=clock_timestamp()+interval '6 seconds', applied=$3, sample=$4
-             WHERE id=$1 AND token=$2 AND expires>clock_timestamp()",
-            &[&self.id, &&self.token[..], &self.applied, &sample],
-        ).await? == 0 {
+        let pos = self.lock().await?;
+        if self.client.exec("UPDATE {db}nodes SET expires={expires},applied=?,{sample}=? WHERE id=? AND token=? AND expires>{now}",vec![Int(self.applied),Data(sample),Int(self.id),Token(self.token)]).await?==0 {
             return Err(Error::Fenced);
         }
-        retire(&tx, None, now).await?;
-        tx.commit().await?;
+        self.retire(pos, 0, now).await?;
+        self.client.finish(true).await?;
         self.renew.send_replace(Some(deadline));
         self.members().await?;
         self.refresh().await?;
@@ -672,27 +647,23 @@ impl Worker {
     async fn checkpoint(&mut self) -> ResultDb<()> {
         let snapshot = self.view.machine.read().unwrap().snapshot();
         self.client
-            .execute(
-                "UPDATE mqextended.head SET snapshot=$1, snapshot_pos=$2 WHERE snapshot_pos<$2",
-                &[&snapshot, &self.applied],
+            .exec(
+                "UPDATE {db}head SET snapshot=?,snapshot_pos=? WHERE snapshot_pos<?",
+                vec![Data(Some(snapshot)), Int(self.applied), Int(self.applied)],
             )
             .await?;
+        self.client.flush_oracle().await?;
         self.snapshot_at = self.applied;
         self.bytes = 0;
         Ok(())
     }
-
     async fn compact(&mut self) -> ResultDb<()> {
         if self.applied - self.snapshot_at >= SNAPSHOT_ENTRIES || self.bytes >= SNAPSHOT_BYTES {
             self.checkpoint().await?;
         }
-        // Never skip a live broker's send/takeover effects. New registrations
-        // start at the current snapshot and cannot lower the deletion floor.
-        self.client.execute(
-            "DELETE FROM mqextended.journal WHERE pos <= LEAST(
-                (SELECT snapshot_pos FROM mqextended.head), (SELECT min(applied) FROM mqextended.nodes))",
-            &[],
-        ).await?;
+        // Never skip active delivery or takeover effects on a lagging broker.
+        self.client.exec("DELETE FROM {db}journal WHERE pos <= (SELECT LEAST(snapshot_pos,(SELECT MIN(applied) FROM {db}nodes)) FROM {db}head)",vec![]).await?;
+        self.client.flush_oracle().await?;
         Ok(())
     }
 }

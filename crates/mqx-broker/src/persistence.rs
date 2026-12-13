@@ -44,13 +44,13 @@ fn check_state_version(version: u8) -> io::Result<()> {
     }
 }
 
-/// MQTT data that survives a broker process restart, without process or Raft ownership.
+/// MQTT data that survives a broker process restart, without process ownership.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PersistentState {
     pub(crate) messages: Vec<Arc<Message>>,
     pub(crate) retained: Vec<usize>,
     pub(crate) sessions: Vec<PersistentSession>,
-    // Import provenance is local; the Raft import command identifies it on replay.
+    // Import provenance is local; the database import command identifies it on replay.
     #[serde(skip)]
     pub(crate) from_mosquitto: bool,
     pub(crate) iot: Option<Box<mqx_iot::Store>>,

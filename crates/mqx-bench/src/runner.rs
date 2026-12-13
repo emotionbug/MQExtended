@@ -9,12 +9,11 @@ use std::{
     time::Duration,
 };
 
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair,
-};
+#[path = "../../test-support/postgres.rs"]
+mod postgres;
+use postgres::Postgres;
 use serde::Serialize;
-use serde_json::{Map, json};
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -44,17 +43,9 @@ impl fmt::Display for Broker {
 pub struct ComparisonOptions {
     /// Default parent for fresh broker state. Existing broker data is never reused.
     pub state_dir: PathBuf,
-    /// Optional cluster-only overrides, in voter order. Empty means `state_dir` for all.
-    pub voter_state_dirs: Vec<PathBuf>,
     pub broker_workers: usize,
     /// Run the same workload on this older executable before the candidate.
     pub baseline_bin: Option<PathBuf>,
-}
-
-impl ComparisonOptions {
-    pub fn voter_state_dir(&self, index: usize) -> &Path {
-        self.voter_state_dirs.get(index).unwrap_or(&self.state_dir)
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,11 +67,6 @@ pub async fn compare(
     if options.broker_workers == 0 || workloads.is_empty() {
         return Err(Error::Configuration(
             "comparison needs broker workers and workloads",
-        ));
-    }
-    if !matches!(options.voter_state_dirs.len(), 0 | 3) {
-        return Err(Error::Configuration(
-            "supply state parents for all three voters or none",
         ));
     }
     let mosquitto = mosquitto_binary()?;
@@ -140,7 +126,7 @@ pub async fn compare(
                 resources: Resources::measure(idle, connected, drained, &result),
                 workload: workload.clone(),
                 storage: match broker {
-                    Broker::Cluster => "raft-quorum",
+                    Broker::Cluster => "shared-postgresql",
                     _ if autosave => "autosave",
                     _ => "memory",
                 },
@@ -219,34 +205,12 @@ impl Drop for Node {
     }
 }
 
-// A fresh CA for each comparison cluster. Its signing key never leaves memory.
-fn cluster_ca() -> io::Result<CertifiedIssuer<'static, KeyPair>> {
-    let mut params = CertificateParams::default();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let key = KeyPair::generate().map_err(io::Error::other)?;
-    CertifiedIssuer::self_signed(params, key).map_err(io::Error::other)
-}
-
-fn node_credentials(dir: &Path, node: usize, ca: &CertifiedIssuer<'_, KeyPair>) -> io::Result<()> {
-    let mut params = CertificateParams::default();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, format!("mqx-node-{node}"));
-    params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ClientAuth,
-        ExtendedKeyUsagePurpose::ServerAuth,
-    ];
-    let key = KeyPair::generate().map_err(io::Error::other)?;
-    let leaf = params.signed_by(&key, ca).map_err(io::Error::other)?;
-    fs::write(dir.join("cert.pem"), leaf.pem())?;
-    fs::write(dir.join("key.pem"), key.serialize_pem())
-}
-
 struct Processes {
     nodes: Vec<Node>,
     addresses: Vec<SocketAddr>,
-    // Declaration order drops the processes before removing their configuration and WALs.
+    // Drop the database and its directory only after the broker processes.
     directories: Vec<TempDir>,
+    database: Option<Postgres>,
 }
 
 impl Processes {
@@ -261,7 +225,7 @@ impl Processes {
         } else {
             1
         };
-        let sockets = (0..if nodes == 3 { nodes * 2 } else { nodes })
+        let sockets = (0..nodes)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
             .collect::<io::Result<Vec<_>>>()?;
         let binds = sockets
@@ -275,13 +239,10 @@ impl Processes {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let ca = (nodes == 3)
-            .then(cluster_ca)
-            .transpose()?
-            .map(|ca| (ca.pem(), ca));
         let mut processes = Self {
             nodes: Vec::with_capacity(nodes),
             addresses: binds[..nodes].to_vec(),
+            database: (nodes == 3).then(|| Postgres::start(&options.state_dir)),
             directories: Vec::with_capacity(nodes),
         };
         let workers = options.broker_workers.to_string();
@@ -291,11 +252,7 @@ impl Processes {
         };
         for (idx, address) in processes.addresses.iter().enumerate() {
             let node = idx + 1;
-            let parent = if nodes == 3 {
-                options.voter_state_dir(idx)
-            } else {
-                &options.state_dir
-            };
+            let parent = &options.state_dir;
             processes.directories.push(builder.tempdir_in(parent)?);
             let dir = processes.directories[idx].path();
             let config = if matches!(broker, Broker::Mosquitto) {
@@ -307,27 +264,15 @@ impl Processes {
                 let mut config = json!({
                     "listeners": [{"port": address.port(), "host": "127.0.0.1"}],
                     "allow_anonymous": true,
-                    "persistence": autosave,
                     "connection_messages": false,
                     "log_type": ["warning", "error"]
                 });
-                if let Some((pem, ca)) = &ca {
-                    fs::write(dir.join("ca.pem"), pem)?;
-                    node_credentials(dir, node, ca)?;
-                    let peers: Map<_, _> = binds[nodes..]
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, peer)| ((idx + 1).to_string(), json!(peer)))
-                        .collect();
-                    config["cluster"] = json!({
-                        "node_id": node,
-                        "bind": binds[nodes + idx],
-                        "data_dir": "raft",
-                        "cafile": "ca.pem",
-                        "certfile": "cert.pem",
-                        "keyfile": "key.pem",
-                        "peers": peers
-                    });
+                if let Some(database) = &processes.database {
+                    config["shared_database"] =
+                        json!({"node_id":node,"connection_file":database.connection_file()});
+                } else {
+                    config["standalone"] = json!(true);
+                    config["persistence"] = json!(autosave);
                 }
                 config.to_string()
             };

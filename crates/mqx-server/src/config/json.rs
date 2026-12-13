@@ -123,14 +123,6 @@ impl<'a> Value<'a> {
             .ok_or_else(|| self.expected("a nonnegative JSON integer"))
     }
 
-    pub(super) fn positive(self) -> ParseResult<u64> {
-        let n = self.unsigned()?;
-        if n == 0 {
-            return Err(invalid(self.name, n));
-        }
-        Ok(n)
-    }
-
     pub(super) fn range(self, min: i32, max: i32, message: &str) -> ParseResult<i32> {
         let value = self.integer()?;
         if (min..=max).contains(&value) {

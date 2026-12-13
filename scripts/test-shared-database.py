@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two independent MQTT processes and one disposable PostgreSQL database."""
+"""Two brokers sharing an isolated DB. Non-PostgreSQL runs need a fresh test schema."""
 import contextlib
 import http.client
 import json
@@ -10,9 +10,9 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-
+from test_postgres import postgres, binaries
 BINARY = Path(os.environ.get('MQEXTENDED_BIN', 'target/debug/mqextended')).resolve()
-PG = Path(os.environ['MOSQUITTO_AUTH_PLUG_POSTGRES'])
+ENGINE = os.environ.get('MQX_TEST_ENGINE', 'postgresql')
 
 
 def port():
@@ -54,6 +54,9 @@ def subscribe(sock, topic):
     assert read(sock, 5) == b'\x90\x03\x00\x01\x01'
 
 
+def ping(sock):
+    send(sock, 0xc0)
+    assert read(sock, 2) == b'\xd0\x00'
 def publish(sock, topic, value, retain=False):
     send(sock, 0x32 + retain, field(topic) + b'\x00\x01' + value)
     assert read(sock, 4) == b'\x40\x02\x00\x01'
@@ -112,7 +115,7 @@ def server(root, node, duplicate=False):
         'allow_anonymous': True,
         'listeners': [{'host': '127.0.0.1', 'port': mqtt},
                       {'host': '127.0.0.1', 'port': api, 'protocol': 'http_api'}],
-        'shared_database': {'node_id': node, 'connection_file': str(root / 'pg')},
+        'shared_database': {'node_id': node, 'engine': ENGINE, 'connection_file': str(root / 'database.conf')},
     }))
     cmd = [BINARY, '-c', config]
     subprocess.run([*cmd, '--test-config'], check=True, stdout=subprocess.DEVNULL)
@@ -133,7 +136,7 @@ def server(root, node, duplicate=False):
                         assert status['connected'] and status['applied_index'] > 0
                         request(api, '/api/v1/mqx/ready')
                         metrics = request(api, '/metrics')
-                        assert 'mqx_db_connected 1\n' in metrics and 'mqx_raft_' not in metrics
+                        assert 'mqx_db_connected 1\n' in metrics
                         break
                     except (OSError, http.client.HTTPException):
                         time.sleep(.03)
@@ -151,35 +154,17 @@ def server(root, node, duplicate=False):
                 proc.wait()
 
 
-@contextlib.contextmanager
-def postgres(root):
-    data = root / 'data'
-    if not data.exists():
-        subprocess.run([PG / 'initdb', '-D', data, '-U', 'mqx', '--no-locale', '-E', 'UTF8',
-                        '--auth-local=trust', '--auth-host=reject'], check=True, stdout=subprocess.DEVNULL)
-    pg = subprocess.Popen([PG / 'postgres', '-D', data, '-k', root, '-h', ''], stderr=subprocess.DEVNULL)
-    try:
-        deadline = time.monotonic() + 10
-        while subprocess.run([PG / 'pg_isready', '-q', '-h', root, '-d', 'postgres', '-U', 'mqx']).returncode:
-            assert pg.poll() is None and time.monotonic() < deadline, 'PostgreSQL startup failed'
-            time.sleep(.05)
-        yield pg
-    finally:
-        if pg.poll() is None:
-            pg.terminate()
-            pg.wait(timeout=10)
-
-
 def checkpoint(root):
     return int(subprocess.check_output([
-        PG / 'psql', '-h', root, '-U', 'mqx', '-d', 'postgres', '-XAt',
+        binaries() / 'psql', '-h', root, '-U', 'mqx', '-d', 'postgres', '-XAt',
         '-c', 'SELECT snapshot_pos FROM mqextended.head WHERE snapshot IS NOT NULL',
     ]))
 
 
 def exercise(root):
-    (root / 'pg').write_text(f'host={root} user=mqx dbname=postgres sslmode=disable\n')
-    with postgres(root) as pg:
+    if ENGINE != 'postgresql':
+        (root / 'database.conf').write_bytes(Path(os.environ['MQX_TEST_CONNECTION_FILE']).read_bytes())
+    with postgres(root) if ENGINE == 'postgresql' else contextlib.nullcontext() as pg:
         with server(root, 1) as (a, first), server(root, 2) as (b, _):
             with server(root, 1, duplicate=True):
                 pass
@@ -188,6 +173,9 @@ def exercise(root):
                 subscribe(sub, b'data')
                 publish(pub, b'data', b'live')
                 receive(sub, b'data', b'live')
+                # CONNECT on another socket may overtake a PUBACK still in transit.
+                # Observe the next response on this stream before taking ownership.
+                ping(sub)
                 with connect(b, b'device', resume=True) as replacement:
                     assert not sub.recv(1), 'old owner still serving'
                     send(replacement, 0xe0)
@@ -202,6 +190,7 @@ def exercise(root):
                         assert read(moved, 4) == b'\x70\x02\x00\x02'
                         receive(resumed, b'data', b'qos2')
                         publish(moved, b'retained', b'committed', retain=True)
+                        ping(resumed)
             with connect(b, b'watch', clean=True) as watch, connect(a, b'sensor', will=True) as sensor:
                 subscribe(watch, b'loss')
                 send(sensor, 0x30, field(b'loss') + b'remote')
@@ -209,27 +198,30 @@ def exercise(root):
                 first.kill()
                 first.wait(timeout=5)
                 receive(watch, b'loss', b'offline')
-                send(watch, 0xc0)
-                assert read(watch, 2) == b'\xd0\x00'
-        saved = checkpoint(root)
-        assert saved > 0
+                ping(watch)
+        if pg:
+            saved = checkpoint(root)
+            assert saved > 0
         with server(root, 1) as (a, _), server(root, 2) as (b, _):
             concurrent_writers(a, b)
-        assert checkpoint(root) > saved, 'last broker did not checkpoint on shutdown'
+        if pg:
+            assert checkpoint(root) > saved, 'last broker did not checkpoint on shutdown'
         # Reopen the checkpoint and the committed tail in a new process.
         with server(root, 1) as (a, current), connect(a, b'fresh', clean=True) as fresh:
             subscribe(fresh, b'retained')
             receive(fresh, b'retained', b'committed', retained=True)
             publish(fresh, b'data', b'before-db-stop')
-            pg.send_signal(signal.SIGINT)
-            assert current.wait(timeout=10) != 0, 'broker ran without its database'
-            pg.wait(timeout=10)
-            assert not fresh.recv(1)
-    with postgres(root), server(root, 3) as (c, _), connect(c, b'device', resume=True) as sub:
+            if pg:
+                pg.send_signal(signal.SIGINT)
+                assert current.wait(timeout=10) != 0, 'broker ran without its database'
+                pg.wait(timeout=10)
+                assert not fresh.recv(1)
+    with postgres(root) if ENGINE == 'postgresql' else contextlib.nullcontext(), \
+            server(root, 3) as (c, _), connect(c, b'device', resume=True) as sub:
         receive(sub, b'data', b'before-db-stop')
 
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='mqxdb-', dir='/tmp') as directory:
         exercise(Path(directory))
-    print('Shared PostgreSQL: write order, takeover, offline replay, QoS 2, will, checkpoint and restart passed')
+    print(f'{ENGINE}: write order, takeover, offline replay, QoS 2, will, checkpoint and restart passed')

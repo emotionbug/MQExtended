@@ -14,7 +14,15 @@ getrandom = "0.4"
 hashlink.workspace = true
 mqx-atrest.workspace = true
 mqx-auth.workspace = true
-mqx-cluster = { path = "../mqx-cluster" }
+aws-config = { version = "1.14", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-credential-types = "1"
+aws-sdk-secretsmanager = "1"
+aws-sigv4 = "1.7"
+http = "1"
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "native-tls-tls", "client_ed25519", "client_parsec"] }
+oracle = "0.6.3"
+percent-encoding = "2"
+url = "2"
 mqx-codec = { workspace = true, features = ["serde"] }
 mqx-iot = { path = "../mqx-iot" }
 mqx-topic.workspace = true
@@ -26,7 +34,7 @@ serde_json = "1"
 smallvec = "1.16"
 thiserror.workspace = true
 tokio.workspace = true
-tokio-postgres = "0.7.18"
+tokio-postgres = { version = "0.7.18", features = ["array-impls"] }
 tempfile = "3.27"
 tracing.workspace = true
 

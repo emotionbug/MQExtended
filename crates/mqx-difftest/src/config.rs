@@ -19,6 +19,13 @@ pub struct JsonConfigError {
 /// This is a fixture helper, not a migration tool. It does not read legacy
 /// includes or guess at the meaning of unknown or unrepresentable directives.
 pub fn json_config(text: &str) -> Result<String, JsonConfigError> {
+    native_config(text, None)
+}
+
+pub(super) fn native_config(
+    text: &str,
+    database: Option<(usize, &std::path::Path)>,
+) -> Result<String, JsonConfigError> {
     let mut config = Config::default();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim_start_matches(' ');
@@ -34,13 +41,19 @@ pub fn json_config(text: &str) -> Result<String, JsonConfigError> {
                 message,
             })?;
     }
-    Ok(config.finish().to_string())
+    let mut settings = config.finish();
+    if let Some((node_id, path)) = database {
+        let import = settings.as_object_mut().unwrap().remove("persistence") == Some(json!(true));
+        settings["shared_database"] = json!({"node_id": node_id, "connection_file": path, "import_mosquitto": import && node_id == 1});
+    } else {
+        settings["standalone"] = json!(true);
+    }
+    Ok(settings.to_string())
 }
 
 #[derive(Default)]
 struct Config {
     root: Object,
-    cluster: Object,
     listeners: Vec<Object>,
     bridges: Vec<Object>,
     plugins: Vec<Object>,
@@ -210,7 +223,6 @@ impl Config {
                 self.root.insert(key.into(), json!(0));
             }
             "include_dir" => return Err("use native JSON for include directories"),
-            _ if key.starts_with("cluster_") => d.cluster_field(&mut self.cluster)?,
             _ if plugin_option(key).is_some() => {
                 let key = plugin_option(key).expect("plugin option");
                 let value = d.raw.trim_start_matches([' ', '\t']);
@@ -319,10 +331,6 @@ impl Config {
                     Value::Array(objects.into_iter().map(Value::Object).collect()),
                 );
             }
-        }
-        if !self.cluster.is_empty() {
-            self.root
-                .insert("cluster".into(), Value::Object(self.cluster));
         }
         Value::Object(self.root)
     }
@@ -441,49 +449,6 @@ impl<'a> Directive<'a> {
         }
         Ok(())
     }
-
-    fn cluster_field(self, cluster: &mut Object) -> Result<(), &'static str> {
-        let name = self
-            .key
-            .strip_prefix("cluster_")
-            .expect("cluster directive");
-        let value = match name {
-            "peer" => {
-                let words = self.arguments(2, 2)?;
-                let id = words[0]
-                    .parse::<u64>()
-                    .map_err(|_| "expected a numeric peer ID")?;
-                let Value::Object(peers) = cluster.entry("peers").or_insert_with(|| json!({}))
-                else {
-                    unreachable!("cluster peers are an object")
-                };
-                return set_unique(peers, &id.to_string(), json!(words[1]));
-            }
-            "election_timeout" => {
-                let words = self.arguments(2, 2)?;
-                let times = words
-                    .iter()
-                    .map(|word| word.parse::<u64>())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| "expected election timeout bounds in milliseconds")?;
-                json!(times)
-            }
-            "kubernetes_rollout" => json!(self.arguments(1, usize::MAX)?),
-            "join" | "insecure_plaintext" => self.scalar(Boolean)?,
-            "node_id"
-            | "membership_generation"
-            | "heartbeat_interval"
-            | "lease_interval"
-            | "lease_timeout"
-            | "request_timeout"
-            | "storage_reserve"
-            | "max_snapshot_size" => self.scalar(Unsigned)?,
-            "bind" => self.scalar(Word)?,
-            "data_dir" | "cafile" | "certfile" | "keyfile" => self.scalar(Text)?,
-            _ => return Err("no native JSON mapping"),
-        };
-        set_unique(cluster, name, value)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -599,8 +564,6 @@ fn root_scalar(key: &str) -> Option<(&str, Scalar, bool)> {
         | "pid_file"
         | "persistence_file"
         | "persistence_location" => (key, Text, true),
-        "auto_recover" => (key, Boolean, true),
-        "auto_recover_timeout" => (key, Unsigned, true),
         _ => return None,
     };
     Some(field)
@@ -698,6 +661,7 @@ mod tests {
         assert_eq!(
             config,
             json!({
+                "standalone": true,
                 "allow_anonymous": true,
                 "packet_buffer_size": 4096,
                 "persistence": false,
@@ -729,6 +693,7 @@ mod tests {
         assert_eq!(
             config,
             json!({
+                "standalone": true,
                 "per_listener_settings": true,
                 "plugins": [
                     {"name": "mqx-fixture-0", "path": "modules/local plugin.so", "options": {}},
@@ -746,12 +711,9 @@ mod tests {
     }
 
     #[test]
-    fn bridge_maps_and_cluster_peers_are_grouped() {
+    fn bridge_maps_are_grouped() {
         let config = converted(concat!(
             "listener 0 /tmp/test.sock\n",
-            "cluster_node_id 1\ncluster_bind 127.0.0.1:7883\n",
-            "cluster_peer 1 127.0.0.1:7883\ncluster_peer 2 127.0.0.1:7884\n",
-            "cluster_data_dir raft state\ncluster_election_timeout 500 1000\n",
             "connection edge\naddress localhost remote:2883\n",
             "topic #\ntopic \"\" in 1 local/single remote/single\n",
             "topic \"with spaces/#\" both 2 \"\" uplink/\n",
@@ -761,13 +723,7 @@ mod tests {
             config,
             json!({
                 "listeners": [{"port": 0, "unix_socket_path": "/tmp/test.sock"}],
-                "cluster": {
-                    "node_id": 1,
-                    "bind": "127.0.0.1:7883",
-                    "data_dir": "raft state",
-                    "election_timeout": [500, 1000],
-                    "peers": {"1": "127.0.0.1:7883", "2": "127.0.0.1:7884"},
-                },
+                "standalone": true,
                 "bridges": [{
                     "name": "edge",
                     "addresses": ["localhost:1883", "remote:2883"],
@@ -792,7 +748,6 @@ mod tests {
             "listener 1883\npersistence maybe",
             "listener 1883\nplugin_use undeclared",
             "plugin local.so\nplugin_opt_query first\nplugin_opt_query second",
-            "cluster_peer 1 localhost:1883\ncluster_peer 01 localhost:2883",
             "include_dir snippets",
         ] {
             assert!(json_config(text).is_err(), "{text}");

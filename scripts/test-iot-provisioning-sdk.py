@@ -225,7 +225,7 @@ def setup(directory, signer_port):
     })
     write_json(directory / "broker.json", {
         "aws_iot_config": str(directory / "iot.json"), "persistence": True,
-        "persistence_location": str(directory), "auto_recover": False, "sys_interval": 0,
+        "persistence_location": str(directory), "standalone": True, "sys_interval": 0,
         "listeners": [{"host": "127.0.0.1", "port": mqtt_port, "listener_allow_anonymous": False,
                        "cafile": str(directory / "root.pem"), "certfile": str(directory / "server.pem"),
                        "keyfile": str(directory / "server.key"), "require_certificate": True, "aws_iot_certificate": True}],

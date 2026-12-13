@@ -173,7 +173,7 @@ fn persistence_cluster_bootstrap_import_is_replicated_not_a_standalone_backup() 
     let mut writer = Harness::start(BrokerKind::Mosquitto, configured(&conf)).unwrap();
     populate(&mut writer);
     let publisher = client(&mut writer, "bulk");
-    // Push the aggregate image beyond the usual 2 MiB Raft command limit.
+    // Larger than a single publish; import the whole image before clients connect.
     for (index, topic) in ["bulk/one", "bulk/two", "bulk/three"]
         .into_iter()
         .enumerate()

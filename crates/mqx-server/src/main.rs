@@ -10,11 +10,7 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
 };
 
 use mqx_auth::external::ExternalSecurity;
@@ -22,13 +18,12 @@ use mqx_bridge::Bridges;
 use mqx_broker::{
     Broker, BrokerConfig, ConnectionInfo, ListenerPolicy, ReloadableLimits, SecurityHandle,
 };
-use mqx_cluster::{ClusterError, SurvivorReason};
 use mqx_codec::QoS;
 use mqx_server::{
     BrokerSignal, CertificateReloader, HttpApi, IotDispatch, IotEndpoint, ListenerConfig,
     ListenerProtocol, LogConfig, LogTopics, Logging, SecurityConfig, Server, ServerConfig,
     ServerError, broker_is_live, connect_bridge_tls, init_logging, parse_command_line_port,
-    run_kubernetes_rollout, startup_log,
+    startup_log,
 };
 
 use file_security::{PolicyWatch, SecurityHandles};
@@ -188,7 +183,7 @@ fn start() -> Result<ExitCode, StartupError> {
     let run = || {
         process::drop_privileges(&config.user, &config.log)?;
         process::set_umask()?;
-        if cli.daemon && (!config.auto_recover || !already_daemonised()) {
+        if cli.daemon {
             process::daemonise(&config.log)?;
         }
         config.pid_file.as_deref().map(PidFile::write).transpose()
@@ -227,17 +222,6 @@ fn start() -> Result<ExitCode, StartupError> {
         log_topics,
         &mut shutdown,
     ));
-    if matches!(
-        &result,
-        Err(ServerError::Cluster(mqx_broker::BrokerError::Cluster(
-            ClusterError::Restart
-        )))
-    ) {
-        drop(runtime);
-        tracing::error!(error = %reexec(), "Unable to re-exec MQExtended after cluster recovery");
-        shutdown.finish(&result);
-        return Ok(ExitCode::FAILURE);
-    }
     shutdown.finish(&result);
     Ok(match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -251,36 +235,6 @@ fn start() -> Result<ExitCode, StartupError> {
     })
 }
 
-#[cfg(unix)]
-fn already_daemonised() -> bool {
-    use nix::unistd::{getpid, getsid};
-    getsid(None).is_ok_and(|id| id == getpid())
-}
-
-#[cfg(not(unix))]
-fn already_daemonised() -> bool {
-    false
-}
-
-fn reexec() -> std::io::Error {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let program = match std::env::current_exe() {
-            Ok(program) => program,
-            Err(error) => return error,
-        };
-        let mut argv = std::env::args_os();
-        let mut command = std::process::Command::new(program);
-        if let Some(arg0) = argv.next() {
-            command.arg0(arg0);
-        }
-        command.args(argv).exec()
-    }
-    #[cfg(not(unix))]
-    std::io::Error::new(std::io::ErrorKind::Unsupported, "re-exec requires Unix")
-}
-
 #[derive(Default)]
 struct ShutdownLog(bool);
 
@@ -288,9 +242,6 @@ const STATE_VERSION_REMEDY: &str = "Run a release that supports this state versi
 
 fn unsupported_state_version(error: &ServerError) -> bool {
     match error {
-        ServerError::Cluster(mqx_broker::BrokerError::Cluster(
-            ClusterError::UnsupportedVersion { .. },
-        )) => true,
         ServerError::File {
             operation: persistence::RESTORE_FAILED,
             source,
@@ -308,10 +259,6 @@ impl ShutdownLog {
             match result {
                 // auth-plug log.c: _fatal calls exit(1) after its own lines.
                 Err(ServerError::PluginAbort) => return,
-                // A recovery switch re-execs; it is not a failure.
-                Err(ServerError::Cluster(mqx_broker::BrokerError::Cluster(
-                    ClusterError::Restart,
-                ))) => {}
                 Err(error) if unsupported_state_version(error) => {
                     tracing::error!("{error}. {STATE_VERSION_REMEDY}");
                 }
@@ -466,10 +413,6 @@ fn startup_only_changes(running: &ServerConfig, fresh: &ServerConfig) -> Vec<&'s
             running.set_tcp_nodelay != fresh.set_tcp_nodelay,
         ),
         ("auto_recover", running.auto_recover != fresh.auto_recover),
-        (
-            "auto_recover_timeout",
-            running.auto_recover_timeout != fresh.auto_recover_timeout,
-        ),
     ]
     .into_iter()
     .filter_map(|(name, changed)| changed.then_some(name))
@@ -573,7 +516,6 @@ fn reload_config(
     path: &Path,
     cli: &Cli,
     bound: &ServerConfig,
-    bound_encrypted_cluster_dir: Option<&Path>,
     persistence: Option<&Persistence>,
 ) -> Result<ServerConfig, ServerError> {
     let mut fresh = ServerConfig::load_for_reload(path)?.with_command_line_ports(&cli.ports);
@@ -588,19 +530,8 @@ fn reload_config(
     }
     if bound.storage_kms != fresh.storage_kms
         || (bound.storage_kms.is_some()
-            && match (
-                bound_encrypted_cluster_dir,
-                fresh
-                    .cluster
-                    .as_ref()
-                    .map(|cluster| cluster.data_dir.as_path()),
-            ) {
-                (None, None) => {
-                    bound.persistence.enabled != fresh.persistence.enabled
-                        || bound.persistence.mosquitto_path() != fresh.persistence.mosquitto_path()
-                }
-                (old, new) => old != new,
-            })
+            && (bound.persistence.enabled != fresh.persistence.enabled
+                || bound.persistence.mosquitto_path() != fresh.persistence.mosquitto_path()))
     {
         return Err(ServerError::Arguments(
             "Changing storage_kms or its persistence path requires a restart.".into(),
@@ -734,25 +665,6 @@ async fn serve_broker(
         policies.read().unwrap_or_else(|e| e.into_inner())[index].clone()
     };
     let storage_key = storage_key::unlock(&config).await?;
-    let cluster = config.cluster.take();
-    let encrypted_cluster_dir = cluster
-        .as_ref()
-        .filter(|_| config.storage_kms.is_some())
-        .map(|cluster| cluster.data_dir.clone());
-    let cluster_node_id = cluster.as_ref().map(|cluster| cluster.node_id);
-    let joining = cluster.as_ref().is_some_and(|cluster| cluster.join);
-    let deferred = joining || cluster.as_ref().is_some_and(|cluster| cluster.auto_recover);
-    let bootstrap_node = !joining
-        && cluster.as_ref().is_some_and(|cluster| {
-            cluster
-                .peers
-                .first_key_value()
-                .is_some_and(|(&id, _)| id == cluster.node_id)
-        });
-    let migration_node = bootstrap_node
-        && cluster
-            .as_ref()
-            .is_some_and(|cluster| cluster.membership_generation == 0);
     let iot = match &config.aws_iot_config {
         Some(path) => {
             let mut endpoint = IotEndpoint::bind_with_listeners(path, &config.listeners)
@@ -770,61 +682,12 @@ async fn serve_broker(
     broker_options.iot = iot.as_ref().map(|(endpoint, _)| endpoint.namespace());
     broker_options.iot_logging = iot.as_ref().and_then(|(_, worker)| worker.logging_sink());
     let file_limits = broker_options.reloadable_limits();
-    let persistence = (cluster.is_none() && config.shared_database.is_none()).then(|| {
-        Arc::new(Persistence::new(
-            config.persistence.clone(),
-            storage_key.clone(),
-        ))
-    });
-    let (broker, membership, server) = if let Some(mut cluster) = cluster {
-        cluster.storage_key = storage_key;
+    let persistence = config
+        .shared_database
+        .is_none()
+        .then(|| Arc::new(Persistence::new(config.persistence.clone(), storage_key)));
+    let (broker, server) = if let Some(db) = &config.shared_database {
         let server = Server::bind_with_iot(&config, iot.as_ref().map(|(endpoint, _)| endpoint))
-            .await
-            .map_err(|error| ServerError::Listen(Box::new(error)))?;
-        let limits = &config.limits;
-        let packet_limit = if limits.max_packet_size == 0 {
-            0
-        } else {
-            limits.max_packet_size.max(limits.message_size_limit)
-        };
-        cluster
-            .set_packet_limit(packet_limit)
-            .map_err(mqx_broker::BrokerError::from)
-            .map_err(ServerError::Cluster)?;
-        let broker = Broker::clustered_with_security(broker_options, cluster, &security.handles())
-            .await
-            .map_err(ServerError::Cluster)?;
-        let membership = broker
-            .cluster_membership()
-            .expect("the clustered broker owns membership control");
-        if !deferred {
-            let ready = async {
-                // A cold peer can start later than an individual Raft request
-                // deadline. Stay fenced and let the live election converge.
-                membership
-                    .wait_serving()
-                    .await
-                    .map_err(mqx_broker::BrokerError::from)
-                    .map_err(ServerError::Cluster)?;
-                security.register(&broker).await?;
-                dynsec_config::register(&broker, config.dynamic_security.as_ref(), bootstrap_node)
-                    .await?;
-                if migration_node {
-                    persistence::migrate_cluster(&broker, &config).await?;
-                }
-                warn_on_committed_limits(&broker, &file_limits);
-                Ok(())
-            };
-            if let Err(error) = ready.await {
-                if let Err(error) = broker.shutdown_cluster().await {
-                    tracing::error!("Cluster shutdown failed: {error}");
-                }
-                return Err(error);
-            }
-        }
-        (broker, Some(membership), server)
-    } else if let Some(db) = &config.shared_database {
-        let server = Server::bind_with_iot(&config, None)
             .await
             .map_err(|error| ServerError::Listen(Box::new(error)))?;
         let broker = Broker::shared_database(broker_options, db.clone(), &security.handles())
@@ -833,6 +696,9 @@ async fn serve_broker(
         let ready = async {
             security.register(&broker).await?;
             dynsec_config::register(&broker, config.dynamic_security.as_ref(), true).await?;
+            if db.import_mosquitto {
+                persistence::migrate_cluster(&broker, &config).await?;
+            }
             warn_on_committed_limits(&broker, &file_limits);
             Ok::<_, ServerError>(())
         }
@@ -843,7 +709,7 @@ async fn serve_broker(
             }
             return Err(error);
         }
-        (broker, None, server)
+        (broker, server)
     } else {
         let broker = Broker::new(broker_options);
         security.register(&broker).await?;
@@ -855,73 +721,18 @@ async fn serve_broker(
         if let Some(persistence) = &persistence {
             persistence.restore(&broker, &config).await?;
         }
-        (broker, None, server)
+        (broker, server)
     };
     let (stop_autosave, stop) = tokio::sync::watch::channel(false);
     let autosave = persistence.as_ref().map(|persistence| {
         let (persistence, broker) = (persistence.clone(), broker.clone());
         tokio::spawn(async move { persistence.autosave(&broker, stop).await })
     });
-    let registered = Arc::new(AtomicBool::new(!deferred));
-    let membership_watch = membership.as_ref().map(|membership| {
-        let membership = membership.clone();
-        let broker = broker.clone();
-        let security = security.clone();
-        let dynamic_security = config.dynamic_security.clone();
-        let registered = registered.clone();
-        let migration =
-            (deferred && migration_node && config.persistence.enabled).then(|| config.clone());
-        tokio::spawn(async move {
-            if deferred {
-                while membership.wait_serving().await.is_ok() {
-                    let result = async {
-                        security.register(&broker).await?;
-                        let event = broker
-                            .raft_metrics()
-                            .and_then(|metrics| metrics.last_survivor_event);
-                        let bootstrap = match event {
-                            None => bootstrap_node,
-                            Some(event) => event.reason == SurvivorReason::PeerUnreachable,
-                        };
-                        dynsec_config::register(&broker, dynamic_security.as_ref(), bootstrap)
-                            .await?;
-                        if event.is_none()
-                            && let Some(config) = &migration
-                        {
-                            persistence::migrate_cluster(&broker, config).await?;
-                        }
-                        Ok::<_, ServerError>(())
-                    }
-                    .await;
-                    match result {
-                        Ok(()) => {
-                            registered.store(true, Ordering::Release);
-                            warn_on_committed_limits(&broker, &file_limits);
-                            break;
-                        }
-                        Err(error) => {
-                            tracing::warn!("Joining node could not register security: {error}")
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-            membership.wait_removed().await;
-            // Leave the HTTP diagnostics available, but close existing MQTT clients.
-            broker.shutdown();
-        })
-    });
-    let serving_membership = membership.clone();
     let database = config.shared_database.as_ref().map(|_| broker.clone());
-    let serving_registered = registered.clone();
     let ready = Arc::new(move || {
-        serving_registered.load(Ordering::Acquire)
-            && database
-                .as_ref()
-                .is_none_or(|broker| broker.database_status().is_some_and(|(_, _, live)| live))
-            && serving_membership
-                .as_ref()
-                .is_none_or(|m| m.lease_valid_until().is_some())
+        database
+            .as_ref()
+            .is_none_or(|broker| broker.database_status().is_some_and(|(_, _, live)| live))
     });
     let iot_ready = ready.clone();
     // retain.c: retain__queue rechecks the source with an ordinary context
@@ -946,16 +757,6 @@ async fn serve_broker(
         broker.register_control_api(server.control_inventory(&config));
     }
     let log_topics = tokio::spawn(log_topics.serve(broker.clone()));
-    let rollout = match (
-        config.cluster_kubernetes_rollout.take(),
-        &membership,
-        cluster_node_id,
-    ) {
-        (Some(sets), Some(membership), Some(node_id)) => Some(tokio::spawn(
-            run_kubernetes_rollout(node_id, sets, membership.clone()),
-        )),
-        _ => None,
-    };
     let serving = broker.clone();
     let http = Arc::new(HttpApi::new(&config, &server));
     let http_inventory = http.clone();
@@ -969,15 +770,9 @@ async fn serve_broker(
         })
     };
     let register_security = async || {
-        if membership
-            .as_ref()
-            .is_none_or(|membership| membership.is_serving())
-            && registered.load(Ordering::Acquire)
-        {
-            security.register(&broker).await?;
-            policy_registration.set(false);
-            policy_registration_warned.set(false);
-        }
+        security.register(&broker).await?;
+        policy_registration.set(false);
+        policy_registration_warned.set(false);
         Ok::<_, ServerError>(())
     };
     let serve = server
@@ -1035,13 +830,7 @@ async fn serve_broker(
             },
             async |certificates: &mut CertificateReloader| {
                 if let Some(path) = &cli.file {
-                    match reload_config(
-                        path,
-                        cli,
-                        &config,
-                        encrypted_cluster_dir.as_deref(),
-                        persistence.as_deref(),
-                    ) {
+                    match reload_config(path, cli, &config, persistence.as_deref()) {
                         Ok(mut fresh) => {
                             let reloaded_limits = broker_config(&fresh).reloadable_limits();
                             let unapplied = startup_only_changes(&config, &fresh);
@@ -1068,27 +857,6 @@ async fn serve_broker(
                             bridges
                                 .borrow_mut()
                                 .reload(std::mem::take(&mut fresh.bridges));
-                            if let Some((membership, node_id)) =
-                                membership.as_ref().zip(cluster_node_id)
-                            {
-                                match fresh.cluster.take() {
-                                    Some(cluster) if cluster.node_id == node_id => {
-                                        if cluster.membership_generation != 0
-                                            && let Err(error) = membership.configure(
-                                                cluster.membership_generation,
-                                                cluster.peers,
-                                            )
-                                        {
-                                            tracing::warn!(
-                                                "Cluster membership reload refused: {error}"
-                                            );
-                                        }
-                                    }
-                                    _ => tracing::warn!(
-                                        "Changing cluster identity requires a restart"
-                                    ),
-                                }
-                            }
                             // conf.c: config__copy limits and MQExtended's retained age limit.
                             if let Err(error) = broker.reload_limits(reloaded_limits).await {
                                 tracing::warn!("Unable to apply reloaded broker limits: {error}");
@@ -1169,12 +937,7 @@ async fn serve_broker(
                             }
                         }
                     }
-                    // An ACL read during quorum loss is valid locally but
-                    // must still be committed when a leader is reachable.
                     if policy_registration.get()
-                        && membership
-                            .as_ref()
-                            .is_none_or(|m| m.lease_valid_until().is_some())
                         && let Err(error) = register_security().await
                         && !policy_registration_warned.replace(true)
                     {
@@ -1200,20 +963,9 @@ async fn serve_broker(
         result = serve => result,
         result = serve_iot => result,
         () = broker.wait_database_failure() => Err(ServerError::ListenerTask(
-            "Lost the shared PostgreSQL session or lease; stopping this broker.".into(),
+            "Lost the shared database session or lease; stopping this broker.".into(),
         )),
-        // The node stopped itself: report its failure, or the recovery switch
-        // that `start` re-execs for.
-        () = async {
-            match &membership {
-                Some(membership) => membership.wait_restart().await,
-                None => std::future::pending().await,
-            }
-        } => broker.shutdown_cluster().await.map_err(ServerError::Cluster),
     };
-    if let Some(task) = rollout {
-        task.abort();
-    }
     shutdown.finish(&result);
     stop_autosave.send_replace(true);
     if let Some(task) = autosave {
@@ -1227,10 +979,7 @@ async fn serve_broker(
         result
     };
     log_topics.abort();
-    if let Some(task) = membership_watch {
-        task.abort();
-    }
-    if membership.is_some() || config.shared_database.is_some() {
+    if config.shared_database.is_some() {
         return result.and(
             broker
                 .shutdown_cluster()

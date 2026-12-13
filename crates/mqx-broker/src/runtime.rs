@@ -7,13 +7,13 @@ mod iot_authorizer;
 mod iot_logging;
 mod iot_provisioning;
 mod proposals;
-mod replica;
 mod telemetry;
 pub use bridge::{BridgeAck, BridgeIdentity, BridgeSession};
-pub use database::SharedDatabaseConfig;
+pub use database::{
+    Authentication as DatabaseAuth, Engine as DatabaseEngine, SharedDatabaseConfig,
+};
 pub use iot_authorizer::IotAuthenticator;
 pub use iot_provisioning::{FleetProviderFuture, IotFleetProvider};
-use replica::Replica;
 pub use telemetry::SocketObservation;
 
 use std::{
@@ -25,9 +25,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::ClusterError;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use mqx_cluster::{Cluster, ClusterConfig, ClusterError, NodeEvent, NodeStatus, StateMachine};
 use mqx_codec::{PacketId, QoS};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -37,8 +37,8 @@ use tokio::{
 };
 
 use crate::{
-    BrokerConfig, BrokerError, ConnectionInfo, OLDEST_STATE_VERSION, PeerTransport,
-    ReloadableLimits, SECURITY_REVISION, STATE_VERSION, Security, SecurityHandle, connection, fast,
+    BrokerConfig, BrokerError, ConnectionInfo, PeerTransport, ReloadableLimits, SECURITY_REVISION,
+    STATE_VERSION, Security, SecurityHandle, connection,
     inbox::{Delivery, Inbox, Offer, Outbound},
     persistence::PersistentState,
     state::{
@@ -109,26 +109,18 @@ enum Log {
     Replicated(ReplicatedLog),
 }
 
-enum Backend {
-    Raft(Box<ClusterConfig>),
-    Database(SharedDatabaseConfig),
-}
-
 struct ReplicatedLog {
-    cluster: Replica,
-    iot_membership: Option<Box<mqx_cluster::MembershipControl>>,
+    cluster: database::Database,
     owner: Owner,
     applied: watch::Receiver<u64>,
     clock: watch::Receiver<Option<ClockAnchor>>,
     boot: OnceCell<()>,
     timeout: Duration,
-    fence_timeout: Duration,
     proposals: mpsc::Sender<proposals::Proposal>,
     batch_limits: proposals::Limits,
     max_command_size: usize,
     proposal_latency: Box<ProposalLatency>,
     proposal_queue_latency: Box<ProposalLatency>,
-    apply_wait: Option<Box<ProposalLatency>>,
 }
 
 const CLOCK_REFRESH: Duration = Duration::from_secs(10);
@@ -227,7 +219,6 @@ pub(super) struct Live {
     pub(super) drained: Notify,
     bridge_queue_peak: AtomicUsize,
     peer_address: Option<Arc<str>>,
-    sequence: AtomicU64,
     outbox: Mutex<Outbox>,
 }
 
@@ -279,7 +270,6 @@ impl Live {
             drained: Notify::new(),
             bridge_queue_peak: AtomicUsize::new(0),
             peer_address,
-            sequence: AtomicU64::new(0),
             outbox: Mutex::new(Outbox::default()),
         }
     }
@@ -401,67 +391,17 @@ impl Broker {
         }))
     }
 
-    /// Starts a Raft-backed broker. All peers must use the same broker-wide
-    /// configuration and assign the same security IDs to equivalent listeners.
-    pub async fn clustered(
-        config: BrokerConfig,
-        cluster: ClusterConfig,
-    ) -> Result<Self, BrokerError> {
-        Self::clustered_with_security(config, cluster, &[]).await
-    }
-
-    /// Starts a Raft-backed broker with external plugins installed before
-    /// recovering the log and snapshots. Pass all external listener handles
-    /// on every node, with identical plugin IDs and configuration.
-    ///
-    /// Call [`Self::register_security`] afterwards to install the listener ACL
-    /// files. Standalone brokers only need registration before serving.
-    pub async fn clustered_with_security(
-        config: BrokerConfig,
-        cluster: ClusterConfig,
-        security: &[SecurityHandle],
-    ) -> Result<Self, BrokerError> {
-        Self::replicated(config, Backend::Raft(Box::new(cluster)), security).await
-    }
-
-    /// All brokers use one PostgreSQL database. No Raft ports, peer mesh or local WAL.
+    /// Open one database session. Supply external policy handles before journal replay.
     pub async fn shared_database(
         config: BrokerConfig,
         database: SharedDatabaseConfig,
         security: &[SecurityHandle],
     ) -> Result<Self, BrokerError> {
-        if config.iot.is_some() {
-            return Err(ClusterError::InvalidConfig(
-                "AWS IoT requires standalone or Raft mode".into(),
-            )
-            .into());
-        }
-        Self::replicated(config, Backend::Database(database), security).await
-    }
-
-    async fn replicated(
-        config: BrokerConfig,
-        backend: Backend,
-        security: &[SecurityHandle],
-    ) -> Result<Self, BrokerError> {
-        let (node, tick, timeout, lease, max_command_size, append_size) = match &backend {
-            Backend::Raft(cluster) => (
-                cluster.node_id,
-                cluster.heartbeat_interval,
-                cluster.request_timeout,
-                cluster.lease_timeout,
-                cluster.max_command_size,
-                cluster.max_append_size,
-            ),
-            Backend::Database(database) => (
-                database.node_id as u64,
-                Duration::from_millis(100),
-                database::TIMEOUT,
-                database::TIMEOUT,
-                mqx_cluster::DEFAULT_MAX_COMMAND_SIZE,
-                mqx_cluster::DEFAULT_MAX_APPEND_SIZE,
-            ),
-        };
+        let node = database.node_id as u64;
+        let tick = Duration::from_millis(100);
+        let timeout = database::TIMEOUT;
+        let max_command_size = 2 * 1024 * 1024;
+        let append_size = 9 * 1024 * 1024;
         let owner = Owner {
             node,
             incarnation: new_token()?,
@@ -476,13 +416,6 @@ impl Broker {
         let (applied_tx, applied) = watch::channel(0);
         let (clock_tx, clock) = watch::channel(None);
         let (proposals, proposal_rx) = mpsc::channel(128);
-        let fence_timeout = timeout.saturating_add(lease);
-        if Instant::now().checked_add(fence_timeout).is_none() {
-            return Err(ClusterError::InvalidConfig(
-                "cluster routing fence timeout is too large".into(),
-            )
-            .into());
-        }
         let batch_limits = proposals::Limits::new(max_command_size, append_size);
         let state = State::new(config.clone());
         for handle in security {
@@ -498,12 +431,7 @@ impl Broker {
             applied: applied_tx,
             clock: clock_tx,
         };
-        let cluster = match backend {
-            Backend::Raft(cluster) => Replica::Raft(Cluster::start(*cluster, machine).await?),
-            Backend::Database(db) => {
-                Replica::Database(database::Database::start(db, machine).await?)
-            }
-        };
+        let cluster = database::Database::start(database, machine).await?;
         if !cluster.read(|machine| {
             crate::iot::compatible_namespace(machine.state.iot.as_deref(), config.iot.as_ref())
         }) {
@@ -522,19 +450,12 @@ impl Broker {
             external_enabled: AtomicBool::new(false),
             memory_pressure: AtomicBool::new(false),
             log: Log::Replicated(ReplicatedLog {
-                iot_membership: config.iot.as_ref().and_then(|_| {
-                    cluster
-                        .raft()
-                        .map(|raft| Box::new(raft.membership_control()))
-                }),
-                apply_wait: cluster.raft().map(|_| Box::default()),
                 cluster,
                 owner,
                 applied,
                 clock,
                 boot: OnceCell::new(),
                 timeout,
-                fence_timeout,
                 proposals,
                 batch_limits,
                 max_command_size,
@@ -545,16 +466,6 @@ impl Broker {
         let Log::Replicated(log) = &broker.0.log else {
             unreachable!()
         };
-        if let Some(raft) = log.cluster.raft() {
-            let inner = Arc::downgrade(&broker.0);
-            raft.mesh().register_handler(move |from, body| {
-                let inner = inner.clone();
-                async move {
-                    let inner = inner.upgrade().ok_or(ClusterError::Shutdown)?;
-                    Broker(inner).receive_mesh(from, body).await
-                }
-            })?;
-        }
         if security.iter().any(|handle| handle.3.is_some()) {
             broker.start_verdict_resolver();
         }
@@ -570,9 +481,7 @@ impl Broker {
             tick,
             broker.0.shutdown.subscribe(),
         ));
-        if matches!(log.cluster, Replica::Database(_)) {
-            log.ensure_boot().await?;
-        }
+        log.ensure_boot().await?;
         Ok(broker)
     }
 
@@ -598,9 +507,7 @@ impl Broker {
 
     /// Install a listener's initial ACL, or commit changed bytes after a reload.
     /// Initial registration never overwrites a policy already committed by a peer.
-    /// Register each external handle on every node that applies the log. For a
-    /// Raft restart pass those handles to [`Self::clustered_with_security`] as
-    /// well, so the plugins are available during replay.
+    /// Also supply external handles to [`Self::shared_database`] for journal replay.
     pub async fn register_security(&self, handle: &SecurityHandle) -> Result<(), BrokerError> {
         self.install_external(handle);
         match &self.0.log {
@@ -724,7 +631,7 @@ impl Broker {
             };
         }
         if request.action == "TestInvokeAuthorizer" {
-            // The body carries device credentials; it must never enter Raft.
+            // The body carries device credentials; it must never enter database.
             return Ok(crate::iot::invalid(
                 "TestInvokeAuthorizer requires the TLS invocation path",
             ));
@@ -803,13 +710,13 @@ impl Broker {
         })
     }
 
-    /// Only the serving Raft leader (or standalone broker) may send a destination
+    /// Only the serving database coordinator (or standalone broker) may send a destination
     /// challenge or external rule action.
     pub fn iot_destination_serving(&self) -> bool {
         !*self.0.shutdown.borrow()
             && self.0.config.startup().iot.is_some()
             && !matches!(&self.0.log, Log::Replicated(log) if
-                log.cluster.leader() != Some(log.owner.node) || !log.iot_has_lease())
+                log.cluster.coordinator() != Some(log.owner.node) || !log.iot_has_lease())
     }
 
     pub fn iot_destination(&self, arn: &str) -> Option<mqx_iot::destinations::Snapshot> {
@@ -865,7 +772,7 @@ impl Broker {
     }
 
     /// Resolve a peer certificate that the TLS transport has verified.
-    /// CONNECT admission re-checks active status and policies in Raft.
+    /// CONNECT admission re-checks active status and policies in database.
     pub fn iot_certificate_target(&self, der: &[u8]) -> Option<String> {
         self.iot_certificate_target_with_sni(der, false)
     }
@@ -1194,20 +1101,9 @@ impl Broker {
         result
     }
 
-    /// Control the local Raft membership; standalone brokers have no cluster.
-    pub fn cluster_membership(&self) -> Option<mqx_cluster::MembershipControl> {
-        match &self.0.log {
-            Log::Local { .. } => None,
-            Log::Replicated(log) => log.cluster.raft().map(Cluster::membership_control),
-        }
-    }
-
     fn database(&self) -> Option<&database::Database> {
         match &self.0.log {
-            Log::Replicated(ReplicatedLog {
-                cluster: Replica::Database(db),
-                ..
-            }) => Some(db),
+            Log::Replicated(log) => Some(&log.cluster),
             _ => None,
         }
     }
@@ -1229,8 +1125,7 @@ impl Broker {
         }
     }
 
-    /// Probe local broker progress without waiting for a quorum or routing lease.
-    /// The caller sets the deadline for both the runtime and the Raft mailbox.
+    /// Probe runtime progress and the local database lease.
     pub async fn check_local_liveness(&self) -> bool {
         loop {
             match self.0.runtime.try_lock() {
@@ -1244,20 +1139,7 @@ impl Broker {
         }
         match &self.0.log {
             Log::Local { .. } => true,
-            Log::Replicated(log) => match &log.cluster {
-                Replica::Raft(raft) => raft.check_local_liveness().await.is_ok(),
-                Replica::Database(db) => db.serving(),
-            },
-        }
-    }
-
-    /// Node IDs reporting storage pressure in this replica's applied state.
-    pub fn storage_pressure_nodes(&self) -> Vec<u64> {
-        match &self.0.log {
-            Log::Local { .. } => Vec::new(),
-            Log::Replicated(log) => log
-                .cluster
-                .read(|machine| machine.state.storage_pressure.iter().copied().collect()),
+            Log::Replicated(log) => log.cluster.serving(),
         }
     }
 
@@ -1360,7 +1242,7 @@ impl Broker {
                 Ok(ClaimResult::Accepted(live, present))
             }
             Log::Replicated(log) => {
-                // Registration can include a full quorum submission and peer
+                // Registration can include a database commit and remote
                 // fence. Its state is needed at CONNECT, not for the socket lifetime.
                 Box::pin(log.ensure_boot()).await?;
                 claim.publisher.security = Box::pin(log.security(security, false)).await?;
@@ -1607,14 +1489,6 @@ impl Broker {
                 .inbox
                 .as_ref()
                 .is_some_and(|inbox| inbox.lock().unwrap().simple_qos1());
-        if !birth
-            && let Log::Replicated(log) = &self.0.log
-            && let Some((index, route)) = log.plan(live, &publication, admitted_local)
-        {
-            return self
-                .forward_fast(log, live, index, route, publication)
-                .await;
-        }
         self.act(
             live,
             self.receive_operation(publication, admitted_local, birth)?,
@@ -1665,16 +1539,12 @@ impl Broker {
         };
         let mut responses = Vec::with_capacity(publications.len());
         let mut durable = Vec::new();
-        let mut fast = None;
         for publication in publications {
             self.0.traffic.add(
                 Metric::PayloadReceived,
                 publication.packet.payload.len() as i64,
             );
             if publication.packet.topic.starts_with(crate::control::PREFIX) {
-                if log.flush_fast(live, &mut fast, &mut responses).await? {
-                    return Ok(responses);
-                }
                 if !durable.is_empty() {
                     responses.extend(log.propose(live, std::mem::take(&mut durable)).await?);
                     if matches!(
@@ -1697,62 +1567,7 @@ impl Broker {
             }
             let local = publication.packet.qos == QoS::AtLeastOnce && live.inbox.is_some();
             let birth = sparkplug_aware && publication.sparkplug_birth();
-            let mut plan = if birth {
-                None
-            } else {
-                log.plan(live, &publication, local)
-            };
-            if plan.is_some() && !durable.is_empty() {
-                responses.extend(log.propose(live, std::mem::take(&mut durable)).await?);
-                if matches!(
-                    responses.last(),
-                    Some(Reply::Stale | Reply::ProtocolError | Reply::ExternalAclError)
-                ) {
-                    return Ok(responses);
-                }
-                // Re-read after a durable predecessor. In particular, the
-                // mesh fence must include its committed retained delivery.
-                plan = log.plan(live, &publication, local);
-            }
-            if let Some((index, route)) = plan {
-                if let Some(node) = route.sole_peer(log.owner.node) {
-                    let reason = Reply::PublishReason(route.reason());
-                    let body = ReplicatedLog::encode_mesh_request(&fast::Request::Publish(
-                        fast::Publication {
-                            index,
-                            epoch: live.lease.epoch,
-                            sequence: live.sequence.fetch_add(1, Ordering::Relaxed),
-                            message: publication.into_message(route.source),
-                            targets: route.targets.into_values().next().unwrap(),
-                        },
-                    ));
-                    if log
-                        .queue_fast(live, node, body, reason, &mut fast, &mut responses)
-                        .await?
-                    {
-                        return Ok(responses);
-                    }
-                    continue;
-                }
-                if log.flush_fast(live, &mut fast, &mut responses).await? {
-                    return Ok(responses);
-                }
-                responses.push(
-                    self.forward_fast(log, live, index, route, publication)
-                        .await?,
-                );
-                if matches!(responses.last(), Some(Reply::Stale)) {
-                    return Ok(responses);
-                }
-            } else {
-                if log.flush_fast(live, &mut fast, &mut responses).await? {
-                    return Ok(responses);
-                }
-                durable.push(self.receive_operation(publication, local, birth)?);
-            }
-        }
-        if log.flush_fast(live, &mut fast, &mut responses).await? {
-            return Ok(responses);
+            durable.push(self.receive_operation(publication, local, birth)?);
         }
         if !durable.is_empty() {
             responses.extend(log.propose(live, durable).await?);
@@ -1836,113 +1651,6 @@ impl Broker {
             recipient.yield_to_recipient().await;
         }
         Ok(replies)
-    }
-
-    async fn forward_fast(
-        &self,
-        log: &ReplicatedLog,
-        live: &Live,
-        index: u64,
-        route: fast::Route,
-        publication: Publication,
-    ) -> Result<Reply, BrokerError> {
-        if live.taken.load(Ordering::Acquire) {
-            return Ok(Reply::Stale);
-        }
-        let reason = route.reason();
-        if !route.targets.is_empty() {
-            self.route_fast(log, live, index, route, publication).await;
-        }
-        Ok(if live.taken.load(Ordering::Acquire) {
-            Reply::Stale
-        } else {
-            Reply::PublishReason(reason)
-        })
-    }
-
-    async fn route_fast(
-        &self,
-        log: &ReplicatedLog,
-        live: &Live,
-        index: u64,
-        mut route: fast::Route,
-        publication: Publication,
-    ) {
-        let sequence = live.sequence.fetch_add(1, Ordering::Relaxed);
-        let message = publication.into_message(route.source);
-        let make = |targets| fast::Publication {
-            index,
-            epoch: live.lease.epoch,
-            sequence,
-            message: message.clone(),
-            targets,
-        };
-        if let Some(targets) = route.targets.remove(&log.owner.node) {
-            self.deliver_owned_fast(log, log.owner.node, make(targets));
-        }
-        // The mesh already queues calls per peer and runs their handlers FIFO.
-        // Wait for this publisher's recipients, not unrelated publishers' RTTs.
-        let send = |(node, targets)| {
-            let request = fast::Request::Publish(make(targets));
-            async move {
-                if let Err(error) = log.request(node, &request).await {
-                    // Never replay an uncertain transient delivery.
-                    tracing::debug!(%error, node, "transient mesh delivery was not confirmed");
-                }
-            }
-        };
-        if route.targets.len() <= 1 {
-            if let Some(peer) = route.targets.into_iter().next() {
-                send(peer).await;
-            }
-        } else {
-            stream::iter(route.targets)
-                .for_each_concurrent(8, send)
-                .await;
-        }
-    }
-
-    async fn receive_mesh(&self, from: u64, body: Bytes) -> Result<Bytes, ClusterError> {
-        let Log::Replicated(log) = &self.0.log else {
-            unreachable!()
-        };
-        let request: fast::Request = rmp_serde::from_slice(&body)
-            .map_err(|error| ClusterError::MeshHandler(error.to_string()))?;
-        match request {
-            fast::Request::Fence(index) => log.wait_applied(index).await?,
-            fast::Request::Publish(publication) => {
-                // Any earlier retained publish or QoS 2 release from this
-                // sender is already enqueued here before this direct delivery.
-                log.wait_applied(publication.index).await?;
-                self.deliver_owned_fast(log, from, publication);
-            }
-            fast::Request::SysSample => {
-                return rmp_serde::to_vec(&self.sample_node(log.owner))
-                    .map(Bytes::from)
-                    .map_err(|error| ClusterError::MeshHandler(error.to_string()));
-            }
-        }
-        Ok(Bytes::new())
-    }
-
-    fn deliver_owned_fast(&self, log: &ReplicatedLog, from: u64, publication: fast::Publication) {
-        log.cluster.read(|machine| {
-            if machine
-                .state
-                .owns_peer(from, &publication.message.source.id, publication.epoch)
-            {
-                self.deliver_fast(publication);
-            }
-        });
-    }
-
-    fn deliver_fast(&self, publication: fast::Publication) {
-        let mut runtime = self.0.runtime.lock().unwrap();
-        let config = self.0.config.load();
-        // database.c: db__message_insert_outgoing reads the destination's setting.
-        for (epoch, packet) in publication.deliveries(!config.allow_duplicate_messages) {
-            runtime.deliver(epoch, packet, &config);
-        }
     }
 
     pub(super) async fn next_outbound(&self, live: &Live) -> Result<Option<Outbound>, BrokerError> {
@@ -2084,7 +1792,7 @@ impl Broker {
                     lifecycle,
                     from_snapshot: false,
                 };
-                let running = log.cluster.running();
+                let running = log.cluster.serving();
                 {
                     let mut runtime = self.0.runtime.lock().unwrap();
                     if runtime.remove_live(epoch).is_none() || !running {
@@ -2175,9 +1883,7 @@ impl Broker {
 
 impl ReplicatedLog {
     fn iot_has_lease(&self) -> bool {
-        self.iot_membership
-            .as_ref()
-            .is_some_and(|membership| membership.lease_valid_until().is_some())
+        self.cluster.serving()
     }
 
     fn clock_anchor(&self) -> Option<ClockAnchor> {
@@ -2201,7 +1907,7 @@ impl ReplicatedLog {
     }
 
     async fn tick_clock(&self) -> Result<(), ClusterError> {
-        if self.cluster.leader() != Some(self.owner.node) {
+        if self.cluster.coordinator() != Some(self.owner.node) {
             return Ok(());
         }
         let tick = self.cluster.read(|machine| {
@@ -2225,7 +1931,7 @@ impl ReplicatedLog {
             // Never forward a precomputed tick to a successor. If an earlier
             // tick (including bootstrap) is still replaying, the predecessor
             // check rejects this candidate when it reaches the state machine.
-            self.cluster.submit_if_leader(tick).await?;
+            self.cluster.submit_if_coordinator(tick).await?;
         }
         Ok(())
     }
@@ -2268,29 +1974,6 @@ impl ReplicatedLog {
         })
         .await
         .unwrap_or(false)
-    }
-
-    fn plan(
-        &self,
-        live: &Live,
-        publication: &Publication,
-        admitted_local: bool,
-    ) -> Option<(u64, fast::Route)> {
-        // PostgreSQL brokers have no mesh. Even transient QoS 0 must appear
-        // in database order with subscriptions, ACL changes and takeovers.
-        self.cluster.raft()?.leader()?;
-        self.cluster.read(|machine| {
-            machine
-                .state
-                .fast_route(
-                    self.owner,
-                    &live.lease,
-                    &publication.packet,
-                    admitted_local,
-                    publication.now,
-                )
-                .map(|route| (machine.state.applied, route))
-        })
     }
 
     async fn propose(
@@ -2404,12 +2087,11 @@ impl ReplicatedLog {
 
     async fn submit(&self, command: Command) -> Result<Reply, BrokerError> {
         let fence = Self::needs_fence(&command);
-        // Cluster::submit follows definitive redirects, but never retries an
-        // ambiguous write. Propagation closes the MQTT connection on uncertainty.
+        // Never retry a write after the commit outcome becomes uncertain.
         let started = Instant::now();
         let applied = if matches!(&command, Command::IotLogging(_, Some(_), _)) {
             // The prior local binding check must never survive a redirect.
-            match self.cluster.submit_if_leader(command).await {
+            match self.cluster.submit_if_coordinator(command).await {
                 Ok(Some(applied)) => Ok(applied),
                 Ok(None) => return Ok(Reply::Iot(Box::new(iot_logging::not_logging_leader()))),
                 Err(error) => Err(error),
@@ -2419,205 +2101,10 @@ impl ReplicatedLog {
         };
         self.proposal_latency.record(started.elapsed());
         let applied = applied?;
-        let start = Instant::now();
-        let result = self.wait_applied(applied.index).await;
-        if let Some(histogram) = &self.apply_wait {
-            histogram.record(start.elapsed());
-        }
-        result?;
         if fence || applied.reply.dynamic_security_mutated() {
-            self.fence_peers(applied.index).await?;
+            self.cluster.fence(applied.index).await?;
         }
         Ok(applied.reply)
-    }
-
-    async fn wait_applied(&self, index: u64) -> Result<(), ClusterError> {
-        // The leader applies before returning its reply; a follower can also
-        // already have the result. Only lagging replicas need a timed wait.
-        if *self.applied.borrow() >= index {
-            return Ok(());
-        }
-        let mut observer = self.applied.clone();
-        tokio::time::timeout(self.timeout, observer.wait_for(|applied| *applied >= index))
-            .await
-            .map_err(|_| {
-                ClusterError::WriteUncertain(
-                    "committed command did not apply on the local broker before its deadline"
-                        .into(),
-                )
-            })?
-            .map_err(|_| {
-                ClusterError::WriteUncertain(
-                    "local broker stopped after the command committed".into(),
-                )
-            })?;
-        Ok(())
-    }
-
-    fn encode_mesh_request(request: &fast::Request) -> Result<Bytes, ClusterError> {
-        rmp_serde::to_vec(request)
-            .map(Bytes::from)
-            .map_err(|error| ClusterError::MeshHandler(error.to_string()))
-    }
-
-    async fn request(&self, node: u64, request: &fast::Request) -> Result<(), ClusterError> {
-        self.cluster
-            .raft()
-            .expect("only mesh routes send to peers")
-            .mesh()
-            .request(node, Self::encode_mesh_request(request)?)
-            .await?;
-        Ok(())
-    }
-
-    // Replies in the pending run are provisional until every remote handler
-    // has finished. Return true if this publisher was taken over.
-    async fn queue_fast(
-        &self,
-        live: &Live,
-        node: u64,
-        body: Result<Bytes, ClusterError>,
-        reply: Reply,
-        pending: &mut Option<fast::PeerBatch>,
-        replies: &mut Vec<Reply>,
-    ) -> Result<bool, ClusterError> {
-        if pending
-            .as_ref()
-            .is_some_and(|batch| !body.as_ref().is_ok_and(|body| batch.can_append(node, body)))
-            && self.flush_fast(live, pending, replies).await?
-        {
-            return Ok(true);
-        }
-        if live.taken.load(Ordering::Acquire) {
-            if !self.flush_fast(live, pending, replies).await? {
-                replies.push(Reply::Stale);
-            }
-            return Ok(true);
-        }
-        let body = match body {
-            Ok(body) => body,
-            Err(error) => {
-                tracing::debug!(%error, node, "transient mesh delivery was not confirmed");
-                replies.push(reply);
-                return Ok(false);
-            }
-        };
-        let batch = match pending {
-            Some(batch) => {
-                batch.push(body);
-                batch
-            }
-            None => pending.insert(fast::PeerBatch::new(node, replies.len(), body)),
-        };
-        replies.push(reply);
-        if batch.is_full() {
-            return self.flush_fast(live, pending, replies).await;
-        }
-        Ok(false)
-    }
-
-    async fn flush_fast(
-        &self,
-        live: &Live,
-        pending: &mut Option<fast::PeerBatch>,
-        replies: &mut Vec<Reply>,
-    ) -> Result<bool, ClusterError> {
-        let Some(batch) = pending.take() else {
-            return Ok(false);
-        };
-        if !live.taken.load(Ordering::Acquire) {
-            let mesh = self
-                .cluster
-                .raft()
-                .expect("only mesh routes send to peers")
-                .mesh();
-            match batch.bodies {
-                fast::PeerBodies::One(body) => {
-                    if let Err(error) = mesh.request(batch.node, body).await {
-                        tracing::debug!(%error, node = batch.node, "transient mesh delivery was not confirmed");
-                    }
-                }
-                fast::PeerBodies::Many(bodies) => {
-                    // Never replay or advance beyond a burst whose completion is
-                    // uncertain: a later replicated mutation could overtake it.
-                    mesh.request_many(batch.node, bodies).await?;
-                }
-            }
-        }
-        let taken = live.taken.load(Ordering::Acquire);
-        if taken {
-            replies.truncate(batch.first_reply);
-            replies.push(Reply::Stale);
-        }
-        Ok(taken)
-    }
-
-    async fn fence_peers(&self, index: u64) -> Result<(), ClusterError> {
-        let cluster = match &self.cluster {
-            Replica::Raft(cluster) => cluster,
-            Replica::Database(db) => return db.fence(index).await,
-        };
-        // An acknowledged subscription (or ACL change) must already be
-        // visible to any existing publisher's local routing replica. A down
-        // node cannot host an active session until its next committed Boot.
-        const MAX_IN_FLIGHT: usize = 8;
-        let deadline = Instant::now()
-            .checked_add(self.fence_timeout)
-            .ok_or_else(|| {
-                ClusterError::InvalidConfig("cluster routing fence timeout is too large".into())
-            })?;
-        let mut peers = cluster
-            .voter_ids()
-            .into_iter()
-            .filter(|&node| node != self.owner.node)
-            .peekable();
-        let Some(first) = peers.next() else {
-            return Ok(());
-        };
-
-        let body = Self::encode_mesh_request(&fast::Request::Fence(index))?;
-        if peers.peek().is_none() {
-            return self.fence_peer(first, &body, deadline).await;
-        }
-        // Peer mesh lanes are independent. Bound the fan-out and give even
-        // the later peers the same deadline, not a fresh timeout per peer.
-        let mut fences = stream::iter(std::iter::once(first).chain(peers))
-            .map(|node| self.fence_peer(node, &body, deadline))
-            .buffer_unordered(MAX_IN_FLIGHT);
-        while let Some(result) = fences.next().await {
-            result?;
-        }
-        Ok(())
-    }
-
-    async fn fence_peer(
-        &self,
-        node: u64,
-        body: &Bytes,
-        deadline: Instant,
-    ) -> Result<(), ClusterError> {
-        let cluster = self.cluster.raft().expect("mesh fence on a Raft broker");
-        let expired =
-            || ClusterError::WriteUncertain(format!("routing fence did not reach node {node}"));
-        let notify = async {
-            while Instant::now() < deadline {
-                match cluster.mesh().request(node, body.clone()).await {
-                    Ok(_) => return Ok(()),
-                    Err(ClusterError::Shutdown) => return Err(ClusterError::Shutdown),
-                    // Refused connections can recover without a Down event.
-                    Err(_) => tokio::time::sleep(Duration::from_millis(30)).await,
-                }
-            }
-            Err(expired())
-        };
-        // A suspended process can keep TCP open long after the quorum
-        // fenced it. Never wait out a network timeout after applying Down.
-        tokio::select! {
-            biased;
-            result = cluster.wait_voter_inactive(node) => result,
-            result = notify => result,
-            _ = tokio::time::sleep_until(deadline) => Err(expired()),
-        }
     }
 
     async fn ensure_boot(&self) -> Result<(), BrokerError> {
@@ -2725,15 +2212,6 @@ impl Machine {
         }
         self.applied.send_replace(self.state.applied);
     }
-}
-
-impl StateMachine for Machine {
-    type Command = Command;
-    type Response = Applied;
-
-    const READ_VERSION: u16 = OLDEST_STATE_VERSION;
-    const WRITE_VERSION: u16 = STATE_VERSION;
-
     fn apply(&mut self, index: u64, command: Command) -> Applied {
         let reload = matches!(&command, Command::ReloadLimits(_));
         let previous_clock = self.state.clock;
@@ -2748,51 +2226,6 @@ impl StateMachine for Machine {
             index,
             reply: outcome.reply,
         }
-    }
-
-    fn apply_with_retired(
-        &mut self,
-        index: u64,
-        command: Command,
-        retired: &BTreeSet<u64>,
-    ) -> Applied {
-        // A pressure report sent just before removal can be ordered after it.
-        let command = match command {
-            Command::StoragePressure { node, active } => Command::StoragePressure {
-                node,
-                active: active && !retired.contains(&node),
-            },
-            Command::Boot { owner, .. } if retired.contains(&owner.node) => {
-                self.state.applied = index;
-                self.applied.send_replace(index);
-                return Applied {
-                    index,
-                    reply: Reply::Stale,
-                };
-            }
-            Command::Sys(mut tick) => {
-                tick.nodes.retain(|id, _| !retired.contains(id));
-                Command::Sys(tick)
-            }
-            command => command,
-        };
-        self.apply(index, command)
-    }
-
-    fn on_members_removed(&mut self, index: u64, retired: &BTreeSet<u64>) {
-        if self.state.remove_retired_storage_pressure(retired) {
-            self.state.applied = index;
-            self.applied.send_replace(index);
-        }
-    }
-
-    fn on_node_event_with_time(&mut self, event: NodeEvent, app_time: Option<Duration>) {
-        let effects = self.state.node_event(event, app_time);
-        self.emit(effects, false);
-    }
-
-    fn lease_expiry_time(&self) -> Option<Duration> {
-        self.clock_now()
     }
 
     fn snapshot(&self) -> Vec<u8> {
@@ -2873,17 +2306,6 @@ impl StateMachine for Machine {
             });
         }
         self.applied.send_replace(self.state.applied);
-        Ok(())
-    }
-
-    fn restore_versioned_with_retired(
-        &mut self,
-        version: u16,
-        bytes: &[u8],
-        retired: &BTreeSet<u64>,
-    ) -> Result<(), ClusterError> {
-        self.restore_versioned(version, bytes)?;
-        self.state.remove_retired_storage_pressure(retired);
         Ok(())
     }
 }
@@ -3094,7 +2516,7 @@ impl Runtime {
             let mut inbox = inbox.lock().unwrap();
             // database.c: db__message_insert_outgoing uses the recipient's version.
             // A transient inbox has a receive maximum only for MQTT 5, so the
-            // mesh publication does not need to carry the protocol version.
+            // publication does not need to carry the protocol version.
             if packet.dedup_id.is_some() && inbox.receive_maximum.is_some() {
                 packet.dedup_id = None;
             }
@@ -3295,7 +2717,7 @@ impl Drop for Permit<'_> {
     }
 }
 
-// Transient inboxes and send effects belong to this node, not the Raft
+// Transient inboxes and send effects belong to this node, not the database
 // state machine. Sweep them even if all their sockets are stalled.
 async fn expire_live_queues(inner: Weak<Inner>, mut shutdown: watch::Receiver<bool>) {
     loop {
@@ -3401,7 +2823,7 @@ async fn cleanup_connections(
         };
         let broker = Broker(inner.clone());
         more = false;
-        if log.cluster.leader().is_none() {
+        if log.cluster.coordinator().is_none() {
             continue;
         }
         let batch: Vec<_> = log.cluster.read(|machine| {
@@ -3477,42 +2899,18 @@ async fn cluster_maintenance(
 ) {
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut leader = None;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = interval.tick() => {
                 let Some(inner) = inner.upgrade() else { return; };
                 let Log::Replicated(log) = &inner.log else { unreachable!() };
-                let metrics = log.cluster.raft().map(Cluster::metrics);
-                if metrics.as_ref().is_some_and(|m| !m.running) { return; }
-                let current = log.cluster.leader();
-                if current != leader {
-                    leader = current;
-                    if let Some(leader_id) = leader && metrics.is_some() {
-                        tracing::info!(leader_id, node_id = log.owner.node, "cluster raft leader");
-                    }
-                }
+                if !log.cluster.serving() { return; }
+                let leader = log.cluster.coordinator();
                 if leader == Some(log.owner.node)
                     && let Err(error) = log.tick_clock().await
                 {
                     tracing::debug!(%error, "session-expiry tick did not complete");
-                }
-                if leader.is_some() && log.boot.get().is_none() && log.clock_anchor().is_some() {
-                    // Replicated node incarnation fences sessions from an old
-                    // process even if it restarted before the lease expired.
-                    if let Err(error) = log.ensure_boot().await {
-                        tracing::debug!(%error, "could not commit local broker incarnation");
-                    }
-                }
-                let node = log.owner.node;
-                if let Some(active) = metrics.map(|m| m.storage_pressure)
-                    && leader.is_some()
-                    && log.boot.get().is_some()
-                    && log.cluster.read(|machine| machine.state.storage_pressure.contains(&node)) != active
-                    && let Err(error) = log.submit(Command::StoragePressure { node, active }).await
-                {
-                    tracing::debug!(%error, node, active, "could not commit local storage pressure");
                 }
                 if inner.external_enabled.load(Ordering::Acquire) {
                     Broker(inner).redrive_verdicts();
@@ -3576,45 +2974,6 @@ mod tests {
         assert_eq!(retry.expiry, Some(7));
         assert_eq!(retry.now, Duration::from_secs(4));
         assert!(received.has_changed().unwrap());
-    }
-
-    async fn wait_for_cluster_ready<const N: usize>(brokers: [&Broker; N]) {
-        let logs = brokers.map(|broker| match &broker.0.log {
-            Log::Replicated(log) => log,
-            Log::Local { .. } => unreachable!(),
-        });
-        let members = logs.map(|log| log.cluster.raft().unwrap().membership_control());
-        // Startup returns before election, lease renewal, and the first clock
-        // commit. Keep that work outside the tests' claim and cleanup deadlines.
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let mut checks = tokio::time::interval(Duration::from_millis(10));
-            checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                for member in &members {
-                    member.wait_serving().await.unwrap();
-                }
-                if logs.iter().zip(&members).all(|(log, member)| {
-                    member.lease_valid_until().is_some()
-                        && log.clock_anchor().is_some()
-                        && log.boot.get().is_some()
-                }) {
-                    break;
-                }
-                checks.tick().await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            let status = std::array::from_fn::<_, N, _>(|i| {
-                (
-                    logs[i].cluster.raft().unwrap().metrics(),
-                    members[i].lease_valid_until(),
-                    logs[i].clock_anchor(),
-                    logs[i].boot.get().is_some(),
-                )
-            });
-            panic!("cluster did not become ready (Raft, lease, clock, boot): {status:?}");
-        });
     }
 
     #[test]
@@ -3721,25 +3080,6 @@ mod tests {
             assert_eq!(live.pop_reserved().unwrap(), Some(Outbound::Release(id)));
         }
         assert!(live.outbox.lock().unwrap().packets.capacity() <= 256);
-    }
-
-    #[tokio::test]
-    async fn an_unrepresentable_routing_fence_timeout_is_rejected_before_start() {
-        let storage = tempfile::tempdir().unwrap();
-        let address = "127.0.0.1:0".parse().unwrap();
-        let mut cluster = ClusterConfig::new(
-            1,
-            address,
-            BTreeMap::from([(1, address)]),
-            storage.path().join("node"),
-            mqx_cluster::ClusterSecurity::InsecurePlaintext,
-        );
-        cluster.lease_timeout = Duration::MAX;
-        assert!(matches!(
-            Broker::clustered(BrokerConfig::default(), cluster).await,
-            Err(BrokerError::Cluster(ClusterError::InvalidConfig(message)))
-                if message == "cluster routing fence timeout is too large"
-        ));
     }
 
     #[tokio::test]
@@ -3890,29 +3230,17 @@ mod tests {
 
     #[tokio::test]
     async fn cluster_detach_without_a_tokio_handle_releases_session_admission() {
-        let storage = tempfile::tempdir().unwrap();
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut cluster = ClusterConfig::new(
-            1,
-            address,
-            BTreeMap::from([(1, address)]),
-            storage.path().join("node"),
-            mqx_cluster::ClusterSecurity::InsecurePlaintext,
-        );
-        cluster.storage_reserve = Some(0);
-        let broker = Broker::clustered(
+        let database = crate::test_database::Postgres::new();
+        let broker = Broker::shared_database(
             BrokerConfig {
                 global_max_clients: 1,
                 ..BrokerConfig::default()
             },
-            cluster,
+            database.config(1),
+            &[],
         )
         .await
         .unwrap();
-        wait_for_cluster_ready([&broker]).await;
         let Log::Replicated(log) = &broker.0.log else {
             unreachable!()
         };
@@ -4161,25 +3489,14 @@ mod tests {
     async fn durable_ack_prefix_stops_at_unsent_reservations_with_a_full_window() {
         use crate::{inbox::Ack, state::SubscriptionRequest};
 
-        let storage = tempfile::tempdir_in(".").unwrap();
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut cluster = ClusterConfig::new(
-            1,
-            address,
-            BTreeMap::from([(1, address)]),
-            storage.path().join("node"),
-            mqx_cluster::ClusterSecurity::InsecurePlaintext,
-        );
-        cluster.storage_reserve = Some(0);
-        let broker = Broker::clustered(
+        let database = crate::test_database::Postgres::new();
+        let broker = Broker::shared_database(
             BrokerConfig {
                 max_inflight_messages: 3,
                 ..BrokerConfig::default()
             },
-            cluster,
+            database.config(1),
+            &[],
         )
         .await
         .unwrap();
@@ -4314,32 +3631,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mesh_publish_batch_preserves_order_across_retained_and_control() {
+    async fn database_publish_batch_preserves_order_across_retained_and_control() {
         use crate::control::{RESPONSE_TOPIC, TOPIC};
 
-        let storage = tempfile::tempdir().unwrap();
-        let sockets = [1, 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let peers: BTreeMap<_, _> = (1..=2)
-            .zip(sockets.iter().map(|socket| socket.local_addr().unwrap()))
-            .collect();
-        let config = |node| {
-            let mut config = ClusterConfig::new(
-                node,
-                peers[&node],
-                peers.clone(),
-                storage.path().join(node.to_string()),
-                mqx_cluster::ClusterSecurity::InsecurePlaintext,
-            );
-            config.storage_reserve = Some(0);
-            config
-        };
-        drop(sockets);
-        let (origin, remote) = tokio::join!(
-            Broker::clustered(BrokerConfig::default(), config(1)),
-            Broker::clustered(BrokerConfig::default(), config(2)),
-        );
-        let (origin, remote) = (origin.unwrap(), remote.unwrap());
-        wait_for_cluster_ready([&origin, &remote]).await;
+        let database = crate::test_database::Postgres::new();
+        let (origin, remote) = tokio::try_join!(
+            Broker::shared_database(BrokerConfig::default(), database.config(1), &[]),
+            Broker::shared_database(BrokerConfig::default(), database.config(2), &[]),
+        )
+        .unwrap();
         origin.register_control_api(crate::ControlInventory::new(Vec::new(), &[]));
 
         let security = SecurityHandle::default();
@@ -4374,7 +3674,7 @@ mod tests {
         else {
             panic!("subscriber claim failed");
         };
-        // Both replicas estimate time from the leader's replicated anchor.
+        // Both brokers estimate time from the same committed anchor.
         assert!(origin.now().abs_diff(remote.now()) < CLOCK_REFRESH);
         let filters = ["order", RESPONSE_TOPIC]
             .into_iter()
@@ -4420,11 +3720,6 @@ mod tests {
             publish(7, "order", b"7", false),
             publish(8, "order", b"8", false),
         ];
-        let Log::Replicated(log) = &origin.0.log else {
-            unreachable!()
-        };
-        let (_, route) = log.plan(&publisher, &publications[0], true).unwrap();
-        assert_eq!(route.sole_peer(log.owner.node), Some(2));
         let ok = Reply::PublishReason(R::SUCCESS.0);
         assert_eq!(
             origin
@@ -4444,10 +3739,21 @@ mod tests {
         );
         let payloads: [&[u8]; 8] = [b"1", b"2", b"3", b"4", b"5", b"", b"7", b"8"];
         for expected in payloads {
-            let Some(Outbound::Publish { delivery, .. }) =
-                remote.next_outbound(&subscriber).await.unwrap()
-            else {
-                panic!("missing delivery after confirmed mesh burst");
+            // A publish acknowledgement confirms the commit, not remote delivery.
+            // Wait on the same notification the subscriber transport uses.
+            let packet = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let ready = subscriber.ready.notified();
+                    if let Some(packet) = remote.next_outbound(&subscriber).await.unwrap() {
+                        break packet;
+                    }
+                    ready.await;
+                }
+            })
+            .await
+            .expect("committed delivery did not arrive");
+            let Outbound::Publish { delivery, .. } = packet else {
+                panic!("expected a publish on the remote subscriber");
             };
             if expected.is_empty() {
                 assert_eq!(delivery.message.topic.as_ref(), RESPONSE_TOPIC);
@@ -4463,134 +3769,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routing_fences_overlap_and_wait_for_every_live_peer() {
-        const INDEX: u64 = 42;
-        let storage = tempfile::tempdir().unwrap();
-        let sockets = [1, 2, 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let peers: BTreeMap<_, _> = (1..=3)
-            .zip(sockets.iter().map(|socket| socket.local_addr().unwrap()))
-            .collect();
-        let config = |id| {
-            let mut config = ClusterConfig::new(
-                id,
-                peers[&id],
-                peers.clone(),
-                storage.path().join(id.to_string()),
-                mqx_cluster::ClusterSecurity::InsecurePlaintext,
-            );
-            config.storage_reserve = Some(0);
-            config
-        };
-        let machine = |node| {
-            let config = Arc::new(BrokerConfig::default());
-            Machine {
-                state: State::new(config.clone()),
-                config: Arc::new(ConfigCell::new(config)),
-                owner: Owner {
-                    node,
-                    incarnation: new_token().unwrap(),
-                },
-                runtime: Arc::default(),
-                applied: watch::Sender::new(0),
-                clock: watch::Sender::new(None),
-            }
-        };
-        drop(sockets);
-        let (broker, first, last) = tokio::join!(
-            Broker::clustered(BrokerConfig::default(), config(1)),
-            Cluster::start(config(2), machine(2)),
-            Cluster::start(config(3), machine(3)),
-        );
-        let (broker, first, last) = (broker.unwrap(), first.unwrap(), last.unwrap());
-        let Log::Replicated(log) = &broker.0.log else {
-            unreachable!()
-        };
-        let arrived = Arc::new(tokio::sync::Barrier::new(3));
-        let release_first = Arc::new(Notify::new());
-        let release_last = Arc::new(Notify::new());
-        for (peer, release) in [(&first, &release_first), (&last, &release_last)] {
-            let arrived = arrived.clone();
-            let release = release.clone();
-            peer.mesh()
-                .register_handler(move |from, body| {
-                    let arrived = arrived.clone();
-                    let release = release.clone();
-                    async move {
-                        assert_eq!(from, 1);
-                        match rmp_serde::from_slice(&body).unwrap() {
-                            fast::Request::Fence(INDEX) => {
-                                arrived.wait().await;
-                                release.notified().await;
-                            }
-                            fast::Request::SysSample => {}
-                            _ => panic!("unexpected mesh request"),
-                        }
-                        Ok(Bytes::new())
-                    }
-                })
-                .unwrap();
-        }
-
-        let raft = log.cluster.raft().unwrap();
-        let mut events = raft.subscribe_node_events();
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while [2, 3]
-                .into_iter()
-                .any(|node| log.cluster.voter_status(node) != Some(NodeStatus::Alive))
-            {
-                events.recv().await.unwrap();
-            }
-        })
-        .await
-        .expect("both remote voters must become live");
-
-        let mut fence = std::pin::pin!(log.fence_peers(INDEX));
-        tokio::select! {
-            result = &mut fence => panic!("fence finished without overlapping requests: {result:?}"),
-            _ = arrived.wait() => {}
-        }
-
-        // A later request along the same ordered mesh lane proves that the
-        // first fence response has reached this node. The other peer is held.
-        release_first.notify_one();
-        let marker = ReplicatedLog::encode_mesh_request(&fast::Request::SysSample).unwrap();
-        tokio::select! {
-            biased;
-            result = &mut fence => panic!("fence finished before the last live peer: {result:?}"),
-            result = raft.mesh().request(2, marker) => { result.unwrap(); }
-        }
-        assert!(futures_util::poll!(&mut fence).is_pending());
-        release_last.notify_one();
-        fence.await.unwrap();
-
-        let (local, first, last) =
-            tokio::join!(broker.shutdown_cluster(), first.shutdown(), last.shutdown());
-        local.unwrap();
-        first.unwrap();
-        last.unwrap();
-    }
-
-    #[tokio::test]
     async fn an_expired_mqtt5_session_cannot_block_cluster_admission() {
-        let storage = tempfile::tempdir().unwrap();
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut cluster = ClusterConfig::new(
-            1,
-            address,
-            BTreeMap::from([(1, address)]),
-            storage.path().join("node"),
-            mqx_cluster::ClusterSecurity::InsecurePlaintext,
-        );
-        cluster.storage_reserve = Some(0);
-        let broker = Broker::clustered(
+        let database = crate::test_database::Postgres::new();
+        let broker = Broker::shared_database(
             BrokerConfig {
                 global_max_clients: 1,
                 ..BrokerConfig::default()
             },
-            cluster,
+            database.config(1),
+            &[],
         )
         .await
         .unwrap();

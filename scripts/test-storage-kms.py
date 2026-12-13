@@ -139,8 +139,8 @@ def mqtt_session(process, listen, topic, payload, publish):
     raise AssertionError('broker did not serve MQTT')
 
 
-def exercise(root, server, cluster):
-    name = 'raft' if cluster else 'standalone'
+def exercise(root, server):
+    name = 'standalone'
     work = root / name
     work.mkdir()
     data = work / 'data'
@@ -151,22 +151,14 @@ def exercise(root, server, cluster):
               'storage_kms': {'key_arn': ARN, 'region': REGION, 'origin': f'https://127.0.0.1:{server.server_port}',
                               'envelope_file': str(envelope), 'ca_file': str(root / 'ca.pem'),
                               'credentials': {'access_key_id_env': 'MQX_TEST_ACCESS', 'secret_access_key_env': 'MQX_TEST_SECRET'}}}
-    if cluster:
-        peer_port = port()
-        while peer_port == listen:
-            peer_port = port()
-        peer = f'127.0.0.1:{peer_port}'
-        config.update(auto_recover=False, cluster={'node_id': 1, 'bind': peer, 'peers': {'1': peer}, 'data_dir': str(data),
-                                                   'storage_reserve': 0, 'insecure_plaintext': True})
-    else:
-        config.update(persistence=True, persistence_location=str(data))
+    config.update(standalone=True, persistence=True, persistence_location=str(data))
     path = work / 'broker.json'
     path.write_text(json.dumps(config))
     env = {**os.environ, 'MQX_TEST_ACCESS': server.creds.access_key, 'MQX_TEST_SECRET': server.creds.secret_key,
            'TOKIO_WORKER_THREADS': '2'}
     env.pop('MOSQUITTO_PERSISTENCE_LOCATION', None)
     calls = len(server.calls)
-    invalid = {**config, **({'auto_recover': True} if cluster else {'persistence': False})}
+    invalid = {**config, 'persistence': False}
     bad_path = work / 'invalid.json'
     bad_path.write_text(json.dumps(invalid))
     assert subprocess.run([BINARY, '--test-config', '-c', str(bad_path)], env=env, capture_output=True).returncode != 0
@@ -176,22 +168,20 @@ def exercise(root, server, cluster):
     payload = b'sensitive-retained-payload:' + secrets.token_hex(48).encode()
     with broker(work, env) as p:
         mqtt_session(p, listen, topic, payload, True)
-        if not cluster:
-            # Publish is acknowledged but there has been no autosave or shutdown.
-            # The storage mode must already be durable across an abrupt stop.
-            assert (data / 'mosquitto.db.mqx').is_file()
-        else:
-            other = work / 'other-data'
-            changed = {**config, 'cluster': {**config['cluster'], 'data_dir': str(other)}}
-            path.write_text(json.dumps(changed))
-            p.send_signal(signal.SIGHUP)
-            end = time.monotonic() + 5
-            while 'Changing storage_kms or its persistence path requires a restart' not in (work / 'server.log').read_text():
-                if time.monotonic() >= end:
-                    raise AssertionError((work / 'server.log').read_text())
-                time.sleep(.05)
-            assert not other.exists()
-            path.write_text(json.dumps(config))
+        # Publish is acknowledged but there has been no autosave or shutdown.
+        # The storage mode must already be durable across an abrupt stop.
+        assert (data / 'mosquitto.db.mqx').is_file()
+        other = work / 'other-data'
+        changed = {**config, 'persistence_location': str(other)}
+        path.write_text(json.dumps(changed))
+        p.send_signal(signal.SIGHUP)
+        end = time.monotonic() + 5
+        while 'Changing storage_kms or its persistence path requires a restart' not in (work / 'server.log').read_text():
+            if time.monotonic() >= end:
+                raise AssertionError((work / 'server.log').read_text())
+            time.sleep(.05)
+        assert not other.exists()
+        path.write_text(json.dumps(config))
     assert envelope.is_file() and envelope.stat().st_mode & 0o777 == 0o600
     wrapped = json.loads(envelope.read_bytes())['ciphertext_blob']
     owner, material = server.keys[wrapped]
@@ -247,8 +237,7 @@ def main():
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                for cluster in (False, True):
-                    exercise(root, server, cluster)
+                exercise(root, server)
             finally:
                 server.shutdown()
                 thread.join()

@@ -2,7 +2,6 @@
 
 mod connection;
 mod control;
-mod fast;
 mod inbox;
 mod iot;
 mod persistence;
@@ -27,7 +26,25 @@ use mqx_auth::{
     AclFile, AclFileError, BasicAuth, DynamicSecurity, PasswordFile,
     external::{ExternalSecurity, Verdict},
 };
-use mqx_cluster::ClusterError;
+#[derive(Debug, Error)]
+pub enum ClusterError {
+    #[error("invalid shared database configuration: {0}")]
+    InvalidConfig(String),
+    #[error("database I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database deadline expired")]
+    Deadline,
+    #[error("write may already have committed: {0}")]
+    WriteUncertain(String),
+    #[error("database broker is shut down")]
+    Shutdown,
+    #[error("cannot restore database checkpoint: {0}")]
+    Restore(String),
+}
+
+#[cfg(test)]
+#[path = "../tests/support/postgres.rs"]
+mod test_database;
 use mqx_codec::{DecodeError, EncodeError, QoS};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,7 +54,8 @@ pub use control::{ControlInventory, ControlListener};
 pub use persistence::{PersistenceCounts, PersistentState};
 use runtime::Live;
 pub use runtime::{
-    BridgeAck, BridgeIdentity, BridgeSession, Broker, SharedDatabaseConfig, SocketObservation,
+    BridgeAck, BridgeIdentity, BridgeSession, Broker, DatabaseAuth, DatabaseEngine,
+    SharedDatabaseConfig, SocketObservation,
 };
 pub use runtime::{FleetProviderFuture, IotAuthenticator, IotFleetProvider};
 pub use state::IotAuthorization;

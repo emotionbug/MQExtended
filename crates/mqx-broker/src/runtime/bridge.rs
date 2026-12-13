@@ -4,7 +4,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use mqx_cluster::MembershipControl;
 use mqx_codec::{
     LastWill, PacketId, Publish, QoS,
     v5::{Property, Publish as Publish5, ReasonCode as R},
@@ -38,7 +37,6 @@ pub struct BridgeSession {
     broker: Broker,
     live: Arc<Live>,
     remote_client_id: Arc<str>,
-    membership: Option<MembershipControl>,
     detached: bool,
 }
 
@@ -58,11 +56,7 @@ impl Broker {
         {
             return Ok(None);
         }
-        let membership = self.cluster_membership();
-        if membership
-            .as_ref()
-            .is_some_and(|membership| membership.lease_valid_until().is_none())
-        {
+        if self.database().is_some_and(|db| !db.serving()) {
             return Ok(None);
         }
         match self
@@ -128,7 +122,6 @@ impl Broker {
                     broker: self.clone(),
                     live,
                     remote_client_id,
-                    membership,
                     detached: false,
                 }))
             }
@@ -171,22 +164,13 @@ impl BridgeSession {
 
     pub fn leased(&self) -> bool {
         !self.live.taken.load(Ordering::Acquire)
-            && self
-                .membership
-                .as_ref()
-                .is_none_or(|membership| membership.lease_valid_until().is_some())
+            && self.broker.database().is_none_or(|db| db.serving())
     }
 
     pub async fn lost(&self) {
         let mut shutdown = self.broker.bridge_shutdown();
         tokio::select! {
-            _ = async {
-                if let Some(membership) = &self.membership {
-                    membership.wait_lease_invalid().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {},
+            _ = self.broker.wait_database_failure() => {},
             _ = async {
                 loop {
                     // Live::close broadcasts to drain waiters; unlike ready,

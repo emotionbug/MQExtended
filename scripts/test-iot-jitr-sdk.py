@@ -204,7 +204,7 @@ def run(directory):
                 "require_certificate": True}
     write_json(directory / "broker.json", {
         "aws_iot_config": "iot.json", "persistence": True, "persistence_location": str(directory),
-        "auto_recover": False, "sys_interval": 0, "listeners": [
+        "standalone": True, "sys_interval": 0, "listeners": [
             dict(listener, port=jitr_port, aws_iot_certificate=True,
                  aws_iot_jitr={"sni": "localhost", "ca_certificate_id": ca_id}),
             dict(listener, port=iot_port, aws_iot_certificate=True),

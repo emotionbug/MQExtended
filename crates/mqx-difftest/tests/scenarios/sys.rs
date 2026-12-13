@@ -104,9 +104,8 @@ fn deterministic_sys_startup_cross_broker() {
 
 #[test]
 #[ignore = "requires MQExtended"]
-fn only_the_raft_leader_publishes_each_sys_tick() {
+fn only_the_database_coordinator_publishes_each_sys_tick() {
     let mut harness = start_cluster(config("allow_anonymous true\nsys_interval 1"));
-    let _leader = harness.wait_for_leader(RESPONSE).unwrap();
     let mut peers = Vec::new();
     for node in 1..=3 {
         let peer = harness.open_on(node, V311).unwrap();
@@ -119,8 +118,7 @@ fn only_the_raft_leader_publishes_each_sys_tick() {
         subscribe(&mut harness, peer, 1, &[("$SYS/broker/uptime", Q0)]);
         peers.push(peer);
     }
-    // Three 1s ticks, plus peer sampling (500ms) and one Raft proposal
-    // deadline (5s). All three subscribers share the same observation window.
+    // All subscribers share a deadline for three distinct one-second ticks.
     let deadline = Instant::now() + Duration::from_secs(9);
     for (offset, peer) in peers.into_iter().enumerate() {
         let mut last = None;

@@ -1,4 +1,4 @@
-//! AWS IoT-compatible local certificate management. Only public material crosses Raft.
+//! AWS IoT-compatible local certificate management. Only public material enters the journal.
 
 mod ca;
 mod crypto;

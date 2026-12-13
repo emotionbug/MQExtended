@@ -166,7 +166,7 @@ impl SecurityHandles {
         Ok(Self { groups, slots })
     }
 
-    /// Every policy handle, for [`Broker::clustered_with_security`].
+    /// Every policy handle, for [`Broker::shared_database`].
     pub(super) fn handles(&self) -> Vec<SecurityHandle> {
         self.groups
             .iter()

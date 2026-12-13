@@ -83,8 +83,6 @@ pub enum Error {
         timeout: Duration,
         log: String,
     },
-    #[error("cluster did not agree on a live Raft leader within {timeout:?}:\n{logs}")]
-    NoLeader { timeout: Duration, logs: String },
 }
 
 /// Configuration directives appended to a loopback listener in an isolated working directory.
@@ -378,16 +376,6 @@ impl Harness {
     /// Everything the node has logged so far, including before a stop.
     pub fn node_log(&self, index: usize) -> Result<String, Error> {
         self.brokers.log(index)
-    }
-
-    /// The Raft storage directory, accessible even while the node is stopped.
-    pub fn node_cluster_data_dir(&self, index: usize) -> Result<PathBuf, Error> {
-        self.brokers.cluster_data_dir(index)
-    }
-
-    /// Waits for all running nodes to report the same live leader.
-    pub fn wait_for_leader(&mut self, timeout: Duration) -> Result<usize, Error> {
-        self.brokers.wait_for_leader(timeout)
     }
 
     /// Fetches the cluster status from a node started with `ClusterReadiness::HttpStatus`.

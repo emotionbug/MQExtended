@@ -8,7 +8,6 @@ async fn qos1_workload_loses_no_messages_on_any_broker() {
     let state = tempfile::tempdir().unwrap();
     let options = ComparisonOptions {
         state_dir: state.path().to_owned(),
-        voter_state_dirs: Vec::new(),
         broker_workers: 2,
         baseline_bin: None,
     };

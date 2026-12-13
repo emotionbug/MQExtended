@@ -93,7 +93,7 @@ pub(crate) enum Command {
         request: Claim,
     },
     Act(Lease, Operation),
-    // A standalone broker expires state from its own clock, without Raft.
+    // A standalone broker expires state from its own clock, without a database.
     #[serde(skip)]
     Expire(Duration),
     Batch(Vec<BatchEntry>),
@@ -1013,101 +1013,6 @@ impl State {
         })
     }
 
-    pub(crate) fn owns_peer(&self, node: u64, id: &str, epoch: Epoch) -> bool {
-        self.sessions.get(id).is_some_and(|session| {
-            session.epoch == epoch && session.owner.is_some_and(|owner| owner.node == node)
-        })
-    }
-
-    pub(crate) fn fast_route(
-        &self,
-        owner: Owner,
-        lease: &Lease,
-        publish: &Publish,
-        admitted_local: bool,
-        now: Duration,
-    ) -> Option<crate::fast::Route> {
-        if publish.retain || publish.qos == QoS::ExactlyOnce || !self.owns(owner, lease) {
-            return None;
-        }
-        if self.config.iot.is_some()
-            && (aws::reserved(&publish.topic) || self.iot.as_ref().is_some_and(|s| s.has_rules()))
-        {
-            return None;
-        }
-        let acl = self.acl_at(VerdictContext::new(now));
-        let source = &self.sessions[&lease.id];
-        if source.publisher.device_target.is_some() {
-            return None;
-        }
-        if publish.qos == QoS::AtLeastOnce
-            && !admitted_local
-            && source
-                .inbox
-                .as_ref()
-                .is_none_or(|inbox| !inbox.simple_qos1())
-        {
-            return None;
-        }
-        if publish_rejection(&self.config, acl, source, publish).is_some() {
-            return None;
-        }
-        // Rotating the selected leaf is cluster-wide shared subscription state.
-        if !self.groups.is_empty() && !publish.topic.starts_with('$') {
-            let mut shared = false;
-            self.shared
-                .for_each_match(&publish.topic, |_, _| shared = true)
-                .ok()?;
-            if shared {
-                return None;
-            }
-        }
-        let mut targets = BTreeMap::<_, Vec<_>>::new();
-        let mut matched = false;
-        let mut durable = false;
-        self.normal
-            .for_each_match(&publish.topic, |id, sub| {
-                matched = true;
-                if durable {
-                    return;
-                }
-                let session = &self.sessions[id];
-                if !matches_delivery(session, *sub, &lease.id, false) {
-                    return;
-                }
-                if !session.pending.is_empty() {
-                    durable = true;
-                    return;
-                }
-                match acl.session_check(session, &publish.topic, Access::Read) {
-                    AclDecision::Allow => {}
-                    AclDecision::Deny | AclDecision::Error => return,
-                    AclDecision::Missing(_) => {
-                        durable = true;
-                        return;
-                    }
-                }
-                if session.inbox.is_some() {
-                    durable = true;
-                } else if let Some(owner) = session.owner {
-                    targets
-                        .entry(owner.node)
-                        .or_default()
-                        .push(crate::fast::Target {
-                            epoch: session.epoch,
-                            qos: outgoing_qos(publish.qos, sub.qos, &self.config),
-                            identifier: sub.identifier,
-                        });
-                }
-            })
-            .ok()?;
-        (!durable).then(|| crate::fast::Route {
-            source: source.publisher.clone(),
-            matched,
-            targets,
-        })
-    }
-
     pub(crate) fn has_outbound(&self, lease: &Lease) -> bool {
         self.claimed_session(lease)
             .and_then(|s| s.inbox.as_ref())
@@ -1252,9 +1157,9 @@ impl State {
         crate::snapshot::encode(self)
     }
 
-    pub(crate) fn restore(&mut self, bytes: &[u8]) -> Result<Self, mqx_cluster::ClusterError> {
-        fn invalid(error: impl std::fmt::Display) -> mqx_cluster::ClusterError {
-            mqx_cluster::ClusterError::Restore(error.to_string())
+    pub(crate) fn restore(&mut self, bytes: &[u8]) -> Result<Self, crate::ClusterError> {
+        fn invalid(error: impl std::fmt::Display) -> crate::ClusterError {
+            crate::ClusterError::Restore(error.to_string())
         }
         let mut restored = crate::snapshot::decode(bytes)?;
         if !aws::compatible_namespace(restored.iot.as_deref(), self.startup_config.iot.as_ref()) {
@@ -1596,23 +1501,24 @@ impl State {
 
     pub(crate) fn node_event(
         &mut self,
-        event: mqx_cluster::NodeEvent,
+        index: u64,
+        node_id: u64,
+        down: bool,
         app_time: Option<Duration>,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        self.applied = event.index;
-        let down = event.status == mqx_cluster::NodeStatus::Down;
-        if let Some(node) = self.nodes.get_mut(&event.node_id) {
+        self.applied = index;
+        if let Some(node) = self.nodes.get_mut(&node_id) {
             node.down = down;
         }
         if down {
             if let Some(now) = app_time.max(self.clock) {
-                self.lose_node(event.node_id, now, &mut effects);
+                self.lose_node(node_id, now, &mut effects);
             } else {
-                // Raft fenced the node; defer the MQTT deadlines and wills
+                // The database fenced the node; defer the MQTT deadlines and wills
                 // to the first committed clock. Keep this loss even if the
                 // node renews its lease or is removed before activation.
-                self.clock_pending_losses.insert(event.node_id);
+                self.clock_pending_losses.insert(node_id);
             }
         }
         effects
@@ -3811,23 +3717,10 @@ mod tests {
         let Reply::Claimed { lease, .. } = state.apply(claim).reply else {
             panic!("expected a pre-clock session");
         };
-        let event = mqx_cluster::NodeEvent {
-            index: 5,
-            node_id: owner.node,
-            status: mqx_cluster::NodeStatus::Down,
-            occurred_at: seconds(10_000),
-        };
-        assert!(state.node_event(event, None).is_empty());
+        assert!(state.node_event(5, owner.node, true, None).is_empty());
         assert!(state.nodes[&owner.node].down);
         assert_eq!(state.next_expiry(), None);
-        state.node_event(
-            mqx_cluster::NodeEvent {
-                index: 6,
-                status: mqx_cluster::NodeStatus::Alive,
-                ..event
-            },
-            Some(event.occurred_at),
-        );
+        state.node_event(6, owner.node, false, Some(seconds(10_000)));
         state.remove_retired_storage_pressure(&BTreeSet::from([owner.node]));
 
         let mut restored = State::new(config);
@@ -3874,15 +3767,7 @@ mod tests {
         assert!(state.remove_retired_storage_pressure(&BTreeSet::from([owner.node])));
         assert!(state.incarnation(owner.node).is_none());
         let time = Duration::from_secs(10);
-        let effects = state.node_event(
-            mqx_cluster::NodeEvent {
-                index: 1,
-                node_id: owner.node,
-                status: mqx_cluster::NodeStatus::Down,
-                occurred_at: time,
-            },
-            Some(time),
-        );
+        let effects = state.node_event(1, owner.node, true, Some(time));
         assert!(effects.contains(&Effect::Takeover(lease.epoch)));
         assert!(!state.nodes.contains_key(&owner.node));
         assert_eq!(
@@ -3937,12 +3822,6 @@ mod tests {
         restored.restore(&state.snapshot()).unwrap();
         assert_eq!(restored.active_nodes, state.active_nodes);
         assert_eq!(restored.active_users, state.active_users);
-        let event = mqx_cluster::NodeEvent {
-            index: 1,
-            node_id: old.node,
-            status: mqx_cluster::NodeStatus::Down,
-            occurred_at: Duration::ZERO,
-        };
         for broker in [&mut state, &mut restored] {
             assert_eq!(
                 broker
@@ -3952,7 +3831,7 @@ mod tests {
                 [("a", a.epoch), ("z", z.epoch)]
             );
             assert_eq!(
-                broker.node_event(event, Some(Duration::ZERO)),
+                broker.node_event(1, old.node, true, Some(Duration::ZERO)),
                 [Effect::Takeover(a.epoch), Effect::Takeover(z.epoch)]
             );
             assert!(!broker.active_nodes.contains_key(&old.node));
@@ -4156,7 +4035,7 @@ mod tests {
     }
 
     #[test]
-    fn raft_restore_rebuilds_queue_expiry_without_replacing_the_saved_tick() {
+    fn database_restore_rebuilds_queue_expiry_without_replacing_the_saved_tick() {
         let config = Arc::new(BrokerConfig::default());
         let mut state = State::new(config.clone());
         for id in ["idle", "inbox", "pending"] {
@@ -4222,7 +4101,7 @@ mod tests {
     }
 
     #[test]
-    fn raft_snapshot_preserves_base_publications_across_fanout() {
+    fn database_snapshot_preserves_base_publications_across_fanout() {
         const FANOUT: usize = 16;
         const PAYLOAD: usize = 16 * 1024;
         let config = Arc::new(BrokerConfig::default());
@@ -5311,15 +5190,7 @@ mod tests {
         let id: Arc<str> = Arc::from("offline");
         state.apply(make_claim(first, [3; 16], id.clone(), false, None));
         let time = Duration::from_secs(50);
-        state.node_event(
-            mqx_cluster::NodeEvent {
-                index: 5,
-                node_id: 1,
-                status: mqx_cluster::NodeStatus::Down,
-                occurred_at: time,
-            },
-            Some(time),
-        );
+        state.node_event(5, 1, true, Some(time));
         assert_eq!(state.next_expiry(), Some(Duration::from_secs(60)));
         state.apply(Command::Boot {
             owner: successor,
@@ -5378,11 +5249,6 @@ mod tests {
             payload: Bytes::from_static(b"ab"),
         };
         let old_snapshot = state.snapshot();
-        assert!(
-            state
-                .fast_route(owner, &lease, &packet, false, Duration::ZERO)
-                .is_some()
-        );
 
         let limits = ReloadableLimits {
             message_size_limit: 1,
@@ -5400,11 +5266,6 @@ mod tests {
         for replica in [&mut state, &mut restored] {
             assert_eq!(replica.config().reloadable_limits(), limits);
             assert_eq!(replica.config().max_packet_size, 1024);
-            assert!(
-                replica
-                    .fast_route(owner, &lease, &packet, false, Duration::ZERO)
-                    .is_none()
-            );
             assert_eq!(
                 replica
                     .apply(Command::Act(
@@ -5422,11 +5283,7 @@ mod tests {
         }
 
         restored.restore(&old_snapshot).unwrap();
-        assert!(
-            restored
-                .fast_route(owner, &lease, &packet, false, Duration::ZERO)
-                .is_some()
-        );
+        assert_eq!(restored.config().message_size_limit, 0);
         assert_eq!(
             restored.config().clientid_prefixes.as_deref(),
             Some("startup-")

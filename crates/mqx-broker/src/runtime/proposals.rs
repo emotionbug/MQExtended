@@ -1,10 +1,9 @@
 use std::sync::{Arc, Weak};
 
-use mqx_cluster::ClusterError;
+use crate::ClusterError;
 use tokio::{
     sync::{mpsc, oneshot},
-    task::JoinSet,
-    time::{Duration, Instant, sleep_until},
+    time::Instant,
 };
 
 use crate::{
@@ -14,12 +13,9 @@ use crate::{
 
 use super::{Inner, Log};
 
-// Leave room for MessagePack framing and Raft entry overhead. A single
-// larger mutation uses the cluster's existing admission behavior unchanged.
+// Reserve space for MessagePack framing when grouping writes.
 const INPUT_BUDGET: usize = 1536 * 1024;
 const MAX_GROUPS: usize = 128;
-const MAX_IN_FLIGHT_GROUPS: usize = 64;
-const MAX_COALESCE_WAIT: Duration = Duration::from_millis(1);
 const ENVELOPE: usize = 64 * 1024;
 
 pub(super) struct Limits {
@@ -175,25 +171,11 @@ impl Proposal {
 
 pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposal>) {
     let mut next = None;
-    let mut in_flight = JoinSet::new();
     loop {
-        while let Some(result) = in_flight.try_join_next() {
-            result.expect("broker proposal task panicked");
-        }
-        if in_flight.len() >= MAX_IN_FLIGHT_GROUPS {
-            in_flight
-                .join_next()
-                .await
-                .unwrap()
-                .expect("broker proposal task panicked");
-        }
         let Some(first) = (match next.take() {
             Some(next) => Some(next),
             None => requests.recv().await,
         }) else {
-            while let Some(result) = in_flight.join_next().await {
-                result.expect("broker proposal task panicked");
-            }
             return;
         };
         let Some(inner) = inner.upgrade() else {
@@ -204,45 +186,15 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
         };
         let limits = &log.batch_limits;
         let eager = first.can_pipeline();
-        if !eager {
-            // Drain before collecting a control batch, not after. Claims and
-            // subscriptions arriving during a WAL sync can then share the
-            // same replicated entry and visibility fence, in FIFO order.
-            while let Some(result) = in_flight.join_next().await {
-                result.expect("broker proposal task panicked");
-            }
-            if requests.is_empty() {
-                tokio::task::yield_now().await;
-            }
+        if !eager && requests.is_empty() {
+            tokio::task::yield_now().await;
         }
         let (mut input, mut output) = first.cost();
         let mut group = Vec::with_capacity(1 + requests.len().min(MAX_GROUPS - 1));
         group.push(first);
-        // Send immediately while the pipeline is empty or has a single group.
-        // If commits fall behind, fill the next group as they run instead of
-        // feeding the same WAL a separate sparse entry for every socket.
-        // Never hold an unrelated socket for the duration of a stalled fsync.
-        // A full group or a control barrier still dispatches immediately.
-        let mut deadline = None;
         while group.len() < MAX_GROUPS && input < limits.input && output < limits.reply {
-            let request = match requests.try_recv() {
-                Ok(request) => request,
-                Err(mpsc::error::TryRecvError::Empty) if eager && in_flight.len() >= 2 => {
-                    let until = *deadline.get_or_insert_with(|| Instant::now() + MAX_COALESCE_WAIT);
-                    tokio::select! {
-                        biased;
-                        done = in_flight.join_next() => {
-                            done.unwrap().expect("broker proposal task panicked");
-                            continue;
-                        }
-                        _ = sleep_until(until) => break,
-                        request = requests.recv() => match request {
-                            Some(request) => request,
-                            None => break,
-                        }
-                    }
-                }
-                Err(_) => break,
+            let Ok(request) = requests.try_recv() else {
+                break;
             };
             let (more_input, more_output) = request.cost();
             if request.can_pipeline() != eager
@@ -256,18 +208,8 @@ pub(super) async fn run(inner: Weak<Inner>, mut requests: mpsc::Receiver<Proposa
             output += more_output;
             group.push(request);
         }
-        // Only independent sockets can have data-plane groups in flight.
-        // An oversized mutation must still wait for all earlier submissions.
-        // PostgreSQL uses one session per broker. While it commits, leave
-        // independent operations here so the next transaction can group them.
-        if eager && input <= limits.input && log.cluster.raft().is_some() {
-            in_flight.spawn(submit(inner, group, true));
-        } else {
-            while let Some(result) = in_flight.join_next().await {
-                result.expect("broker proposal task panicked");
-            }
-            submit(inner, group, eager).await;
-        }
+        // One transaction at a time; group requests arriving during the commit.
+        submit(inner, group, eager).await;
     }
 }
 

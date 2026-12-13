@@ -84,7 +84,7 @@ fn listen_address() -> SocketAddr {
 
 fn config(address: SocketAddr, overrides: Value) -> Value {
     let mut config = json!({
-        "user":"root", "listeners":[{"port":address.port(),"host":"127.0.0.1"}],
+        "standalone":true,"user":"root", "listeners":[{"port":address.port(),"host":"127.0.0.1"}],
         "allow_anonymous":true,"sys_interval":0,
     });
     config
@@ -311,10 +311,10 @@ async fn occupied_mqtt_listener_uses_the_reference_startup_exit_code() {
     // certificate cannot be loaded or the host does not resolve.
     fs::write(dir.path().join("junk.pem"), "junk\n").unwrap();
     for config in [
-        json!({"user":"root","listeners":[{
+        json!({"standalone":true,"user":"root","listeners":[{
             "port":listen_address().port(),"host":"127.0.0.1","certfile":"junk.pem","keyfile":"junk.pem",
         }]}),
-        json!({"user":"root","listeners":[{"port":1888,"host":"no.such.host.invalid"}]}),
+        json!({"standalone":true,"user":"root","listeners":[{"port":1888,"host":"no.such.host.invalid"}]}),
     ] {
         fs::write(dir.path().join("broker.json"), config.to_string()).unwrap();
         let output = timeout(
@@ -335,7 +335,7 @@ async fn config_check_does_not_daemonize_or_create_pid_and_log_files() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("broker.json"),
-        r#"{"pid_file":"broker.pid","log_dest":[{"file":"broker.log"}],"log_timestamp":false}"#,
+        r#"{"standalone":true,"pid_file":"broker.pid","log_dest":[{"file":"broker.log"}],"log_timestamp":false}"#,
     )
     .unwrap();
     let output = command(BIN, dir.path())
@@ -590,7 +590,7 @@ async fn root_only_identity_mapping_and_privilege_drop_order() {
     let socket_file = run.join("mqtt.sock");
     let log_file = run.join("broker.log");
     let mut config = json!({
-        "user":ABSENT,"listeners":[{"port":0,"unix_socket_path":"run/mqtt.sock"}],
+        "standalone":true,"user":ABSENT,"listeners":[{"port":0,"unix_socket_path":"run/mqtt.sock"}],
         "allow_anonymous":true,"pid_file":"run/broker.pid","sys_interval":0,"log_timestamp":false,
     });
     fs::write(&path, config.to_string()).unwrap();
@@ -1075,7 +1075,7 @@ async fn refused_connect_logs_match_the_reference() {
     )
     .unwrap();
     fs::write(dir.path().join("broker.json"), json!({
-        "listeners":[{"port":address.port(),"host":"127.0.0.1"}],"allow_anonymous":false,"password_file":"passwords",
+        "standalone":true,"listeners":[{"port":address.port(),"host":"127.0.0.1"}],"allow_anonymous":false,"password_file":"passwords",
         "clientid_prefixes":"pfx-","allow_zero_length_clientid":false,"message_size_limit":10,
     }).to_string()).unwrap();
     let login = Some(("pfx-user", "secret"));
@@ -1173,7 +1173,7 @@ async fn tls_client_negotiation_logs_match_the_reference() {
     )
     .unwrap();
     fs::write(dir.path().join("broker.json"), json!({
-        "listeners":[{"port":address.port(),"host":"127.0.0.1","certfile":"server.crt","keyfile":"server.key"}],
+        "standalone":true,"listeners":[{"port":address.port(),"host":"127.0.0.1","certfile":"server.crt","keyfile":"server.key"}],
         "allow_anonymous":true,"connection_messages":false,
     }).to_string()).unwrap();
     let mut transcripts = Vec::new();

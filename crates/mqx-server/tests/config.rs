@@ -1,8 +1,5 @@
 use std::{fs, path::Path, time::Duration};
 
-use mqx_cluster::{
-    ClusterSecurity, DEFAULT_MAX_SNAPSHOT_SIZE, MAX_SNAPSHOT_SIZE, MAX_STORAGE_RESERVE,
-};
 use mqx_server::{
     ListenerProtocol, LogDestination, LogType, ProxyProtocol, ServerConfig, parse_command_line_port,
 };
@@ -85,7 +82,7 @@ fn json_requires_an_object_typed_values_and_unique_known_keys() {
         r#"{"listeners":[{"port":"1888"}]}"#,
         r#"{"listeners":[{"port":1888,"accept_protocol_versions":["3"]}]}"#,
         r#"{"plugins":[{"path":"mosquitto_dynamic_security.so","options":{"config_file":"a","config_file":"b"}}]}"#,
-        r#"{"cluster":{"node_id":2,"bind":"127.0.0.1:9002","data_dir":"raft","insecure_plaintext":true,"peers":{"2":"127.0.0.1:9002","2":"127.0.0.1:9003"}}}"#,
+        r#"{"cluster":{}}"#,
     ] {
         assert!(ServerConfig::parse(input).is_err(), "{input:?}");
     }
@@ -95,7 +92,7 @@ fn json_requires_an_object_typed_values_and_unique_known_keys() {
 fn storage_kms_optional_fields_must_be_omitted_not_null() {
     let dir = tempfile::tempdir().unwrap();
     let valid = json!({
-        "persistence": true,
+        "standalone":true, "persistence": true,
         "storage_kms": {
             "region": "us-east-1",
             "key_arn": "arn:aws:kms:us-east-1:123456789012:key/01234567-89ab-cdef-0123-456789abcdef",
@@ -556,7 +553,7 @@ fn persistence_paths_preserve_spaces_and_autosave_settings() {
     assert!(!default.autosave_on_changes);
     assert_eq!(default.mosquitto_path(), Path::new("mosquitto.db"));
     let config = parse(&json!({
-        "persistence":true,"persistence_location":"/path name","persistence_file":"custom.db",
+        "standalone":true,"persistence":true,"persistence_location":"/path name","persistence_file":"custom.db",
         "autosave_interval":-1,"autosave_on_changes":true,
     }))
     .persistence;
@@ -566,7 +563,7 @@ fn persistence_paths_preserve_spaces_and_autosave_settings() {
     assert!(config.autosave_on_changes);
     assert!(!parse(&json!({"persistence":false})).persistence.enabled);
     assert!(
-        parse(&json!({"retained_persistence":true}))
+        parse(&json!({"standalone":true,"retained_persistence":true}))
             .persistence
             .enabled
     );
@@ -652,11 +649,11 @@ fn shared_database_rejects_mixed_authorities_and_ambiguous_ownership() {
     assert_eq!(parsed.shared_database.unwrap().node_id, 2);
     assert!(!parsed.auto_recover);
     for (key, value) in [
-        ("cluster", cluster()["cluster"].clone()),
+        ("cluster", json!({"node_id":2})),
+        ("standalone", json!(true)),
         ("persistence", json!(true)),
         ("auto_recover", json!(true)),
         ("auto_recover_timeout", json!(1000)),
-        ("aws_iot_config", json!("aws.json")),
     ] {
         config[key] = value;
         reject(&config);
@@ -672,242 +669,31 @@ fn shared_database_rejects_mixed_authorities_and_ambiguous_ownership() {
     }
 }
 
-fn cluster() -> Value {
-    json!({"cluster":{
-        "node_id":u64::MAX, "bind":"[::]:9001", "data_dir":"raft storage",
-        "peers":{"2":"192.0.2.2:9002","18446744073709551615":"[::1]:9001"},
-    }})
-}
-
-fn cluster_tls(overrides: Value) -> Value {
-    let mut config = cluster();
-    config["cluster"]["cafile"] = json!("secrets/cluster CA.pem");
-    config["cluster"]["certfile"] = json!("secrets/node.pem");
-    config["cluster"]["keyfile"] = json!("secrets/node.key");
-    config["cluster"]
-        .as_object_mut()
-        .unwrap()
-        .extend(overrides.as_object().unwrap().clone());
-    config
-}
-
 #[test]
-fn cluster_membership_and_default_deadlines_reach_the_raft_config() {
-    assert!(ServerConfig::default().cluster.is_none());
-    let config = parse(&cluster_tls(json!({}))).cluster.unwrap();
-    assert_eq!(config.node_id, u64::MAX);
-    assert_eq!(config.raft_addr, "[::]:9001".parse().unwrap());
-    assert_eq!(config.peers[&2], "192.0.2.2:9002".parse().unwrap());
-    assert_eq!(config.peers[&u64::MAX], "[::1]:9001".parse().unwrap());
-    assert_eq!(config.data_dir, Path::new("raft storage"));
-    let ClusterSecurity::Tls {
-        ca_file,
-        cert_file,
-        key_file,
-    } = config.security
-    else {
-        panic!("expected TLS")
-    };
-    assert_eq!(ca_file, Path::new("secrets/cluster CA.pem"));
-    assert_eq!(cert_file, Path::new("secrets/node.pem"));
-    assert_eq!(key_file, Path::new("secrets/node.key"));
-    assert_eq!(config.max_snapshot_size, DEFAULT_MAX_SNAPSHOT_SIZE);
-    assert_eq!(config.heartbeat_interval, Duration::from_millis(100));
-    assert_eq!(config.election_timeout_min, Duration::from_millis(400));
-    assert_eq!(config.election_timeout_max, Duration::from_millis(800));
-    assert_eq!(config.lease_interval, Duration::from_millis(1000));
-    assert_eq!(config.lease_timeout, Duration::from_millis(5000));
-    assert_eq!(config.request_timeout, Duration::from_millis(5000));
-    let custom = cluster_tls(json!({
-        "heartbeat_interval":150,"election_timeout":[360,700],"lease_interval":1700,"lease_timeout":4800,
-        "request_timeout":6900,"max_snapshot_size":123456,
-    }));
-    let config = parse(&custom).cluster.unwrap();
-    assert_eq!(config.heartbeat_interval, Duration::from_millis(150));
-    assert_eq!(config.election_timeout_min, Duration::from_millis(360));
-    assert_eq!(config.election_timeout_max, Duration::from_millis(700));
-    assert_eq!(config.lease_interval, Duration::from_millis(1700));
-    assert_eq!(config.lease_timeout, Duration::from_millis(4800));
-    assert_eq!(config.request_timeout, Duration::from_millis(6900));
-    assert_eq!(config.max_snapshot_size, 123456);
-}
-
-#[test]
-fn automatic_recovery_defaults_by_mode_and_validates_its_timeout() {
-    assert!(ServerConfig::default().auto_recover);
-    assert!(!parse(&json!({"auto_recover":false})).auto_recover);
-    let standalone = parse(&json!({"auto_recover_timeout":700}));
-    assert!(standalone.auto_recover);
-    assert_eq!(
-        standalone.auto_recover_timeout,
-        Some(Duration::from_millis(700))
-    );
-    let mut single = cluster_tls(json!({}));
-    single["cluster"]["peers"]
-        .as_object_mut()
-        .unwrap()
-        .remove("2");
-    for input in [single, cluster_tls(json!({}))] {
-        let config = parse(&input);
-        assert!(config.auto_recover);
-        assert!(config.cluster.unwrap().auto_recover);
-    }
-    let mut disabled = cluster_tls(json!({}));
-    disabled["auto_recover"] = json!(false);
-    assert!(!parse(&disabled).cluster.unwrap().auto_recover);
-    for extra_peer in [false, true] {
-        let mut input = cluster_tls(json!({}));
-        if extra_peer {
-            input["cluster"]["peers"]["3"] = json!("192.0.2.3:9003");
+fn database_is_default_and_never_falls_back_to_local_storage() {
+    assert!(ServerConfig::default().shared_database.is_some());
+    assert!(parse(&json!({"standalone":true})).shared_database.is_none());
+    reject(&json!({"persistence":true}));
+    for engine in ["postgresql", "mysql", "mariadb", "oracle"] {
+        let mut db = json!({"node_id":2,"engine":engine,"connection_file":"db"});
+        assert!(
+            parse(&json!({"shared_database":db}))
+                .shared_database
+                .is_some()
+        );
+        db["auth"] = json!("iam");
+        if engine == "oracle" {
+            reject(&json!({"shared_database":db}));
+        } else {
+            assert!(
+                parse(&json!({"shared_database":db}))
+                    .shared_database
+                    .is_some()
+            );
         }
-        input["auto_recover"] = json!(true);
-        input["auto_recover_timeout"] = json!(1200);
-        let cluster = parse(&input).cluster.unwrap();
-        assert!(cluster.auto_recover);
-        assert_eq!(
-            cluster.auto_recover_timeout,
-            Some(Duration::from_millis(1200))
-        );
     }
-    reject(&json!({"auto_recover":false,"auto_recover_timeout":700}));
+    reject(&json!({"shared_database":{"node_id":1,"connection_file":"db","engine":"sqlite"}}));
 }
-
-#[test]
-fn membership_generation_can_exclude_the_local_node_but_bootstrap_cannot() {
-    let mut input = cluster_tls(json!({
-        "node_id":1,"bind":"127.0.0.1:7001","data_dir":"node1",
-        "peers":{"2":"127.0.0.1:7002"},"membership_generation":17,
-    }));
-    let config = parse(&input);
-    assert!(!config.auto_recover);
-    let config = config.cluster.unwrap();
-    assert_eq!(config.membership_generation, 17);
-    assert!(!config.peers.contains_key(&1));
-    assert!(!config.auto_recover);
-    input["auto_recover"] = json!(true);
-    reject(&input);
-    let join = parse(&cluster_tls(json!({"join":true}))).cluster.unwrap();
-    assert!(join.join && join.auto_recover);
-}
-
-#[test]
-fn partial_or_conflicting_cluster_configuration_fails_at_startup() {
-    for options in [
-        json!({"lease_timeout":8000}),
-        json!({"node_id":0}),
-        json!({"node_id":2}),
-        json!({"node_id":2,"bind":"localhost:9002"}),
-        json!({"node_id":2,"bind":"[::]:0"}),
-        json!({"node_id":2,"bind":"127.0.0.1:9002"}),
-        json!({"node_id":2,"bind":"127.0.0.1:9002","data_dir":"state"}),
-        json!({"node_id":2,"bind":"127.0.0.1:9002","data_dir":"state","peers":{"3":"127.0.0.1:9003"}}),
-        json!({"peers":{"0":"[::1]:9002"}}),
-        json!({"peers":{"2":"0.0.0.0:9002"}}),
-        json!({"election_timeout":[100]}),
-        json!({"request_timeout":0}),
-    ] {
-        reject(&json!({"cluster":options}));
-    }
-    for (key, value) in [
-        ("unknown", json!(1)),
-        ("state_format", json!(2)),
-        ("qos1_replay_batch", json!(true)),
-    ] {
-        let input = cluster_tls(json!({(key): value}));
-        assert_eq!(
-            ServerConfig::parse(&input.to_string())
-                .unwrap_err()
-                .to_string(),
-            format!("Error: Unknown configuration variable '{key}'. (at <config>, $.cluster)")
-        );
-    }
-    assert!(ServerConfig::parse(r#"{"cluster":{"node_id":18446744073709551616}}"#).is_err());
-    for options in [
-        json!({"peers":{"2":"192.0.2.2:9002","3":"192.0.2.2:9002","18446744073709551615":"[::1]:9001"}}),
-        json!({"lease_interval":5000}),
-        json!({"heartbeat_interval":400}),
-        json!({"election_timeout":[400,400]}),
-    ] {
-        reject(&cluster_tls(options));
-    }
-}
-
-#[test]
-fn cluster_section_can_span_the_main_file_and_an_included_file() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("01-node.json"),
-        r#"{"cluster":{"peers":{"1":"127.0.0.1:9001"},"insecure_plaintext":true}}"#,
-    )
-    .unwrap();
-    let config = parse(&json!({"cluster":{"node_id":1,"bind":"127.0.0.1:9001","data_dir":"raft"},"include_dir":dir.path()})).cluster.unwrap();
-    assert_eq!(config.peers[&1], config.raft_addr);
-    assert!(matches!(
-        config.security,
-        ClusterSecurity::InsecurePlaintext
-    ));
-}
-
-#[test]
-fn cluster_configuration_requires_explicit_transport_security() {
-    for options in [
-        json!({}),
-        json!({"insecure_plaintext":false}),
-        json!({"cafile":"ca.pem"}),
-        json!({"cafile":"ca.pem","insecure_plaintext":true}),
-        json!({"insecure_plaintext":true}),
-        json!({"insecure_plaintext":"yes"}),
-        json!({"bind":"0.0.0.0:9001","insecure_plaintext":true}),
-    ] {
-        let mut input = cluster();
-        input["cluster"]
-            .as_object_mut()
-            .unwrap()
-            .extend(options.as_object().unwrap().clone());
-        reject(&input);
-    }
-    reject(&cluster_tls(json!({"insecure_plaintext":true})));
-    let secure = parse(&cluster_tls(json!({"insecure_plaintext":false})));
-    assert!(matches!(
-        secure.cluster.unwrap().security,
-        ClusterSecurity::Tls { .. }
-    ));
-}
-
-#[test]
-fn snapshot_size_limit_matches_the_cluster_storage_bounds() {
-    for size in [
-        1,
-        64 * 1024 * 1024 + 1,
-        256 * 1024 * 1024 + 1,
-        MAX_SNAPSHOT_SIZE,
-    ] {
-        let input = cluster_tls(json!({"max_snapshot_size":size}));
-        assert_eq!(parse(&input).cluster.unwrap().max_snapshot_size, size);
-    }
-    for size in [0, MAX_SNAPSHOT_SIZE + 1] {
-        reject(&cluster_tls(json!({"max_snapshot_size":size})));
-    }
-}
-
-#[test]
-fn storage_reserve_is_automatic_unless_configured() {
-    assert_eq!(
-        parse(&cluster_tls(json!({})))
-            .cluster
-            .unwrap()
-            .storage_reserve,
-        None
-    );
-    for size in [0, 4096, MAX_STORAGE_RESERVE] {
-        let config = parse(&cluster_tls(json!({"storage_reserve":size})));
-        assert_eq!(config.cluster.unwrap().storage_reserve, Some(size));
-    }
-    for value in [json!(MAX_STORAGE_RESERVE + 1), json!(-1), json!("1G")] {
-        reject(&cluster_tls(json!({"storage_reserve":value})));
-    }
-}
-
 #[test]
 fn builtin_websockets_accept_libwebsockets_log_level_without_using_it() {
     let config = parse(

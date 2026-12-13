@@ -11,7 +11,7 @@ base64.workspace = true
 chrono = "0.4"
 hex = "0.4"
 http = "1"
-# Rule math runs on each Raft replica; use the same algorithms rather than the host C library.
+# Rule math runs on each broker; use the same algorithms rather than the host C library.
 libm = { version = "0.2.16", default-features = false }
 md-5 = "0.11"
 mqx-topic.workspace = true

@@ -21,8 +21,7 @@ const POLL: Duration = Duration::from_millis(20);
 const ANONYMOUS: &str = "allow_anonymous true\n";
 const PERSISTENT: &str = "allow_anonymous true\npersistence true\npersistence_file bridge.db\n";
 // Cluster-only scenarios don't need the reference broker's $SYS wakeup tick.
-// Keep the debug CONNECT diagnostic used by bridge_owner without enabling
-// synchronous Raft trace logging on the same disk as the test WALs.
+// Keep the CONNECT diagnostic used by bridge_owner.
 const CLUSTER_BRIDGE_PRELUDE: &str = "sys_interval 0\nlog_type error\nlog_type warning\n\
     log_type notice\nlog_type information\nlog_type debug\n";
 const VERSIONS: [Version; 2] = [Version::V311, Version::V5];

@@ -24,9 +24,12 @@ use tokio::{
     time::timeout,
 };
 
+use mqx_broker::SharedDatabaseConfig;
 mod cluster;
 mod external;
 mod iot_lifecycle;
+#[path = "support/postgres.rs"]
+mod test_database;
 
 const Q0: QoS = QoS::AtMostOnce;
 const Q1: QoS = QoS::AtLeastOnce;
@@ -1676,27 +1679,9 @@ async fn standalone_iot_snapshot_keeps_shadow_and_retained_state() {
 }
 
 #[tokio::test]
-async fn iot_commands_survive_raft_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    drop(socket);
-    let cluster = || {
-        let mut config = mqx_cluster::ClusterConfig::new(
-            1,
-            address,
-            [(1, address)].into_iter().collect(),
-            dir.path().to_path_buf(),
-            mqx_cluster::ClusterSecurity::InsecurePlaintext,
-        );
-        config.storage_reserve = Some(0);
-        config
-    };
-    let original = Broker::clustered(iot_config(), cluster()).await.unwrap();
-    original
-        .cluster_membership()
-        .unwrap()
-        .wait_serving()
+async fn iot_commands_survive_database_restart() {
+    let db = test_database::Postgres::new();
+    let original = Broker::shared_database(iot_config(), db.config(1), &[])
         .await
         .unwrap();
     let request = iot_request("CreateThing", &["things", "persisted"], b"{}");
@@ -1705,11 +1690,7 @@ async fn iot_commands_survive_raft_restart() {
     original.shutdown_cluster().await.unwrap();
     drop(original);
 
-    let restarted = Broker::clustered(iot_config(), cluster()).await.unwrap();
-    restarted
-        .cluster_membership()
-        .unwrap()
-        .wait_serving()
+    let restarted = Broker::shared_database(iot_config(), db.config(1), &[])
         .await
         .unwrap();
     let request = iot_request("DescribeThing", &["things", "persisted"], b"");

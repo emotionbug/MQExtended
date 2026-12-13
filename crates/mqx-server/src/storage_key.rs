@@ -14,9 +14,7 @@ fn exists(path: &Path) -> io::Result<bool> {
 }
 
 fn bootstrap_allowed(config: &ServerConfig, envelope: &Path) -> io::Result<bool> {
-    let store = if let Some(cluster) = &config.cluster {
-        cluster.data_dir.clone()
-    } else {
+    let store = {
         config
             .persistence
             .mosquitto_path()
@@ -44,9 +42,6 @@ fn bootstrap_allowed(config: &ServerConfig, envelope: &Path) -> io::Result<bool>
             io::ErrorKind::InvalidInput,
             "place the KMS envelope outside the storage directory",
         ));
-    }
-    if config.cluster.is_some() {
-        return Ok(fs::read_dir(store)?.next().transpose()?.is_none());
     }
     let legacy = config.persistence.mosquitto_path();
     let mut name = legacy.into_os_string();

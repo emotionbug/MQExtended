@@ -429,7 +429,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut deferred = None;
     let clustered = broker.is_clustered();
     // External WRITE errors must stop the stream at the rejected packet.
-    // Raw provisioning payloads must never enter a multiplexed Raft command.
+    // Raw provisioning payloads must never enter a journal entry.
     let pipeline_enabled = listener.security.3.is_none() && session.fleet_nonce.is_none();
     let mut authorizer_check = custom.then(Instant::now);
     let result = 'active: loop {
@@ -2081,7 +2081,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         .await
     }
 
-    // Continue consuming transport input while a mesh or Raft operation is
+    // Continue consuming transport input while a database operation is
     // outstanding. The next QoS 0/1 run can then enter the proposal lane as a
     // batch, without executing any subsequent MQTT packet out of order.
     async fn prefetch<T>(
@@ -2869,9 +2869,6 @@ mod tests {
 
     #[tokio::test]
     async fn durable_qos1_writes_a_reservation_before_the_previous_ack_finishes() {
-        use std::collections::BTreeMap;
-
-        use mqx_cluster::{ClusterConfig, ClusterSecurity};
         use mqx_codec::{PacketId, Publish};
         use tokio::{
             io::AsyncWriteExt,
@@ -2879,25 +2876,14 @@ mod tests {
             sync::oneshot,
         };
 
-        let storage = tempfile::tempdir().unwrap();
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut cluster = ClusterConfig::new(
-            1,
-            address,
-            BTreeMap::from([(1, address)]),
-            storage.path().join("node"),
-            ClusterSecurity::InsecurePlaintext,
-        );
-        cluster.storage_reserve = Some(0);
-        let broker = Broker::clustered(
+        let db = crate::test_database::Postgres::new();
+        let broker = Broker::shared_database(
             BrokerConfig {
                 max_inflight_messages: 3,
                 ..BrokerConfig::default()
             },
-            cluster,
+            db.config(1),
+            &[],
         )
         .await
         .unwrap();

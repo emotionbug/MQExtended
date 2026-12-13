@@ -2131,7 +2131,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_qos0_bytes_still_count_after_raft_and_standalone_restore() {
+    fn queued_qos0_bytes_still_count_after_database_and_standalone_restore() {
         let config = BrokerConfig {
             max_queued_bytes: 6,
             queue_qos0_messages: true,

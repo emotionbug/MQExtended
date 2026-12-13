@@ -59,9 +59,6 @@ enum Command {
         /// Parent directory for fresh broker state. Defaults to the working directory.
         #[arg(long, default_value = ".")]
         state_dir: PathBuf,
-        /// Separate existing state parents for cluster voters 1, 2 and 3.
-        #[arg(long, num_args = 3, value_names = ["NODE1", "NODE2", "NODE3"])]
-        voter_state_dirs: Vec<PathBuf>,
         /// Also run this earlier MQExtended executable, on fresh state.
         #[arg(long)]
         baseline_bin: Option<PathBuf>,
@@ -200,10 +197,8 @@ impl Traffic {
 
 #[derive(Serialize)]
 struct Report<'a> {
-    cluster_peer_transport: &'static str,
     broker_workers: usize,
     state_dir: &'a Path,
-    voter_state_dirs: [&'a Path; 3],
     results: &'a [Comparison],
 }
 
@@ -297,14 +292,12 @@ async fn run(command: Command) -> Result<(), Box<dyn error::Error>> {
             pattern,
             shape,
             state_dir,
-            voter_state_dirs,
             broker_workers,
             baseline_bin,
             json,
         } => {
             let options = ComparisonOptions {
                 state_dir,
-                voter_state_dirs,
                 broker_workers,
                 baseline_bin,
             };
@@ -314,10 +307,8 @@ async fn run(command: Command) -> Result<(), Box<dyn error::Error>> {
             };
             let results = compare(&options, &workloads).await?;
             let report = Report {
-                cluster_peer_transport: "mtls",
                 broker_workers,
                 state_dir: &options.state_dir,
-                voter_state_dirs: std::array::from_fn(|i| options.voter_state_dir(i)),
                 results: &results,
             };
             write_json(BufWriter::new(File::create(json)?), &report)?;

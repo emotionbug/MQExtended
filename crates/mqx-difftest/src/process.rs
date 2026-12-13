@@ -16,6 +16,9 @@ use socket2::{Domain, Socket, Type};
 use tempfile::TempDir;
 
 use crate::{BrokerConfig, BrokerKind, Client, Connection, Error, Reading, json_config};
+#[path = "../../test-support/postgres.rs"]
+mod postgres;
+use postgres::Postgres;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -60,7 +63,7 @@ pub enum ClusterReadiness {
     /// Wait for an accepted anonymous MQTT CONNECT on a separate listener.
     #[default]
     Mqtt,
-    /// Wait for the MQTT listeners and a common live Raft leader via HTTP.
+    /// Wait for the MQTT listeners and the DB readiness endpoint.
     /// Scope auth plugins to the scenario listeners so they do not policy-check
     /// the health request on the separate loopback HTTP API listener.
     HttpStatus,
@@ -187,29 +190,29 @@ struct BrokerProcess {
     dir: TempDir,
     addr: SocketAddr,
     readiness: Option<Readiness>,
-    /// 1-based node index, its cluster mesh and the password/ACL directives, kept
-    /// so that `write_config` can regenerate the native configuration for a reload.
+    /// Keep the node ID and database location unchanged across reloads.
     index: usize,
-    mesh: Vec<SocketAddr>,
+    database: Option<PathBuf>,
+    lease_release: Option<Instant>,
     prefix: String,
 }
 
 impl BrokerProcess {
     fn write_config(&self, kind: BrokerKind, conf: &str) -> Result<(), Error> {
-        kind.write_config(
-            self.dir.path(),
-            node_config(
-                self.addr,
-                &format!("{}{conf}", self.prefix),
-                self.index,
-                &self.mesh,
-                self.readiness.as_ref().map(|probe| match probe {
-                    Readiness::Mqtt(addr, _) => (*addr, ClusterReadiness::Mqtt),
-                    Readiness::HttpStatus(addr) => (*addr, ClusterReadiness::HttpStatus),
-                }),
-            )
-            .as_str(),
-        )?;
+        let text = node_config(
+            self.addr,
+            &format!("{}{conf}", self.prefix),
+            self.readiness.as_ref().map(|probe| match probe {
+                Readiness::Mqtt(addr, _) => (*addr, ClusterReadiness::Mqtt),
+                Readiness::HttpStatus(addr) => (*addr, ClusterReadiness::HttpStatus),
+            }),
+        );
+        if let Some(path) = self.database.as_deref() {
+            let json = crate::config::native_config(&text, Some((self.index, path)))?;
+            fs::write(self.dir.path().join(kind.config_filename()), json)?;
+        } else {
+            kind.write_config(self.dir.path(), &text)?;
+        }
         Ok(())
     }
 
@@ -323,9 +326,6 @@ impl BrokerProcess {
         }
     }
 
-    /// A node with `auto_recover` registers security only after the cluster
-    /// serves, and refuses MQTT clients until then. Wait for the endpoint a
-    /// readiness probe uses.
     fn wait_until_ready(
         &mut self,
         kind: BrokerKind,
@@ -428,6 +428,7 @@ pub(super) struct Brokers {
     nodes: Vec<BrokerProcess>,
     placement: Placement,
     // Drop after `nodes` so all child processes have been reaped first.
+    _database: Option<Postgres>,
     _cluster_slot: Option<ClusterSlot>,
 }
 
@@ -453,6 +454,7 @@ impl Brokers {
             check_index(index, size)?;
         }
         let cluster_slot = cluster.map(|_| ClusterSlot::acquire());
+        let database = cluster.map(|_| Postgres::start(Path::new("/tmp")));
         let dirs = (0..size)
             .map(|_| {
                 let dir = tempfile::tempdir()?;
@@ -463,9 +465,7 @@ impl Brokers {
         let startup = STARTUP_LOCK.lock().expect("broker startup lock poisoned");
         let cluster_ports = if cluster.is_some() { size } else { 0 };
         let listeners = reserve_ports(size)?;
-        let mesh = reserve_ports(cluster_ports)?;
         let mut readiness_listeners = reserve_ports(cluster_ports)?.into_iter();
-        let mesh_addrs = mesh.iter().map(|port| port.addr).collect::<Vec<_>>();
         let mut nodes = Vec::with_capacity(size);
         for (offset, ((dir, prefix), listener)) in dirs.into_iter().zip(listeners).enumerate() {
             let addr = listener.addr;
@@ -479,16 +479,14 @@ impl Brokers {
                 }),
                 _ => None,
             };
-            if cluster.is_some() {
-                fs::create_dir(dir.path().join("raft-data"))?;
-            }
             let node = BrokerProcess {
                 child: None,
                 dir,
                 addr,
                 readiness,
                 index: offset + 1,
-                mesh: mesh_addrs.clone(),
+                database: database.as_ref().map(Postgres::connection_file),
+                lease_release: None,
                 prefix,
             };
             node.write_config(kind, config.conf)?;
@@ -499,14 +497,17 @@ impl Brokers {
             bin,
             nodes: Vec::with_capacity(size),
             placement,
+            _database: database,
             _cluster_slot: cluster_slot,
         };
-        let mut mesh = mesh.into_iter();
         for (mut node, listener, readiness_listener) in nodes {
             drop(listener);
-            drop(mesh.next());
             drop(readiness_listener);
             node.spawn(&brokers.bin, kind)?;
+            // The first node completes any one-time Mosquitto import before other listeners open.
+            if cluster.is_some() && node.index == 1 {
+                node.wait_until_listening(kind, 1, Instant::now() + STARTUP_TIMEOUT)?;
+            }
             brokers.nodes.push(node);
         }
         let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -518,7 +519,6 @@ impl Brokers {
             node.wait_until_accepting(kind, offset + 1, deadline)?;
         }
         if cluster.is_some_and(|config| config.readiness == ClusterReadiness::HttpStatus) {
-            brokers.wait_for_leader(time_left(deadline))?;
             for (offset, node) in brokers.nodes.iter_mut().enumerate() {
                 node.wait_until_ready(kind, offset + 1, deadline)?;
             }
@@ -542,16 +542,6 @@ impl Brokers {
 
     pub(super) fn log(&self, index: usize) -> Result<String, Error> {
         Ok(self.nodes[check_index(index, self.nodes.len())?].log())
-    }
-
-    pub(super) fn cluster_data_dir(&self, index: usize) -> Result<PathBuf, Error> {
-        let node = &self.nodes[check_index(index, self.nodes.len())?];
-        if node.mesh.is_empty() {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidInput, "node is not clustered").into(),
-            );
-        }
-        Ok(node.dir.path().join("raft-data"))
     }
 
     #[cfg(unix)]
@@ -646,6 +636,10 @@ impl Brokers {
         }
         node.check_child(self.kind, index)?;
         node.kill()?;
+        if node.database.is_some() {
+            // SIGKILL cannot surrender the six-second database lease.
+            node.lease_release = Some(Instant::now() + Duration::from_secs(6));
+        }
         Ok(())
     }
 
@@ -654,6 +648,9 @@ impl Brokers {
         let node = &mut self.nodes[offset];
         if node.child.is_some() {
             return Err(Error::NodeRunning(index));
+        }
+        if let Some(release) = node.lease_release.take() {
+            thread::sleep(time_left(release));
         }
         let startup = STARTUP_LOCK.lock().expect("broker startup lock poisoned");
         node.spawn(&self.bin, self.kind)?;
@@ -665,39 +662,6 @@ impl Brokers {
             let _ = node.kill();
         }
         result
-    }
-
-    pub(super) fn wait_for_leader(&mut self, timeout: Duration) -> Result<usize, Error> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let mut observations = Vec::with_capacity(self.nodes.len());
-            for (offset, node) in self.nodes.iter_mut().enumerate() {
-                if node.child.is_some() {
-                    node.check_child(self.kind, offset + 1)?;
-                    observations.push(match node.readiness {
-                        Some(Readiness::HttpStatus(addr)) => probe_leader(addr, deadline),
-                        _ => observed_leader(&node.log()),
-                    });
-                }
-            }
-            if let Some(Some(leader)) = observations.first().copied()
-                && self.addr(leader).is_ok()
-                && observations.iter().all(|seen| *seen == Some(leader))
-            {
-                return Ok(leader);
-            }
-            if Instant::now() >= deadline {
-                let logs = self
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, node)| format!("node {}:\n{}", offset + 1, node.log()))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Err(Error::NoLeader { timeout, logs });
-            }
-            thread::sleep(POLL_INTERVAL.min(time_left(deadline)));
-        }
     }
 }
 
@@ -786,31 +750,9 @@ pub fn next_loopback_port() -> io::Result<u16> {
 fn node_config(
     listener: SocketAddr,
     common: &str,
-    index: usize,
-    mesh: &[SocketAddr],
     readiness: Option<(SocketAddr, ClusterReadiness)>,
 ) -> String {
     let mut conf = format!("listener {} 127.0.0.1\n{common}\n", listener.port());
-    if mesh.is_empty() {
-        return conf;
-    }
-    writeln!(
-        conf,
-        "cluster_node_id {index}\ncluster_bind {}",
-        mesh[index - 1]
-    )
-    .unwrap();
-    for (offset, addr) in mesh.iter().enumerate() {
-        writeln!(conf, "cluster_peer {} {addr}", offset + 1).unwrap();
-    }
-    // Use production election and lease settings unless a fault scenario
-    // explicitly needs shorter failure detection.
-    conf.push_str(concat!(
-        "cluster_data_dir raft-data\n",
-        // Parallel scenarios share one disk; a 1 GiB reserve per node would fill it.
-        "cluster_storage_reserve 0\n",
-        "cluster_insecure_plaintext true\n",
-    ));
     if let Some((addr, mode)) = readiness {
         // Keep the scenario listener's security intact on both probe modes.
         writeln!(
@@ -877,83 +819,4 @@ fn probe_status(addr: SocketAddr, deadline: Instant) -> Option<serde_json::Value
             None
         }
     })
-}
-
-fn probe_leader(addr: SocketAddr, deadline: Instant) -> Option<usize> {
-    let status = probe_status(addr, deadline)?;
-    let raft = &status["raft"];
-    if raft["running"].as_bool()? {
-        usize::try_from(raft["leader"].as_u64()?).ok()
-    } else {
-        None
-    }
-}
-
-fn observed_leader(log: &str) -> Option<usize> {
-    log.lines()
-        .rev()
-        .find(|line| line.contains("cluster raft leader"))?
-        .split_whitespace()
-        .find_map(|field| field.strip_prefix("leader_id=")?.parse().ok())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cluster_config_uses_distinct_listener_and_mesh_with_complete_membership() {
-        let mesh = ["127.0.0.1:4021", "127.0.0.1:4022", "127.0.0.1:4023"]
-            .map(|addr| addr.parse().unwrap());
-        for (offset, mqtt) in ["127.0.0.1:4011", "127.0.0.1:4012", "127.0.0.1:4013"]
-            .into_iter()
-            .enumerate()
-        {
-            let index = offset + 1;
-            assert_eq!(
-                node_config(
-                    mqtt.parse().unwrap(),
-                    "allow_anonymous false",
-                    index,
-                    &mesh,
-                    Some((
-                        SocketAddr::from(([127, 0, 0, 1], 4030 + index as u16)),
-                        ClusterReadiness::Mqtt,
-                    )),
-                ),
-                format!(
-                    concat!(
-                        "listener {} 127.0.0.1\n",
-                        "allow_anonymous false\n",
-                        "cluster_node_id {}\n",
-                        "cluster_bind {}\n",
-                        "cluster_peer 1 127.0.0.1:4021\n",
-                        "cluster_peer 2 127.0.0.1:4022\n",
-                        "cluster_peer 3 127.0.0.1:4023\n",
-                        "cluster_data_dir raft-data\n",
-                        "cluster_storage_reserve 0\n",
-                        "cluster_insecure_plaintext true\n",
-                        "listener {} 127.0.0.1\n",
-                        "listener_allow_anonymous true\n",
-                    ),
-                    4010 + index,
-                    index,
-                    mesh[offset],
-                    4030 + index,
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn leader_observation_uses_latest_event_not_an_older_leader() {
-        let log = concat!(
-            "123: cluster raft leader leader_id=2\n",
-            "124: connected sensor\n",
-            "125: cluster raft leader leader_id=3\n",
-            "126: disconnected sensor\n",
-        );
-        assert_eq!(observed_leader(log), Some(3));
-        assert_eq!(observed_leader("127: not a leader event leader_id=2"), None);
-    }
 }

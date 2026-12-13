@@ -363,12 +363,8 @@ fn responsible(inner: &Inner, target: VerdictTarget) -> bool {
         Log::Replicated(log) => {
             log.clock_anchor().is_some()
                 && (owner == Some(log.owner)
-                    || (log.cluster.leader() == Some(log.owner.node)
-                        && owner.is_none_or(|owner| {
-                            log.cluster
-                                .voter_status(owner.node)
-                                .is_none_or(|s| s == NodeStatus::Down)
-                        })))
+                    || (log.cluster.coordinator() == Some(log.owner.node)
+                        && owner.is_none_or(|owner| !log.cluster.alive(owner.node))))
         }
     }
 }
@@ -879,20 +875,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wal_replay_uses_startup_plugin_registration_and_redrives_parked_read() {
-        let storage = tempfile::tempdir().unwrap();
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut cluster = ClusterConfig::new(
-            1,
-            address,
-            BTreeMap::from([(1, address)]),
-            storage.path().join("node"),
-            mqx_cluster::ClusterSecurity::InsecurePlaintext,
-        );
-        cluster.storage_reserve = Some(0);
+    async fn journal_replay_uses_startup_plugin_registration_and_redrives_parked_read() {
+        let db = crate::test_database::Postgres::new();
+        let cluster = db.config(1);
         let reading = Arc::new(Notify::new());
         let security = |block_read| {
             SecurityHandle::default().with_external(
@@ -908,7 +893,7 @@ mod tests {
         let start = |handle| {
             let cluster = cluster.clone();
             async move {
-                Broker::clustered_with_security(BrokerConfig::default(), cluster, &[handle])
+                Broker::shared_database(BrokerConfig::default(), cluster, &[handle])
                     .await
                     .unwrap()
             }

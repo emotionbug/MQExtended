@@ -12,18 +12,16 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read},
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use mqx_bridge::BridgeConfig;
-use mqx_cluster::{ClusterConfig, ClusterSecurity, MAX_SNAPSHOT_SIZE, MAX_STORAGE_RESERVE};
 
 use json::{Json, Object, Unique, Value, exclusive, member, required};
 
-use crate::{ServerError, kubernetes::valid_dns_label};
+use crate::ServerError;
 
 const DEFAULT_PORT: u16 = 1883;
 pub(crate) const CMD_PORT_LIMIT: usize = 10;
@@ -55,11 +53,8 @@ pub struct ServerConfig {
     pub persistence: PersistenceConfig,
     pub storage_kms: Option<crate::storage_kms::Config>,
     pub aws_iot_config: Option<PathBuf>,
-    pub cluster: Option<ClusterConfig>,
     pub shared_database: Option<mqx_broker::SharedDatabaseConfig>,
-    pub cluster_kubernetes_rollout: Option<BTreeMap<u64, String>>,
     pub auto_recover: bool,
-    pub auto_recover_timeout: Option<Duration>,
     /// Parse-time operator notices, emitted after the logging destinations are configured.
     pub notices: Vec<String>,
 }
@@ -529,7 +524,7 @@ struct Parser {
     log_type_seen: bool,
     log_file_seen: bool,
     auto_recover_seen: bool,
-    cluster: Option<(PathBuf, ClusterSection)>,
+    standalone: Option<bool>,
 }
 
 impl Default for Parser {
@@ -557,11 +552,8 @@ impl Default for Parser {
                 persistence: PersistenceConfig::default(),
                 storage_kms: None,
                 aws_iot_config: None,
-                cluster: None,
                 shared_database: None,
-                cluster_kubernetes_rollout: None,
                 auto_recover: true,
-                auto_recover_timeout: None,
                 notices: Vec::new(),
             },
             plugin_references: Vec::new(),
@@ -575,7 +567,7 @@ impl Default for Parser {
             log_type_seen: false,
             log_file_seen: false,
             auto_recover_seen: false,
-            cluster: None,
+            standalone: None,
         }
     }
 }
@@ -594,90 +586,32 @@ impl Parser {
             }
         }
         drop(bridge_ids);
-        if let Some(db) = &self.config.shared_database {
-            if self.cluster.is_some()
-                || self.config.persistence.enabled
+        if self.standalone.unwrap_or(false) {
+            if self.config.shared_database.is_some() {
+                return Err(ServerError::Arguments(
+                    "standalone and shared_database cannot be combined.".into(),
+                ));
+            }
+            if self.config.storage_kms.is_some() && !self.config.persistence.enabled {
+                return Err(ServerError::Arguments(
+                    "storage_kms requires standalone persistence.".into(),
+                ));
+            }
+        } else {
+            if self.config.persistence.enabled
                 || self.config.storage_kms.is_some()
-                || self.config.aws_iot_config.is_some()
                 || self.auto_recover_seen
-                || self.config.auto_recover_timeout.is_some()
             {
                 return Err(ServerError::Arguments(
-                    "shared_database cannot be combined with cluster, standalone persistence, storage_kms, aws_iot_config or auto_recover settings.".into(),
+                    "persistence, storage_kms and auto_recover require standalone: true.".into(),
                 ));
             }
-            if db.node_id <= 0
-                || db.connection_file.as_os_str().is_empty()
-                || db
-                    .cafile
-                    .as_ref()
-                    .is_some_and(|path| path.as_os_str().is_empty())
-            {
-                return Err(ServerError::Arguments(
-                    "shared_database requires a positive node_id and nonempty file paths.".into(),
-                ));
-            }
+            self.config
+                .shared_database
+                .get_or_insert_with(Default::default)
+                .check_options()
+                .map_err(|error| ServerError::Arguments(error.to_string()))?;
             self.config.auto_recover = false;
-        }
-        if let Some((path, mut section)) = self.cluster.take() {
-            let rollout = section.kubernetes_rollout.take();
-            let mut cluster = section
-                .finish()
-                .map_err(|error| error.at_scope(&path, "$.cluster"))?;
-            if let Some(names) = rollout {
-                if names.len() != cluster.peers.len()
-                    || !cluster.peers.contains_key(&cluster.node_id)
-                {
-                    return Err(ParseError(
-                        "'kubernetes_rollout' requires one StatefulSet per configured voter, including this node.".into(),
-                    )
-                    .at_scope(&path, "$.cluster"));
-                }
-                self.config.cluster_kubernetes_rollout =
-                    Some(cluster.peers.keys().copied().zip(names).collect());
-            }
-            if !self.auto_recover_seen {
-                // A membership change can intentionally omit this node.
-                self.config.auto_recover = cluster.peers.contains_key(&cluster.node_id);
-            }
-            cluster.auto_recover = self.config.auto_recover;
-            cluster.auto_recover_timeout = self.config.auto_recover_timeout;
-            cluster
-                .validate_auto_recover()
-                .map_err(|error| ParseError(error.to_string()).at_scope(&path, "$.cluster"))?;
-            self.config.cluster = Some(cluster);
-            if self.config.persistence.enabled {
-                self.config.notices.push(
-                    "Ignoring standalone persistence in cluster mode; state is durable in Raft."
-                        .into(),
-                );
-            }
-        }
-        if self.config.storage_kms.is_some() {
-            match self.config.cluster.as_ref() {
-                Some(cluster) if cluster.auto_recover => {
-                    return Err(ServerError::Arguments(
-                        "storage_kms requires auto_recover false in cluster mode.".into(),
-                    ));
-                }
-                Some(_) if self.config.persistence.enabled => {
-                    return Err(ServerError::Arguments(
-                        "storage_kms does not import plaintext standalone persistence into Raft."
-                            .into(),
-                    ));
-                }
-                None if !self.config.persistence.enabled => {
-                    return Err(ServerError::Arguments(
-                        "storage_kms requires persistence or cluster storage.".into(),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        if !self.config.auto_recover && self.config.auto_recover_timeout.is_some() {
-            return Err(ServerError::Arguments(
-                "'auto_recover_timeout' requires 'auto_recover' to be true.".into(),
-            ));
         }
         // Mosquitto src/conf.c: config__check_bridges validates TLS file pairs
         // for every listener and config__check_proxy checks PROXY v2 separately.
@@ -899,14 +833,6 @@ impl Parser {
         exclusive(object, "packet_buffer_size", "websockets_headers_size").map_err(root)?;
         exclusive(object, "persistence", "retained_persistence").map_err(root)?;
 
-        if let Some(value) = member(object, "cluster") {
-            let (_, section) = self
-                .cluster
-                .get_or_insert_with(|| (path.into(), ClusterSection::default()));
-            section
-                .apply(value)
-                .map_err(|error| error.at_scope(path, "$.cluster"))?;
-        }
         if let Some(value) = member(object, "plugins") {
             self.root_plugins(value, path)?;
         }
@@ -1181,18 +1107,18 @@ impl Parser {
     fn global(&mut self, v: Value<'_>) -> ParseResult<()> {
         let name = v.name;
         match name {
-            "include_dir"
-            | "per_listener_settings"
-            | "listeners"
-            | "cluster"
-            | "plugins"
-            | "bridges" => (),
+            "include_dir" | "per_listener_settings" | "listeners" | "plugins" | "bridges" => (),
+            "standalone" => {
+                if self.standalone.replace(v.boolean()?).is_some() {
+                    return Err("Duplicate 'standalone'.".into());
+                }
+            }
             "shared_database" => {
                 if self.config.shared_database.is_some() {
                     return Err("Duplicate 'shared_database'.".into());
                 }
                 self.config.shared_database = Some(serde::Deserialize::deserialize(v.json)
-                    .map_err(|_| ParseError("Invalid shared_database object. Expected node_id, connection_file and optional cafile.".into()))?);
+                    .map_err(|_| ParseError("Invalid shared_database. Check engine, node_id, connection_file and authentication settings.".into()))?);
             }
             "storage_kms" => {
                 if self.config.storage_kms.is_some() {
@@ -1212,10 +1138,7 @@ impl Parser {
                 self.config.auto_recover = v.boolean()?;
                 self.auto_recover_seen = true;
             }
-            "auto_recover_timeout" if self.config.auto_recover_timeout.is_none() => {
-                self.config.auto_recover_timeout = Some(Duration::from_millis(v.positive()?));
-            }
-            "auto_recover" | "auto_recover_timeout" => {
+            "auto_recover" => {
                 return Err(format!("Duplicate '{name}' value in configuration.").into());
             }
             "allow_anonymous"
@@ -1498,243 +1421,6 @@ impl Parser {
             self.config.log.types.insert(kind);
         }
         Ok(())
-    }
-}
-
-#[derive(Default)]
-struct ClusterSection {
-    node_id: Option<u64>,
-    bind: Option<SocketAddr>,
-    peers: BTreeMap<u64, SocketAddr>,
-    join: Option<bool>,
-    membership_generation: Option<u64>,
-    kubernetes_rollout: Option<Vec<String>>,
-    data_dir: Option<PathBuf>,
-    heartbeat: Option<Duration>,
-    election: Option<(Duration, Duration)>,
-    lease_interval: Option<Duration>,
-    lease_timeout: Option<Duration>,
-    request_timeout: Option<Duration>,
-    cafile: Option<PathBuf>,
-    certfile: Option<PathBuf>,
-    keyfile: Option<PathBuf>,
-    insecure_plaintext: Option<bool>,
-    max_snapshot_size: Option<u64>,
-    storage_reserve: Option<u64>,
-}
-
-impl ClusterSection {
-    fn apply(&mut self, value: Value<'_>) -> ParseResult<()> {
-        fn address(value: Value<'_>) -> ParseResult<SocketAddr> {
-            let text = value.text()?;
-            text.parse::<SocketAddr>()
-                .ok()
-                .filter(|addr| addr.port() != 0)
-                .ok_or_else(|| invalid(value.name, text))
-        }
-
-        for (name, json) in value.object()? {
-            let v = Value::new(name, json);
-            let duration = || v.positive().map(Duration::from_millis);
-            match v.name {
-                "data_dir" | "cafile" | "certfile" | "keyfile" => {
-                    let field = match v.name {
-                        "data_dir" => &mut self.data_dir,
-                        "cafile" => &mut self.cafile,
-                        "certfile" => &mut self.certfile,
-                        _ => &mut self.keyfile,
-                    };
-                    *field = Some(v.unique_string(field.is_some())?.into());
-                }
-                "node_id" if self.node_id.is_none() => self.node_id = Some(v.positive()?),
-                "bind" if self.bind.is_none() => self.bind = Some(address(v)?),
-                "join" if self.join.is_none() => self.join = Some(v.boolean()?),
-                "membership_generation" if self.membership_generation.is_none() => {
-                    self.membership_generation = Some(v.unsigned()?);
-                }
-                "peers" => {
-                    for (key, json) in v.object()? {
-                        let id = key
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|&id| id > 0 && key.bytes().all(|byte| byte.is_ascii_digit()))
-                            .ok_or_else(|| invalid("peers node id", key))?;
-                        let addr = address(Value::new(key, json))?;
-                        if addr.ip().is_unspecified() {
-                            return Err(format!("'peers' address {addr} must be routable.").into());
-                        }
-                        if self.peers.contains_key(&id) {
-                            return Err(format!("Duplicate 'peers' node id {id}.").into());
-                        }
-                        if self.peers.values().any(|other| *other == addr) {
-                            return Err(format!("Duplicate 'peers' address {addr}.").into());
-                        }
-                        self.peers.insert(id, addr);
-                    }
-                }
-                "kubernetes_rollout" if self.kubernetes_rollout.is_none() => {
-                    let mut unique = BTreeSet::new();
-                    let names = v
-                        .array()?
-                        .iter()
-                        .map(|json| {
-                            let text = Value::new(name, json).text()?;
-                            // Leave room for the "-0" Pod suffix.
-                            if !valid_dns_label(text, 61) || !unique.insert(text) {
-                                return Err(invalid(name, text));
-                            }
-                            Ok(text.to_owned())
-                        })
-                        .collect::<ParseResult<Vec<_>>>()?;
-                    if names.is_empty() {
-                        return Err(empty(name));
-                    }
-                    self.kubernetes_rollout = Some(names);
-                }
-                "heartbeat_interval" if self.heartbeat.is_none() => {
-                    self.heartbeat = Some(duration()?)
-                }
-                "election_timeout" if self.election.is_none() => {
-                    let [min, max] = v.array()? else {
-                        return Err(
-                            "'election_timeout' requires [minimum, maximum] in milliseconds."
-                                .into(),
-                        );
-                    };
-                    self.election = Some((
-                        Duration::from_millis(Value::new(name, min).positive()?),
-                        Duration::from_millis(Value::new(name, max).positive()?),
-                    ));
-                }
-                "lease_interval" if self.lease_interval.is_none() => {
-                    self.lease_interval = Some(duration()?)
-                }
-                "lease_timeout" if self.lease_timeout.is_none() => {
-                    self.lease_timeout = Some(duration()?)
-                }
-                "request_timeout" if self.request_timeout.is_none() => {
-                    self.request_timeout = Some(duration()?)
-                }
-                "insecure_plaintext" if self.insecure_plaintext.is_none() => {
-                    self.insecure_plaintext = Some(v.boolean()?)
-                }
-                "max_snapshot_size" if self.max_snapshot_size.is_none() => {
-                    let size = v.positive()?;
-                    if size > MAX_SNAPSHOT_SIZE {
-                        return Err(format!(
-                            "'{name}' must be between 1 and {MAX_SNAPSHOT_SIZE} bytes."
-                        )
-                        .into());
-                    }
-                    self.max_snapshot_size = Some(size);
-                }
-                "storage_reserve" if self.storage_reserve.is_none() => {
-                    let size = v.unsigned()?;
-                    if size > MAX_STORAGE_RESERVE {
-                        return Err(format!(
-                            "'{name}' must be between 0 and {MAX_STORAGE_RESERVE} bytes."
-                        )
-                        .into());
-                    }
-                    self.storage_reserve = Some(size);
-                }
-                "node_id"
-                | "bind"
-                | "join"
-                | "membership_generation"
-                | "kubernetes_rollout"
-                | "heartbeat_interval"
-                | "election_timeout"
-                | "lease_interval"
-                | "lease_timeout"
-                | "request_timeout"
-                | "insecure_plaintext"
-                | "max_snapshot_size"
-                | "storage_reserve" => {
-                    return Err(format!("Duplicate '{name}' value in configuration.").into());
-                }
-                _ => return Err(format!("Unknown configuration variable '{name}'.").into()),
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> ParseResult<ClusterConfig> {
-        let requires = |option| ParseError(format!("Cluster configuration requires '{option}'."));
-        let id = self.node_id.ok_or_else(|| requires("node_id"))?;
-        let bind = self.bind.ok_or_else(|| requires("bind"))?;
-        let data_dir = self.data_dir.ok_or_else(|| requires("data_dir"))?;
-        let join = self.join.unwrap_or(false);
-        let generation = self.membership_generation.unwrap_or(0);
-        if (join || generation == 0) && !self.peers.contains_key(&id) {
-            return Err(
-                format!("Cluster configuration requires a 'peers' entry for node {id}.").into(),
-            );
-        }
-        if self.peers.is_empty() || (join && self.peers.len() < 2) {
-            return Err("Cluster configuration requires peers, including an existing seed when 'join' is true.".into());
-        }
-        let allow_plaintext = self.insecure_plaintext == Some(true);
-        let security = match (self.cafile, self.certfile, self.keyfile) {
-            (Some(_), Some(_), Some(_)) if allow_plaintext => {
-                return Err(
-                    "'insecure_plaintext' cannot be enabled with cluster TLS files.".into(),
-                );
-            }
-            (Some(ca_file), Some(cert_file), Some(key_file)) => ClusterSecurity::Tls {
-                ca_file,
-                cert_file,
-                key_file,
-            },
-            (None, None, None) if allow_plaintext => {
-                // A plaintext opt-in is not an opt-in to exposing it on every interface.
-                if bind.ip().to_canonical().is_unspecified() {
-                    return Err("A wildcard 'bind' requires cluster TLS.".into());
-                }
-                ClusterSecurity::InsecurePlaintext
-            }
-            (None, None, None) => {
-                return Err("Cluster transport requires 'cafile', 'certfile', and 'keyfile'. Use peer certificates with Common Name mqx-node-<id>, or explicitly set 'insecure_plaintext' to true on an isolated network.".into());
-            }
-            _ => {
-                return Err(
-                    "Cluster TLS requires 'cafile', 'certfile', and 'keyfile' together.".into(),
-                );
-            }
-        };
-        let mut config = ClusterConfig::new(id, bind, self.peers, data_dir, security);
-        config.join = join;
-        config.membership_generation = generation;
-        if let Some(interval) = self.heartbeat {
-            config.heartbeat_interval = interval;
-        }
-        if let Some((min, max)) = self.election {
-            config.election_timeout_min = min;
-            config.election_timeout_max = max;
-        }
-        if config.election_timeout_min >= config.election_timeout_max {
-            return Err("'election_timeout' minimum must be less than its maximum.".into());
-        }
-        if config.election_timeout_min <= config.heartbeat_interval {
-            return Err("'election_timeout' minimum must exceed 'heartbeat_interval'.".into());
-        }
-        if let Some(interval) = self.lease_interval {
-            config.lease_interval = interval;
-        }
-        if let Some(timeout) = self.lease_timeout {
-            config.lease_timeout = timeout;
-        }
-        if config.lease_timeout <= config.lease_interval {
-            return Err("'lease_timeout' must exceed 'lease_interval'.".into());
-        }
-        if let Some(timeout) = self.request_timeout {
-            config.request_timeout = timeout;
-        }
-        if let Some(size) = self.max_snapshot_size {
-            config.max_snapshot_size = size;
-        }
-        config.storage_reserve = self.storage_reserve;
-        Ok(config)
     }
 }
 
