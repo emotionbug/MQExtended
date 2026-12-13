@@ -949,7 +949,10 @@ impl Worker {
     async fn apply(&mut self, index: i64, entry: Entry) -> ResultDb<Option<Applied>> {
         let mut restore = Vec::new();
         if let Entry::Command(command) = &entry {
-            let plan = self.view.machine.read().unwrap().state.plan_reads(command);
+            let plan = {
+                let machine = self.view.machine.read().unwrap();
+                machine.state.plan_reads(command, machine.owner)
+            };
             if !plan.clients.is_empty() || !plan.messages.is_empty() {
                 restore = self.load_demand(plan).await?;
             }

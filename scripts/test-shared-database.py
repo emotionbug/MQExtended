@@ -481,6 +481,36 @@ def journal_pressure(root):
             publish(pub, b'after', b'can write')
 
 
+def wildcard_budget(root):
+    limits = dict(max_inflight_messages=1, max_queued_messages=2,
+                  global_max_queued_bytes=20, sys_interval=0)
+    values = (b'12345', b'0123456789', b'abc', b'too big', b'd', b'e')
+    with postgres(root):
+        with server(root, 1, **limits) as (a, _), connect(a, b'source', clean=True) as pub:
+            for index, payload in enumerate(values):
+                publish(pub, f'budget/{index}'.encode(), payload, retain=True)
+        with server(root, 1, **limits) as (a, owner), server(root, 2, **limits) as (b, peer):
+            with connect(a, b'clean', clean=True) as transient:
+                subscribe(transient, b'budget/4')
+                receive(transient, b'budget/4', values[4], retained=True)
+                ping(transient)
+                with connect(b, b'barrier', clean=True) as barrier:
+                    ping(barrier)
+                assert metric(owner, 'mqx_db_demand_rows_total') == 1
+                assert metric(peer, 'mqx_db_demand_rows_total') == 0
+            with connect(a, b'limited') as sub:
+                subscribe(sub, b'budget/#')
+                # One in flight plus three queued. A large value fails the
+                # remaining global budget, but a later small value fits.
+                assert metric(owner, 'mqx_db_demand_rows_total') == 5
+                for index in (0, 1, 2, 4):
+                    receive(sub, f'budget/{index}'.encode(), values[index], retained=True)
+                ping(sub)
+                with connect(b, b'barrier', clean=True) as barrier:
+                    ping(barrier)
+                assert metric(peer, 'mqx_db_demand_rows_total') == 4
+
+
 def churn(root):
     with postgres(root):
         cfg = dict(global_max_retained_messages=16, global_max_retained_bytes=512,
@@ -638,6 +668,8 @@ if __name__ == '__main__':
     if ENGINE == 'postgresql':
         with tempfile.TemporaryDirectory(prefix='mqxschema-', dir='/tmp') as directory:
             schema_lifecycle(Path(directory))
+        with tempfile.TemporaryDirectory(prefix='mqxwild-', dir='/tmp') as directory:
+            wildcard_budget(Path(directory))
         with tempfile.TemporaryDirectory(prefix='mqxchurn-', dir='/tmp') as directory:
             churn(Path(directory))
         with tempfile.TemporaryDirectory(prefix='mqxpressure-', dir='/tmp') as directory:

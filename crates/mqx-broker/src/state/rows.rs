@@ -295,7 +295,7 @@ impl State {
         self.retained.swap_body(value)
     }
 
-    pub(crate) fn plan_reads(&self, command: &Command) -> Reads {
+    pub(crate) fn plan_reads(&self, command: &Command, local: Owner) -> Reads {
         let mut reads = Reads::default();
         let mut claim = |request: &Claim| {
             let id = &request.publisher.id;
@@ -325,6 +325,24 @@ impl State {
             }
             let root = !reset && current.is_some_and(|s| s.internal_bridge.is_none());
             let acl = self.acl_at(VerdictContext::new(*now));
+            // Later commands can change the lease, ACL pins, filters and
+            // quotas. Only spend a budget when the current view is exact.
+            let stable = current.filter(|s| first && !reset && s.publisher.external.is_none());
+            let direct = stable.filter(|s| s.internal_bridge.is_none() && s.pending.is_empty());
+            let mut reserve = direct.and_then(|s| {
+                s.inbox
+                    .as_ref()
+                    .map(|inbox| inbox.replay_admission(s.max_qos, &self.config))
+            });
+            let mut remote = direct.is_some_and(|s| s.inbox.is_none() && s.owner != Some(local));
+            let check_sources =
+                self.config.check_retain_source && self.retained.has_external_source();
+            if remote && !check_sources {
+                return;
+            }
+            let (mut messages, mut bytes) = (self.queue_expiry.messages, self.queue_expiry.bytes);
+            let mut added = BTreeSet::new();
+            let mut counts = self.subscriptions;
             for request in filters {
                 let Some((group, path)) = split_filter(&request.filter) else {
                     break;
@@ -332,25 +350,37 @@ impl State {
                 if validate_topic_filter(path).is_err() {
                     break;
                 }
-                if group.is_some() || request.retain_handling == 2 {
-                    continue;
-                }
-                // Later operations may have unsubscribed or changed admission
-                // state. Only use the current filter set before the first one.
                 if first
                     && !reset
                     && let Some(session) = current
                 {
-                    let existed = session.filters.contains_key(request.filter.as_str());
+                    let name = request.filter.as_str();
+                    let existed = session.filters.contains_key(name) || added.contains(name);
                     if request.retain_handling == 1 && existed
                         || !existed
-                            && subscription_limit(self.config.storage, self.subscriptions, session)
-                        || session.publisher.external.is_none()
-                            && acl.session_check(session, &request.filter, Access::Subscribe)
+                            && subscription_limit(
+                                self.config.storage,
+                                counts,
+                                session.filters.len() + added.len(),
+                            )
+                        || stable.is_some()
+                            && acl.session_check(session, name, Access::Subscribe)
                                 == AclDecision::Deny
                     {
                         continue;
                     }
+                    if !existed && stable.is_some() && filters.len() > 1 {
+                        added.insert(name);
+                        counts[usize::from(group.is_some())] += 1;
+                    }
+                }
+                if group.is_some() || request.retain_handling == 2 {
+                    continue;
+                }
+                // Earlier filters can remove the last expired child of a
+                // dollar root, changing whether a later /# visits the parent.
+                if filters.len() > 1 && path.starts_with('$') {
+                    reserve = None;
                 }
                 self.retained.inspect(
                     path,
@@ -362,27 +392,43 @@ impl State {
                         if self.config.iot.is_some() && aws::reserved(&message.topic) {
                             return true;
                         }
-                        // Only skip bodies that cannot be delivered. External
-                        // ACLs may use verdicts pinned inside the batch.
+                        let size = message.payload_len();
                         if first
                             && !reset
-                            && let Some(session) = current
+                            && current.is_some_and(|s| s.inbox.is_some())
+                            && !QueueExpiry::fits(self.config.storage, messages, bytes, size)
                         {
-                            if session.inbox.is_some()
-                                && !self
-                                    .queue_expiry
-                                    .accepts(&self.config, message.payload_len())
+                            return true;
+                        }
+                        if let Some(session) = stable {
+                            if acl.session_check(session, &message.topic, Access::Read)
+                                == AclDecision::Deny
                             {
                                 return true;
                             }
-                            if session.publisher.external.is_none()
-                                && message.source.external.is_none()
-                                && (acl.session_check(session, &message.topic, Access::Read)
+                            if check_sources && message.source.external.is_some() {
+                                // An unresolved source check can park this and
+                                // later packets on every node, even for a
+                                // transient subscriber on another broker.
+                                reserve = None;
+                                remote = false;
+                                return retained(message);
+                            }
+                            if remote
+                                || acl.retained_source(&self.config, message, None)
                                     == AclDecision::Deny
-                                    || acl.retained_source(&self.config, message, None)
-                                        == AclDecision::Deny)
                             {
                                 return true;
+                            }
+                            if let Some(admit) = &mut reserve {
+                                if !admit(
+                                    outgoing_qos(message.qos, request.qos, &self.config),
+                                    size,
+                                ) {
+                                    return true;
+                                }
+                                messages += 1;
+                                bytes += size as u64;
                             }
                         }
                         retained(message)

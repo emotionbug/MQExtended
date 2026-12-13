@@ -805,7 +805,7 @@ impl State {
             return topics;
         }
         let read = session.publisher.external.is_some() && session.internal_bridge.is_none();
-        let source = self.config.check_retain_source;
+        let source = self.config.check_retain_source && self.retained.has_external_source();
         if read || source {
             self.retained.inspect(
                 path,

@@ -252,7 +252,7 @@ pub(crate) struct OutboundPrefix {
     now: Duration,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Counters {
     count: usize,
     bytes: usize,
@@ -261,18 +261,22 @@ struct Counters {
 }
 
 impl Counters {
+    fn add(&mut self, qos: QoS, bytes: usize) {
+        self.count += 1;
+        self.bytes += bytes;
+        if qos != QoS::AtMostOnce {
+            self.qos_count += 1;
+            self.qos_bytes += bytes;
+        }
+    }
+
     fn change(&mut self, entry: &Outgoing, add: bool) {
         let bytes = entry
             .delivery
             .as_ref()
             .map_or(0, |delivery| delivery.message.payload.len());
         if add {
-            self.count += 1;
-            self.bytes += bytes;
-            if entry.qos() != QoS::AtMostOnce {
-                self.qos_count += 1;
-                self.qos_bytes += bytes;
-            }
+            self.add(entry.qos(), bytes);
         } else {
             self.count -= 1;
             self.bytes -= bytes;
@@ -883,7 +887,7 @@ impl Inbox {
             || !ready
                 && ((online && delivery.qos == QoS::AtMostOnce)
                     || (!online && queue.pressure)
-                    || !self.queue_available(online, config))
+                    || !self.queue_available(online, &self.queue_stats, config))
         {
             return if std::mem::replace(&mut self.dropped, true) {
                 Offer::Dropped
@@ -931,24 +935,67 @@ impl Inbox {
     // database.c: db__ready_for_flight checks existing payload bytes, so the
     // last admitted packet can cross the configured byte limit.
     fn flight_available(&self, qos: QoS, config: &BrokerConfig) -> bool {
+        self.flight_fits(qos, &self.flight_stats, self.send_used, config)
+    }
+
+    fn flight_fits(
+        &self,
+        qos: QoS,
+        flight: &Counters,
+        send_used: usize,
+        config: &BrokerConfig,
+    ) -> bool {
         if qos == QoS::AtMostOnce {
-            return below(
-                self.flight_stats.count - self.next_unsent,
-                config.max_queued_messages,
-            ) && below(
-                self.flight_stats
-                    .bytes
-                    .saturating_sub(config.max_inflight_bytes),
-                config.max_queued_bytes,
-            );
+            return below(flight.count - self.next_unsent, config.max_queued_messages)
+                && below(
+                    flight.bytes.saturating_sub(config.max_inflight_bytes),
+                    config.max_queued_bytes,
+                );
         }
         let used = if self.receive_maximum.is_some() {
-            self.send_used
+            send_used
         } else {
-            self.flight_stats.qos_count
+            flight.qos_count
         };
-        below(used, self.send_maximum(config))
-            && below(self.flight_stats.qos_bytes, config.max_inflight_bytes)
+        below(used, self.send_maximum(config)) && below(flight.qos_bytes, config.max_inflight_bytes)
+    }
+
+    // A retained replay is append-only until the SUBSCRIBE finishes. Use
+    // the real admission checks on counters, never a copy of the packets.
+    pub(crate) fn replay_admission(
+        &self,
+        max_qos: QoS,
+        config: &BrokerConfig,
+    ) -> impl FnMut(QoS, usize) -> bool {
+        let mut flight = self.flight_stats;
+        let mut queued = self.queue_stats;
+        let mut used = self.send_used;
+        // Only the number of free MIDs matters here, not allocation order.
+        let mut next = Some(1);
+        move |qos, bytes| {
+            let ready = self.flight_fits(qos, &flight, used, config);
+            if !ready && (qos == QoS::AtMostOnce || !self.queue_available(true, &queued, config)) {
+                return false;
+            }
+            if qos != QoS::AtMostOnce && max_qos != QoS::AtMostOnce {
+                let Some(mid) = next.and_then(|n| self.occupied_mids.next_free(n)) else {
+                    return false;
+                };
+                next = mid.checked_add(1);
+            }
+            let qos = if qos as u8 > max_qos as u8 {
+                max_qos
+            } else {
+                qos
+            };
+            if ready {
+                flight.add(qos, bytes);
+                used += usize::from(qos != QoS::AtMostOnce);
+            } else {
+                queued.add(qos, bytes);
+            }
+            true
+        }
     }
 
     fn push_flight(&mut self, entry: Outgoing) {
@@ -964,15 +1011,15 @@ impl Inbox {
 
     // database.c: db__ready_for_queue adds one flight window while online.
     // Unlike Mosquitto, count all queued traffic, including offline QoS 0.
-    fn queue_available(&self, online: bool, config: &BrokerConfig) -> bool {
+    fn queue_available(&self, online: bool, queued: &Counters, config: &BrokerConfig) -> bool {
         let extra_count = if online { self.send_maximum(config) } else { 0 };
         let extra_bytes = if online { config.max_inflight_bytes } else { 0 };
         below(
-            (self.queue_stats.count + self.parked.as_ref().map_or(0, |p| p.queued))
+            (queued.count + self.parked.as_ref().map_or(0, |p| p.queued))
                 .saturating_sub(extra_count),
             config.max_queued_messages,
         ) && below(
-            (self.queue_stats.bytes + self.parked.as_ref().map_or(0, |p| p.queued_bytes))
+            (queued.bytes + self.parked.as_ref().map_or(0, |p| p.queued_bytes))
                 .saturating_sub(extra_bytes),
             config.max_queued_bytes,
         )
@@ -1951,6 +1998,47 @@ mod tests {
             inbox.release_bridge_mid(bridge_id);
             inbox.last_mid = u16::MAX;
             assert_eq!(inbox.reserve_bridge_mid(), Some(id));
+        }
+    }
+
+    #[test]
+    fn retained_body_selection_matches_mixed_qos_and_byte_admission() {
+        let config = BrokerConfig {
+            max_inflight_messages: 2,
+            max_inflight_bytes: 7,
+            max_queued_bytes: 5,
+            max_queued_messages: 3,
+            ..Default::default()
+        };
+        for maximum in [None, Some(1), Some(3)] {
+            for max_qos in [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce] {
+                let make_inbox = || {
+                    let mut inbox = Inbox {
+                        receive_maximum: maximum,
+                        ..Inbox::default()
+                    };
+                    inbox.offer(delivery(b"old", QoS::AtLeastOnce), true, max_qos, &config);
+                    inbox.next_outbound(&config, Duration::ZERO);
+                    inbox
+                };
+                let initial = make_inbox();
+                let mut admit = initial.replay_admission(max_qos, &config);
+                let mut actual = make_inbox();
+                for (qos, value) in [
+                    (QoS::AtLeastOnce, b"large value".as_slice()),
+                    (QoS::ExactlyOnce, b"more"),
+                    (QoS::AtMostOnce, b"q0"),
+                    (QoS::AtLeastOnce, b"q1"),
+                    (QoS::AtMostOnce, b"last"),
+                    (QoS::ExactlyOnce, b"end"),
+                ] {
+                    let sent = actual.offer(delivery(value, qos), true, max_qos, &config);
+                    assert_eq!(
+                        admit(qos, value.len()),
+                        matches!(sent, Offer::Ready | Offer::Queued)
+                    );
+                }
+            }
         }
     }
 

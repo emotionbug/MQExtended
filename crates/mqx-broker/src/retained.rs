@@ -134,17 +134,20 @@ impl From<RetainedTree> for Retained {
 struct Totals {
     count: i64,
     bytes: i64,
+    external_sources: usize,
 }
 
 impl Totals {
     fn add(&mut self, message: &Message) {
         self.count += 1;
         self.bytes += message.payload_len() as i64;
+        self.external_sources += usize::from(message.source.external.is_some());
     }
 
     fn remove(&mut self, message: &Message) {
         self.count -= 1;
         self.bytes -= message.payload_len() as i64;
+        self.external_sources -= usize::from(message.source.external.is_some());
     }
 }
 
@@ -418,6 +421,10 @@ impl Retained {
 
     pub(crate) fn has_messages(&self) -> bool {
         self.count() != 0
+    }
+
+    pub(crate) fn has_external_source(&self) -> bool {
+        self.totals.external_sources != 0
     }
 
     pub(crate) fn expire(

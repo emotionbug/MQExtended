@@ -152,7 +152,8 @@ impl State {
                         storage_pressure: !self.storage_pressure.is_empty(),
                     }
                     .send(
-                        session,
+                        &mut self.sessions,
+                        &lease.id,
                         Delivery {
                             message: message(topic.into_boxed_str(), UNAVAILABLE),
                             qos: QoS::AtMostOnce,

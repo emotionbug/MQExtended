@@ -569,11 +569,13 @@ struct QueueExpiry {
 
 impl QueueExpiry {
     fn accepts(&self, config: &BrokerConfig, size: usize) -> bool {
-        let limits = config.storage;
-        (limits.global_max_queued_messages == 0
-            || self.messages < limits.global_max_queued_messages)
+        Self::fits(config.storage, self.messages, self.bytes, size)
+    }
+
+    fn fits(limits: crate::StorageLimits, messages: usize, bytes: u64, size: usize) -> bool {
+        (limits.global_max_queued_messages == 0 || messages < limits.global_max_queued_messages)
             && (limits.global_max_queued_bytes == 0
-                || self.bytes.saturating_add(size as u64) <= limits.global_max_queued_bytes)
+                || bytes.saturating_add(size as u64) <= limits.global_max_queued_bytes)
     }
 
     // Only resident queues need to be visited when counting shared messages.
@@ -2859,7 +2861,13 @@ impl State {
                 identifier,
             };
             let existed = session.filters.contains_key(filter.as_str());
-            if !existed && subscription_limit(self.config.storage, self.subscriptions, session) {
+            if !existed
+                && subscription_limit(
+                    self.config.storage,
+                    self.subscriptions,
+                    session.filters.len(),
+                )
+            {
                 codes.push(SubscribeReturnCode::Failure);
                 continue;
             }
@@ -2905,7 +2913,7 @@ impl State {
                                 if self.config.iot.is_some() && aws::reserved(&message.topic) {
                                     return true;
                                 }
-                                let session = self.sessions.get_mut(id).unwrap();
+                                let session = &self.sessions[id];
                                 let read = acl.session_check(session, &message.topic, Access::Read);
                                 let (decision, check) = if read == AclDecision::Allow {
                                     (
@@ -2921,7 +2929,8 @@ impl State {
                                     _ => {}
                                 }
                                 deliveries.send(
-                                    session,
+                                    &mut self.sessions,
+                                    id,
                                     Delivery {
                                         message: message.clone(),
                                         qos: outgoing_qos(message.qos, qos, &self.config),
@@ -3212,12 +3221,8 @@ impl Router<'_> {
                 .then_some(crate::inbox::DedupId::Log(self.id)),
             subscription_identifier: sub.identifier,
         };
-        self.deliveries.send(
-            self.sessions.get_mut(id).unwrap(),
-            delivery,
-            decision,
-            PendingCheck::Read,
-        );
+        self.deliveries
+            .send(self.sessions, id, delivery, decision, PendingCheck::Read);
     }
 }
 
@@ -3236,11 +3241,13 @@ struct DeliverySink<'a> {
 impl DeliverySink<'_> {
     fn send(
         &mut self,
-        session: &mut Session,
+        sessions: &mut rows::Sessions,
+        id: &Arc<str>,
         packet: Delivery,
         decision: AclDecision,
         check: PendingCheck,
     ) {
+        let session = &sessions[id];
         let drop_offline = self.storage_pressure && !session.delivery_online();
         if (session.inbox.is_some()
             || !session.pending.is_empty()
@@ -3253,7 +3260,19 @@ impl DeliverySink<'_> {
             return;
         }
         match decision {
-            AclDecision::Allow if session.pending.is_empty() || drop_offline => {}
+            AclDecision::Allow if session.pending.is_empty() || drop_offline => {
+                if session.inbox.is_none() {
+                    // Transient queues live only on the socket owner. Other
+                    // brokers can replay SUBSCRIBE with cold headers alone.
+                    if packet.message.publication_id.stored.is_none() {
+                        self.effects.push(Effect::Deliver {
+                            owner: session.epoch,
+                            packet,
+                        });
+                    }
+                    return;
+                }
+            }
             // Do not create an offline backlog of unresolved ACL checks either.
             AclDecision::Missing(_) if drop_offline => {}
             AclDecision::Deny | AclDecision::Error => return,
@@ -3268,6 +3287,7 @@ impl DeliverySink<'_> {
                     self.counters.add(Metric::Dropped, 1);
                     return;
                 }
+                let session = sessions.get_mut(id).unwrap();
                 let check = match decision {
                     AclDecision::Allow => PendingCheck::Allowed,
                     AclDecision::Missing(key) => {
@@ -3298,6 +3318,7 @@ impl DeliverySink<'_> {
                 return;
             }
         }
+        let session = sessions.get_mut(id).unwrap();
         deliver(
             session,
             packet,
@@ -3307,9 +3328,7 @@ impl DeliverySink<'_> {
             self.persistence_changes,
             self.storage_pressure,
         );
-        if session.inbox.is_some() {
-            self.queue_expiry.update(session);
-        }
+        self.queue_expiry.update(session);
     }
 }
 
@@ -3515,9 +3534,8 @@ fn remove_filter(
     }
 }
 
-fn subscription_limit(limits: crate::StorageLimits, counts: [usize; 2], session: &Session) -> bool {
-    (limits.max_subscriptions_per_client != 0
-        && session.filters.len() >= limits.max_subscriptions_per_client)
+fn subscription_limit(limits: crate::StorageLimits, counts: [usize; 2], filters: usize) -> bool {
+    (limits.max_subscriptions_per_client != 0 && filters >= limits.max_subscriptions_per_client)
         || (limits.global_max_subscriptions != 0
             && counts.iter().sum::<usize>() >= limits.global_max_subscriptions)
 }
@@ -3770,12 +3788,12 @@ mod tests {
         state.store_retained(&msg, Duration::ZERO);
         state.materialized(1).unwrap();
         let repeat = Command::Act(lease.clone(), subscribe.clone());
-        assert!(state.plan_reads(&repeat).messages.is_empty());
+        assert!(state.plan_reads(&repeat, Owner::LOCAL).messages.is_empty());
         let batch = Command::Batch(vec![BatchEntry::Act(Mutations {
             lease,
             operations: vec![Operation::Unsubscribe(vec!["sensor/#".into()]), subscribe],
         })]);
-        assert_eq!(state.plan_reads(&batch).messages.len(), 1);
+        assert_eq!(state.plan_reads(&batch, Owner::LOCAL).messages.len(), 1);
     }
 
     #[test]
@@ -3804,7 +3822,7 @@ mod tests {
                 Duration::ZERO,
             ),
         );
-        assert!(state.plan_reads(&command).messages.is_empty());
+        assert!(state.plan_reads(&command, Owner::LOCAL).messages.is_empty());
         assert!(matches!(state.apply(command).reply, Reply::Subscribed(_)));
         assert_eq!(state.storage_metrics().queued_messages, 0);
         assert_eq!(state.storage_metrics().retained_bytes, 8);
@@ -3844,7 +3862,7 @@ mod tests {
                     previous: state.clock,
                     now,
                 };
-                assert!(state.plan_reads(&tick).messages.is_empty());
+                assert!(state.plan_reads(&tick, Owner::LOCAL).messages.is_empty());
                 state.track_entry(pos + elapsed as i64);
                 state.apply(tick);
                 assert_eq!(state.retained.count(), count);
