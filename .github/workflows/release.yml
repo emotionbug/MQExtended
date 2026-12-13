@@ -3,6 +3,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Tag or commit to rebuild as artifacts only (defaults to the selected ref)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -19,36 +24,41 @@ jobs:
             target: x86_64-unknown-linux-musl
           - arch: aarch64
             target: aarch64-unknown-linux-musl
-            toolchain: aarch64-linux-musl-cross
-            sha512: 8695ff86979cdf30fbbcd33061711f5b1ebc3c48a87822b9ca56cde6d3a22abd4dab30fdcd1789ac27c6febbaeb9e5bde59d79d66552fae53d54cc1377a19272
+            sha256: 7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad
             emulator: qemu-aarch64
           - arch: armv7
             target: armv7-unknown-linux-musleabihf
-            toolchain: arm-linux-musleabihf-cross
-            sha512: fe006d9176cedb453fd817f892f61f6bac273c15879f9c537e22c75b8da4995991211f6d23b0c0c97a87121fe55cf9f9f29cc3d1cf9376804535f07b6c017729
+            sha256: 6148dad77a465411e422393d3f31424c2b65b9abe42c67e7a106d0a92ab86023
             emulator: qemu-arm
     env:
       MQX_STATIC_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
       - run: |
           rustup toolchain install --no-self-update
           rustup target add "$MQX_STATIC_TARGET"
       - name: Install musl compiler and emulator
         env:
-          CROSS: ${{ matrix.toolchain }}
-          SHA512: ${{ matrix.sha512 }}
+          SHA256: ${{ matrix.sha256 }}
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools qemu-user
-          if [[ -n $CROSS ]]; then
+          if [[ $MQX_STATIC_TARGET != x86_64-* ]]; then
             cd "$RUNNER_TEMP"
-            curl -fsSLO "https://musl.cc/$CROSS.tgz"
-            echo "$SHA512  $CROSS.tgz" | sha512sum --check --strict
-            tar xzf "$CROSS.tgz"
-            echo "$RUNNER_TEMP/$CROSS/bin" >> "$GITHUB_PATH"
+            archive="$MQX_STATIC_TARGET.tar.xz"
+            curl -fsSLO "https://github.com/cross-tools/musl-cross/releases/download/20261001/$archive"
+            echo "$SHA256  $archive" | sha256sum --check --strict
+            tar -xJf "$archive"
+            key=${MQX_STATIC_TARGET//-/_}
+            prefix="$RUNNER_TEMP/$MQX_STATIC_TARGET/bin/$MQX_STATIC_TARGET"
+            {
+              echo "CC_$key=$prefix-gcc"
+              echo "CXX_$key=$prefix-g++"
+              echo "AR_$key=$prefix-ar"
+            } >> "$GITHUB_ENV"
           fi
       - name: Build and check the distributed executables
         env:
